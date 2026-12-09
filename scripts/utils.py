@@ -1,0 +1,171 @@
+"""Shared utilities for structppi_tools scripts."""
+import csv
+import hashlib
+import logging
+import re
+from pathlib import Path
+from typing import Dict, Iterable, List, Tuple
+
+import pandas as pd
+
+
+def str_hash(s: str, algorithm: str = "md5", salt: str = "") -> str:
+    """
+    计算字符串hash值
+
+    Args:
+        s: 输入字符串（支持中文）
+        algorithm: hash算法 ('md5', 'sha1', 'sha256', 'sha512', 'blake2b')
+        salt: 可选的盐值
+
+    Returns:
+        16进制hash字符串
+    """
+    if not s and not salt:
+        return ""
+    text = f"{salt}{s}".encode("utf-8")
+    hasher = hashlib.new(algorithm)
+    hasher.update(text)
+    return hasher.hexdigest()
+
+
+def md5_str(s: str) -> str:
+    return str_hash(s, "md5")
+
+
+def sha256_str(s: str) -> str:
+    return str_hash(s, "sha256")
+
+
+def setup_logging(level: int = logging.INFO) -> None:
+    """配置日志，支持多进程"""
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s - %(processName)s - %(levelname)s - %(message)s",
+        force=True,
+    )
+
+
+def read_fasta(path: Path) -> Tuple[List[str], List[str]]:
+    """读取FASTA文件，返回headers和sequences列表"""
+    headers: List[str] = []
+    seqs: List[str] = []
+    current_seq: List[str] = []
+    with open(path, "r") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith(">"):
+                if current_seq:
+                    seqs.append("".join(current_seq))
+                    current_seq = []
+                headers.append(line[1:])
+            else:
+                current_seq.append(line)
+        if current_seq:
+            seqs.append("".join(current_seq))
+    return headers, seqs
+
+
+def read_csv_sequences(path: Path) -> Tuple[List[str], List[str]]:
+    """读取CSV文件，返回headers和sequences列表"""
+    headers: List[str] = []
+    seqs: List[str] = []
+    with open(path, "r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        if not reader.fieldnames:
+            return headers, seqs
+        field_map = {name.lower().strip(): name for name in reader.fieldnames if name}
+        seq_key = field_map.get("sequence") or field_map.get("seq")
+        id_key = field_map.get("id") or field_map.get("name") or field_map.get("header")
+        if not seq_key:
+            raise ValueError(f"CSV缺少sequence列: {path}")
+        for i, row in enumerate(reader):
+            seq = (row.get(seq_key) or "").strip()
+            seq = re.sub(r"\s+", "", seq)
+            if not seq:
+                continue
+            header = (row.get(id_key) or "").strip() if id_key else ""
+            if not header:
+                header = f"query_{i}"
+            headers.append(header)
+            seqs.append(seq)
+    return headers, seqs
+
+
+def read_input_sequences(path: Path) -> Tuple[List[str], List[str]]:
+    suffix = path.suffix.lower()
+    if suffix in {".fasta", ".fa", ".faa"}:
+        return read_fasta(path)
+    if suffix == ".csv":
+        return read_csv_sequences(path)
+    raise ValueError(f"不支持的输入格式: {path}")
+
+
+def build_hash_output_dir(root: Path, digest: str, depth: int) -> Path:
+    """根据digest和分片深度构造目录路径，例如 depth=2 时 root/ab/cd/<digest>"""
+    if depth <= 0:
+        return root / digest
+    parts = []
+    for i in range(depth):
+        chunk = digest[i * 2 : i * 2 + 2]
+        if not chunk:
+            break
+        parts.append(chunk)
+    return root.joinpath(*parts, digest)
+
+
+def safe_id(value: str) -> str:
+    """将任意字符串转为仅含字母数字和 _- 的安全标识符"""
+    return "".join(c if c.isalnum() or c in "_-" else "_" for c in value)
+
+
+def write_hash_dir_map(map_file: Path, mapping_rows: Iterable[Tuple[str, str]]) -> None:
+    """写入 hash_name -> 相对目录 的TSV映射文件"""
+    with open(map_file, "w", encoding="utf-8") as f:
+        f.write("hash_name\thash_name_dir\n")
+        for digest, rel_dir in mapping_rows:
+            f.write(f"{digest}\t{rel_dir}\n")
+
+
+def read_hash_dir_map(a3m_root: Path) -> Dict[str, Path]:
+    """读取 hash_dir_map.tsv，返回 {hash: 绝对目录} 映射"""
+    map_file = a3m_root / "hash_dir_map.tsv"
+    mappings: Dict[str, Path] = {}
+    if not map_file.exists():
+        return mappings
+    try:
+        with open(map_file, "r", encoding="utf-8") as f:
+            f.readline()  # header
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                parts = line.split("\t")
+                if len(parts) != 2:
+                    continue
+                seq_hash, rel_dir = parts
+                abs_dir = (a3m_root / rel_dir).resolve()
+                if abs_dir.exists() and abs_dir.is_dir():
+                    mappings[seq_hash] = abs_dir
+    except Exception as e:
+        logging.warning(f"Error reading hash_dir_map.tsv: {e}")
+    return mappings
+
+
+def csv2fasta(csv_f, fasta_f):
+    cf = pd.read_csv(csv_f, index_col=None)
+    for _, row in cf.iterrows():
+        with open(fasta_f, "a") as f:
+            f.write(f">{row['id']}\n{row['sequence']}\n")
+
+
+if __name__ == "__main__":
+    from argparse import ArgumentParser
+
+    parser = ArgumentParser()
+    parser.add_argument("-c", "--csv", type=str, required=True)
+    parser.add_argument("-f", "--fasta", type=str, required=True)
+    args = parser.parse_args()
+    csv2fasta(args.csv, args.fasta)
