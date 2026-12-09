@@ -1,0 +1,216 @@
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+
+ENTRYPOINT = Path(__file__).resolve().parents[1] / "main.py"
+
+FAKE_CUDA = '''\
+import json
+from pathlib import Path
+import sys
+
+flags = dict(arg.split("=", 1) for arg in sys.argv[1:])
+assert flags["--sequence"] == "G:G"
+if "--a3m" in flags:
+    for filename in flags["--a3m"].split(","):
+        assert Path(filename).read_text().splitlines()[1] == "G"
+
+out = Path(flags["--out"])
+runner = Path(sys.argv[0]).name
+if runner == "cf-af3":
+    assert out.suffix == ".cif"
+    out.write_text("""data_test
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.label_atom_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+ATOM 1 CA GLY A 1 0.0 0.0 0.0
+ATOM 2 CA GLY B 1 3.8 0.0 0.0
+#
+""")
+else:
+    assert out.suffix == ".pdb"
+    first_residue = "UNK" if runner == "cf-af2" else "GLY"
+    cb = "ATOM      2  CB  UNK A   1       0.000   0.000   0.000  1.00 90.00           C\\n" if runner == "cf-af2" else ""
+    out.write_text(f"""ATOM      1  CA  {first_residue} A   1       0.000   0.000   0.000  1.00 90.00           C
+{cb}TER
+ATOM      4  CA  GLY B   1       3.800   0.000   0.000  1.00 95.00           C
+END
+""")
+plddt_key = "token_plddts" if runner == "cf-ef2" else "atom_plddts"
+plddt = [90, 90, 95] if runner == "cf-af2" else [90, 95]
+out.with_name("fold_confidences.json").write_text(json.dumps({
+    plddt_key: plddt, "pae": [[0, 3], [4, 0]],
+    "token_chain_ids": ["A", "B"], "token_res_ids": [1, 1],
+}))
+summary = {"iptm": 0.8, "runner": runner, "checkpoint": flags["--model"]}
+if summary["runner"] == "cf-af3":
+    summary["chain_pair_iptm"] = [[0, 0.8], [0.8, 0]]
+out.with_name("fold_summary_confidences.json").write_text(json.dumps(summary))
+'''
+
+
+def run_cli(workdir, *args):
+    return subprocess.run(
+        [sys.executable, "-B", str(ENTRYPOINT), *args], cwd=workdir,
+        capture_output=True, text=True, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+
+
+def make_inputs(path):
+    (path / "query.fa").write_text(">query\nG\n")
+    (path / "target.fa").write_text(">target\nG\n")
+
+
+def make_runner(path, code):
+    path.write_text(f"#!{sys.executable}\n" + code)
+    path.chmod(0o755)
+
+
+def test_cuda_models_share_an_ipsae_compatible_output(tmp_path):
+    import pandas as pd
+
+    make_inputs(tmp_path)
+    make_runner(tmp_path / "cf-af2", FAKE_CUDA)
+    make_runner(tmp_path / "cf-af3", FAKE_CUDA)
+    make_runner(tmp_path / "cf-ef2", FAKE_CUDA)
+    alignment = tmp_path / "msa, cache" / "entry" / "0.a3m"
+    alignment.parent.mkdir(parents=True)
+    alignment.write_text(">query\nG\n")
+
+    run = run_cli(
+        tmp_path, "infer", "-q", "query.fa", "-t", "target.fa", "--model", "all",
+        "--cuda-dir", ".", "-a3m", "msa, cache", "-o", "confidences results",
+    )
+    assert run.returncode == 0, run.stderr
+    output = tmp_path / "confidences results"
+    expected = {
+        "opendde-v2": ("cf-af3", "opendde_v2"),
+        "mol-1": ("cf-af3", "mol1"),
+        "af2": ("cf-af2", "model_1_multimer_v3"),
+        "esmfold2": ("cf-ef2", "ef2"),
+        "boltz-2": ("cf-af3", "boltz2"),
+    }
+    assert {path.name for path in output.iterdir()} == expected.keys()
+    for model, (binary, checkpoint) in expected.items():
+        summary = json.loads((output / model / "fold_summary_confidences.json").read_text())
+        assert (summary["runner"], summary["checkpoint"]) == (binary, checkpoint)
+
+    old_scores = output / "af2" / "fold_10_10.txt"
+    old_scores.write_text("\nType ipSAE pDockQ\nmax 0.99 0.99\n")
+    scores = tmp_path / "scores.csv"
+    run = run_cli(tmp_path, "ipsae", "-i", str(output), "-o", str(scores))
+    assert run.returncode == 0, run.stderr
+    result = pd.read_csv(scores, index_col=0)
+    assert set(result.index) == expected.keys()
+    assert result["iptm"].eq(0.8).all()
+    assert result["ipsae_error"].isna().all(), result["ipsae_error"]
+    assert result["ipsae"].notna().all()
+    assert result.loc["af2", "ipsae"] != 0.99
+    assert result["pdcokq"].eq(result["pdockq"]).all()
+    assert result["pdockq"].eq(result.loc["boltz-2", "pdockq"]).all()
+    assert result["pdockq2"].gt(0).all()
+    lis = 1 - (3 + 4) / (2 * 12)
+    assert result["lis"].to_list() == pytest.approx([lis] * 5, abs=5e-5)
+    for column in ("clis", "ilis"):
+        assert result[column].to_list() == pytest.approx([lis] * 5, abs=5e-7)
+    d0 = 1.24 * (19 - 15) ** (1 / 3) - 1.8
+    reactifptm = 1 / (1 + (3 / d0) ** 2)
+    assert result["reactifptm"].to_list() == pytest.approx([reactifptm] * 5, abs=5e-7)
+
+
+def test_failed_run_leaves_no_result_and_can_be_retried(tmp_path):
+    make_inputs(tmp_path)
+    binary = tmp_path / "cf-af3"
+    make_runner(binary, "from pathlib import Path\nPath('result/fold.cif').write_text('partial')\nraise SystemExit(7)\n")
+    make_runner(tmp_path / "cf-ef2", FAKE_CUDA)
+    args = ("infer", "-q", "query.fa", "-t", "target.fa", "--model", "mol-1", "--cuda-dir", ".", "-o", "out")
+    run = run_cli(tmp_path, *args, "--model", "esmfold2")
+    assert run.returncode == 1
+    assert "exit code 7" in run.stderr
+    assert [path.name for path in (tmp_path / "out").iterdir()] == ["esmfold2"]
+
+    make_runner(binary, FAKE_CUDA)
+    retry = run_cli(tmp_path, *args)
+    assert retry.returncode == 0, retry.stderr
+    existing = run_cli(tmp_path, *args)
+    assert existing.returncode == 1
+    assert "Model output already exists" in existing.stderr
+
+
+FAKE_MSA = '''\
+from pathlib import Path
+import sys
+
+subcommand, input_flag, source, output_flag, out = sys.argv[1:]
+assert (subcommand, input_flag, output_flag) == ("msa", "--input", "--out_dir")
+assert Path(source).suffix == ".fasta"
+Path(out, "0.a3m").write_text(Path(source).read_text())
+print("Protenix mock stdout")
+print("Protenix mock stderr", file=sys.stderr)
+'''
+
+
+def test_run_collects_outputs_and_step_logs_in_one_directory(tmp_path):
+    make_inputs(tmp_path)
+    make_runner(tmp_path / "cf-af2", FAKE_CUDA)
+    make_runner(tmp_path / "protenix", FAKE_MSA)
+    run = run_cli(
+        tmp_path, "run", "-q", "query.fa", "-t", "target.fa", "--model", "af2",
+        "--cuda-dir", ".", "--protenix", "./protenix", "-o", "case results",
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+    root = tmp_path / "case results"
+    assert sorted(str(path.relative_to(root)) for path in root.rglob("*.log")) == ["infer.log", "msa.log", "score.log"]
+    for stage in ("msa", "infer", "score"):
+        log = (root / f"{stage}.log").read_text()
+        for section in ("Options in effect:", "Start time:", "End time:", "Status: OK", "Exit code: 0"):
+            assert section in log
+    msa_log = (root / "msa.log").read_text()
+    assert "Protenix mock stdout" in msa_log and "Protenix mock stderr" in msa_log
+    assert len(list((root / "msa").rglob("0.a3m"))) == 1
+    assert (root / "infer/af2/fold.cif").is_file()
+    assert not (root / "infer/af2/fold_10_10.txt").exists()
+    assert (root / "score/af2/fold_10_10.txt").is_file()
+    assert (root / "score/scores.csv").is_file()
+
+    rescore = run_cli(tmp_path, "score", "--result-dir=case results", "--pae-cutoff", "9")
+    assert rescore.returncode == 0, rescore.stdout + rescore.stderr
+    assert (root / "score/af2/fold_09_10.txt").is_file()
+    assert (root / "score.log").read_text().count("Status: OK") == 2
+
+    msa = run_cli(tmp_path, "msa", "-i", "query.fa", "--protenix", "./protenix", "--result-dir", "manual")
+    assert msa.returncode == 0, msa.stdout + msa.stderr
+    infer = run_cli(
+        tmp_path, "infer", "-q", "query.fa", "-t", "target.fa", "--model", "af2",
+        "--cuda-dir", ".", "--result-dir", "manual",
+    )
+    assert infer.returncode == 0, infer.stdout + infer.stderr
+    assert (tmp_path / "manual/infer/af2/fold.cif").is_file()
+
+
+def test_run_stops_on_failed_msa_and_records_skipped_steps(tmp_path):
+    make_inputs(tmp_path)
+    make_runner(tmp_path / "protenix", "raise SystemExit(17)\n")
+    run = run_cli(
+        tmp_path, "run", "-q", "query.fa", "-t", "target.fa", "--model", "af2",
+        "--protenix", "./protenix", "--result-dir", "failed",
+    )
+    assert run.returncode == 1, run.stdout + run.stderr
+    root = tmp_path / "failed"
+    log = (root / "msa.log").read_text()
+    assert "Status: FAILED" in log and "code=17" in log
+    for stage in ("infer", "score"):
+        assert "Status: SKIPPED" in (root / f"{stage}.log").read_text()
+        assert not (root / stage).exists()

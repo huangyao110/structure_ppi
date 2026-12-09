@@ -1,5 +1,6 @@
 import argparse
 import logging
+import os
 import shutil
 import subprocess
 import sys
@@ -7,6 +8,8 @@ import time
 from collections import deque
 from pathlib import Path
 from typing import List, Optional, Tuple
+
+DEFAULT_PROTENIX = "/home/zlab/miniconda3/envs/protenix/bin/protenix"
 
 try:
     from .utils import (
@@ -71,7 +74,7 @@ def collect_msa_tasks(
         output_dir = unique_output_dir(output_dir, used_output_dirs)
         if mappings is not None:
             mappings.append((digest, str(output_dir.relative_to(save_dir))))
-        if input_path.suffix.lower() in {".fasta", ".fa", ".faa"}:
+        if input_path.suffix == ".fasta":
             tasks.append((input_path, output_dir))
         else:
             temp_dir = save_dir / "_temp_split"
@@ -101,9 +104,9 @@ def collect_msa_tasks(
     return tasks
 
 
-def build_msa_command(fasta_file: Path, output_dir: Path) -> List[str]:
+def build_msa_command(fasta_file: Path, output_dir: Path, protenix: str = DEFAULT_PROTENIX) -> List[str]:
     return [
-        "/home/zlab/miniconda3/envs/protenix/bin/protenix",
+        protenix,
         "msa",
         "--input", str(fasta_file),
         "--out_dir", str(output_dir)
@@ -114,7 +117,7 @@ def split_existing_tasks(tasks: List[Tuple[Path, Path]]) -> Tuple[List[Tuple[Pat
     pending, existing = [], []
     for fasta_file, output_dir in tasks:
         result_file = output_dir / "0.a3m"
-        if result_file.exists() and result_file.stat().st_size > 0:
+        if result_file.is_file() and result_file.stat().st_size > 0:
             existing.append((fasta_file, output_dir))
         else:
             pending.append((fasta_file, output_dir))
@@ -124,7 +127,9 @@ def split_existing_tasks(tasks: List[Tuple[Path, Path]]) -> Tuple[List[Tuple[Pat
 def run_msa_subprocess_pool(
     tasks: List[Tuple[Path, Path]],
     max_workers: int,
-    timeout: int
+    timeout: int,
+    protenix: str = DEFAULT_PROTENIX,
+    combined_log: bool = False,
 ) -> Tuple[List[Path], List[str]]:
     pending_queue = deque(tasks)
     successful: List[Path] = []
@@ -135,13 +140,20 @@ def run_msa_subprocess_pool(
         while pending_queue and len(active) < max_workers:
             fasta_file, output_dir = pending_queue.popleft()
             output_dir.mkdir(parents=True, exist_ok=True)
-            log_file = open(output_dir / "msa.log", "w", encoding="utf-8")
-            process = subprocess.Popen(
-                build_msa_command(fasta_file, output_dir),
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-                text=True
-            )
+            log_file = None if combined_log else (output_dir / "msa.log").open("w", encoding="utf-8")
+            try:
+                process = subprocess.Popen(
+                    build_msa_command(fasta_file.resolve(), output_dir.resolve(), protenix),
+                    cwd=output_dir if combined_log else None,
+                    stdout=log_file,
+                    stderr=subprocess.STDOUT,
+                )
+            except OSError as exc:
+                if log_file is not None:
+                    log_file.close()
+                logging.error(f"[ERROR] {fasta_file.name}: {exc}")
+                failed.append(fasta_file.name)
+                continue
             active.append(
                 {
                     "process": process,
@@ -165,7 +177,8 @@ def run_msa_subprocess_pool(
                 if time.time() - item["start_time"] > timeout:
                     process.kill()
                     process.wait()
-                    log_file.close()
+                    if log_file is not None:
+                        log_file.close()
                     logging.error(f"[TIMEOUT] {fasta_file.name} 处理超时")
                     failed.append(fasta_file.name)
                 else:
@@ -173,17 +186,20 @@ def run_msa_subprocess_pool(
                 continue
 
             process.wait()
-            log_file.close()
+            if log_file is not None:
+                log_file.close()
             result_file = output_dir / "0.a3m"
-            if return_code == 0 and result_file.exists() and result_file.stat().st_size > 0:
+            has_result = result_file.is_file() and result_file.stat().st_size > 0
+            if return_code == 0 and has_result:
                 logging.info(f"[DONE] {fasta_file.name} 完成")
                 successful.append(output_dir)
             else:
                 try:
-                    log_tail = (output_dir / "msa.log").read_text(encoding="utf-8")[-300:]
+                    log_tail = (output_dir / "msa.log").read_text(encoding="utf-8")[-300:] if log_file else ""
                 except Exception:
                     log_tail = ""
-                logging.error(f"[ERROR] {fasta_file.name} 失败: code={return_code} {log_tail}")
+                missing = " Missing or empty 0.a3m." if not has_result else ""
+                logging.error(f"[ERROR] {fasta_file.name} 失败: code={return_code}.{missing} {log_tail}")
                 failed.append(fasta_file.name)
 
         active = still_running
@@ -198,7 +214,11 @@ def run_msa_parallel(
     save_dir: Path,
     n_cpu: int = 1,
     timeout: int = 3600,
-    split_depth: int = 2
+    split_depth: int = 2,
+    *,
+    protenix: str = DEFAULT_PROTENIX,
+    combined_log: bool = False,
+    strict: bool = False,
 ) -> List[Path]:
     """并行运行MSA任务"""
     save_dir = Path(save_dir)
@@ -225,6 +245,8 @@ def run_msa_parallel(
 
     if not all_tasks:
         logging.error("没有有效的MSA任务")
+        if strict:
+            raise RuntimeError("No MSA jobs found")
         return []
 
     map_file = save_dir / "hash_dir_map.tsv"
@@ -247,7 +269,9 @@ def run_msa_parallel(
     new_successful, failed = run_msa_subprocess_pool(
         pending_tasks,
         max_workers=worker_count,
-        timeout=timeout
+        timeout=timeout,
+        protenix=protenix,
+        combined_log=combined_log,
     )
     successful.extend(new_successful)
 
@@ -261,6 +285,8 @@ def run_msa_parallel(
     logging.info(f"处理完成: 成功 {len(successful)}/{len(all_tasks)}")
     if failed:
         logging.warning(f"失败任务数: {len(failed)}")
+        if strict:
+            raise RuntimeError(f"MSA failed for {len(failed)} of {len(all_tasks)} jobs")
 
     return successful
 
@@ -277,6 +303,9 @@ def main():
                        help='单个任务超时时间（秒）(默认: 3600)')
     parser.add_argument('--depth', type=int, default=2,
                        help='统一hash分片深度 (默认: 2)')
+    parser.add_argument('--protenix', help='Path to the Protenix executable')
+    parser.add_argument('--combined-log', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--strict', action='store_true', help=argparse.SUPPRESS)
 
     args = parser.parse_args()
 
@@ -295,26 +324,34 @@ def main():
         )
         if not fasta_files:
             logging.error(f"目录中未找到FASTA/CSV文件: {input_path}")
-            return
+            return int(args.strict)
     else:
         logging.error(f"输入路径不存在: {input_path}")
-        return
+        return int(args.strict)
 
     logging.info(f"找到 {len(fasta_files)} 个输入文件")
     logging.info(f"使用 {args.cpu} 个并发任务槽")
 
     start_time = time.time()
-    run_msa_parallel(
-        fasta_files,
-        args.output,
-        args.cpu,
-        args.timeout,
-        split_depth=args.depth
-    )
+    requested = args.protenix or os.environ.get("STRUCTPPI_PROTENIX")
+    protenix = shutil.which(requested or "protenix")
+    if requested is not None and protenix is None:
+        parser.exit(1, f"msa: cannot execute {requested}\n")
+    if protenix is None:
+        protenix = DEFAULT_PROTENIX
+    try:
+        run_msa_parallel(
+            fasta_files, args.output, args.cpu, args.timeout, split_depth=args.depth,
+            protenix=str(Path(protenix).resolve()), combined_log=args.combined_log, strict=args.strict,
+        )
+    except RuntimeError as exc:
+        logging.error(str(exc))
+        return 1
     elapsed = time.time() - start_time
 
     logging.info(f"总计耗时: {elapsed:.1f}秒")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

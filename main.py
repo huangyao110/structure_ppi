@@ -5,6 +5,22 @@ from pathlib import Path
 
 
 SUBCOMMANDS = {
+    "check": {
+        "script": "scripts/environment.py",
+        "help": "安装项目运行环境",
+        "example": "python main.py check",
+    },
+    "doctor": {
+        "script": "scripts/environment.py",
+        "help": "检查 Python、MSA、CUDA 和模型缓存",
+        "example": "python main.py doctor",
+    },
+    "run": {
+        "script": "scripts/workflow.py",
+        "help": "在同一个结果目录依次运行 MSA、推理和评分",
+        "example": "python main.py run -q query.fa -t target.fa --model af2 -o results/",
+        "caller_cwd": True,
+    },
     "msa": {
         "script": "scripts/msa.py",
         "help": "并行运行 protenix MSA, 从 FASTA/CSV 生成 0.a3m",
@@ -30,10 +46,21 @@ SUBCOMMANDS = {
         "help": "按 TSV 配对列表，从 FASTA 目录生成 Boltz 推理输入",
         "example": "python main.py to-infer-pairs -f fasta/ -p pairs.tsv -a3m msa_out -o boltz_in",
     },
+    "infer": {
+        "script": "scripts/infer_cuda.py",
+        "help": "用 colabfold-cuda 对一个蛋白质复合物运行结构推理",
+        "example": "python main.py infer -q query.fa -t target.fa --model af2 -o predictions/",
+        "caller_cwd": True,
+    },
     "ipsae": {
         "script": "scripts/calc_ipsae.py",
-        "help": "扫描 Boltz 输出目录，计算 ipSAE/pDockQ 并写出 CSV",
+        "help": "汇总 ipSAE、pDockQ2、iLIS 和 reactifpTM 等界面评分",
         "example": "python main.py ipsae -i boltz_results/ -o results.csv",
+    },
+    "score": {
+        "script": "scripts/calc_ipsae.py",
+        "help": "对结果目录中的推理结构打分",
+        "example": "python main.py score --result-dir results/",
     },
     "esmfold2-embed": {
         "script": "scripts/esmfold2_embed.py",
@@ -81,8 +108,23 @@ def run_subcommand(sub_cmd: str, script_args: list[str]) -> int:
         raise FileNotFoundError(f"脚本不存在: {script_path}")
     if script_args and script_args[0] == "--":
         script_args = script_args[1:]
+    from scripts import environment
+
+    if sub_cmd in {"check", "doctor"}:
+        return environment.main([sub_cmd, *script_args])
+    try:
+        environment.apply_runtime(sub_cmd)
+    except (OSError, ValueError) as exc:
+        print(f"Environment could not be activated: {exc}. Run `python main.py doctor`.", file=sys.stderr)
+        return 1
+    if sub_cmd in {"msa", "infer", "score", "ipsae"} and any(
+        arg == "--result-dir" or arg.startswith("--result-dir=") for arg in script_args
+    ):
+        from scripts.workflow import run_individual_stage
+
+        return run_individual_stage("score" if sub_cmd == "ipsae" else sub_cmd, script_args)
     cmd = [sys.executable, str(script_path), *script_args]
-    completed = subprocess.run(cmd, cwd=str(root))
+    completed = subprocess.run(cmd, cwd=None if SUBCOMMANDS[sub_cmd].get("caller_cwd") else root)
     return completed.returncode
 
 

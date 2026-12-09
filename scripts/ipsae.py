@@ -98,6 +98,9 @@ else:
     print("Wrong PDB or PAE file type ", pdb_path)
     sys.exit()
 
+if len(sys.argv) > 5:
+    path_stem = sys.argv[5]
+
 file_path =        path_stem + ".txt"
 file2_path =       path_stem + "_byres.txt"
 pml_path =         path_stem + ".pml"
@@ -242,6 +245,7 @@ def parse_cif_atom_line(line,fielddict):
     x =               linelist[ fielddict['Cartn_x'] ]
     y =               linelist[ fielddict['Cartn_y'] ]
     z =               linelist[ fielddict['Cartn_z'] ]
+    b_factor = linelist[fielddict['B_iso_or_equiv']] if 'B_iso_or_equiv' in fielddict else None
 
     if residue_seq_num == ".": return None   # ligand atom
 
@@ -260,7 +264,8 @@ def parse_cif_atom_line(line,fielddict):
         'residue_seq_num': residue_seq_num,
         'x': x,
         'y': y,
-        'z': z
+        'z': z,
+        'b_factor': b_factor,
     }
 
 
@@ -377,6 +382,7 @@ with open(pdb_path, 'r') as PDB:
                     'res': atom['residue_name'],
                     'chainid': atom['chain_id'],
                     'resnum': atom['residue_seq_num'],
+                    'b_factor': atom.get('b_factor'),
                     'residue': f"{atom['residue_name']:3}   {atom['chain_id']:3} {atom['residue_seq_num']:4}"
                 })
                 chains.append(atom['chain_id'])
@@ -388,6 +394,7 @@ with open(pdb_path, 'r') as PDB:
                     'res': atom['residue_name'],
                     'chainid': atom['chain_id'],
                     'resnum': atom['residue_seq_num'],
+                    'b_factor': atom.get('b_factor'),
                     'residue': f"{atom['residue_name']:3}   {atom['chain_id']:3} {atom['residue_seq_num']:4}"
                 })
 
@@ -397,6 +404,8 @@ with open(pdb_path, 'r') as PDB:
 
 # Convert structure information to numpy arrays
 numres = len(residues)
+cb_by_position = {(res['chainid'], res['resnum']): res for res in cb_residues}
+cb_residues = [cb_by_position.get((res['chainid'], res['resnum']), res) for res in residues]
 CA_atom_num=  np.array([res['atom_num']-1 for res in residues])  # for AF3 atom indexing from 0
 CB_atom_num=  np.array([res['atom_num']-1 for res in cb_residues])  # for AF3 atom indexing from 0
 coordinates = np.array([res['coor']       for res in cb_residues])
@@ -532,6 +541,10 @@ if af3:
         atom_plddts=np.array(data['atom_plddts'])
         plddt=atom_plddts[CA_atom_num]  # pull out residue plddts from Calpha atoms
         cb_plddt=atom_plddts[CB_atom_num]  # pull out residue plddts from Cbeta atoms for pDockQ
+    elif "token_plddts" in data:
+        # Native ESMFold2 stores per-atom pLDDT in the structure B factors.
+        plddt = np.array([res['b_factor'] for res in residues], dtype=float)
+        cb_plddt = np.array([res['b_factor'] for res in cb_residues], dtype=float)
     else:
         plddt = np.zeros(numres)
         cb_plddt = np.zeros(numres)
@@ -545,26 +558,35 @@ if af3:
         print("no PAE data in AF3 json file; quitting")
         sys.exit()
 
-    # Set pae_matrix for AF3 from subset of full PAE matrix from json file
-    token_array=np.array(token_mask)
-    pae_matrix = pae_matrix_af3[np.ix_(token_array.astype(bool), token_array.astype(bool))]
+    # Native protein-only outputs can give the exact residue order, including UNK.
+    token_positions = list(zip(data.get('token_chain_ids', []), data.get('token_res_ids', [])))
+    residue_positions = [(res['chainid'], res['resnum']) for res in residues]
+    if pae_matrix_af3.shape == (numres, numres) and token_positions == residue_positions:
+        pae_matrix = pae_matrix_af3
+    else:
+        token_array = np.array(token_mask, dtype=bool)
+        pae_matrix = pae_matrix_af3[np.ix_(token_array, token_array)]
     # Get iptm matrix from AF3 summary_confidences file
-    iptm_af3=   {chain1: {chain2: 0     for chain2 in unique_chains if chain1 != chain2} for chain1 in unique_chains}
+    iptm_af3 = {chain1: {chain2: np.nan for chain2 in unique_chains if chain1 != chain2} for chain1 in unique_chains}
 
     summary_file_path = None
-    if "confidences" in pae_file_path:
-        summary_file_path = pae_file_path.replace("confidences", "summary_confidences")
-    elif "full_data" in pae_file_path:
-        summary_file_path = pae_file_path.replace("full_data", "summary_confidences")
+    pae_dir, pae_name = os.path.split(pae_file_path)
+    if "confidences" in pae_name:
+        summary_file_path = os.path.join(pae_dir, pae_name.replace("confidences", "summary_confidences"))
+    elif "full_data" in pae_name:
+        summary_file_path = os.path.join(pae_dir, pae_name.replace("full_data", "summary_confidences"))
 
     if summary_file_path is not None and os.path.exists(summary_file_path):
         with open(summary_file_path,'r') as file:
             data_summary=json.load(file)
-        af3_chain_pair_iptm_data=data_summary['chain_pair_iptm']
-        for nchain1, chain1 in enumerate(unique_chains):
-            for nchain2, chain2 in enumerate(unique_chains):
-                if chain1 == chain2: continue
-                iptm_af3[chain1][chain2]=af3_chain_pair_iptm_data[nchain1][nchain2]
+        af3_chain_pair_iptm_data = data_summary.get('chain_pair_iptm')
+        if af3_chain_pair_iptm_data is not None:
+            for nchain1, chain1 in enumerate(unique_chains):
+                for nchain2, chain2 in enumerate(unique_chains):
+                    if chain1 == chain2: continue
+                    pair_iptm = af3_chain_pair_iptm_data[nchain1][nchain2]
+                    if pair_iptm is not None:
+                        iptm_af3[chain1][chain2] = pair_iptm
     else:
         print("AF3 summary file does not exist: ", summary_file_path)
 
@@ -639,6 +661,8 @@ pDockQ_unique_residues      = init_chainpairdict_set(unique_chains)
 pDockQ  = init_chainpairdict_zeros(unique_chains)
 pDockQ2 = init_chainpairdict_zeros(unique_chains)
 LIS     = init_chainpairdict_zeros(unique_chains)
+cLIS = init_chainpairdict_zeros(unique_chains)
+reactifptm = init_chainpairdict_zeros(unique_chains)
 
 # pDockQ
 pDockQ_cutoff=8.0
@@ -699,25 +723,34 @@ for chain1 in unique_chains:
             nres=0
             pDockQ2[chain1][chain2]=0.0
 
-# LIS
+# Local confidence and contact-based scores. iLIS uses the mean of both directions
+# for LIS and cLIS. ReactifpTM uses the strongest contact-weighted alignment row.
+react_d0 = 1.24 * (max(numres, 19) - 15) ** (1.0 / 3) - 1.8
 
 for chain1 in unique_chains:
     for chain2 in unique_chains:
         if chain1==chain2: continue
 
-        mask = (chains[:, None] == chain1) & (chains[None, :] == chain2)  # Select residues for (chain1, chain2)
-        selected_pae = pae_matrix[mask]  # Get PAE values for this pair
+        pair = np.ix_(chains == chain1, chains == chain2)
+        local_pae = pae_matrix[pair]
+        confident = local_pae <= 12
+        if confident.any():
+            LIS[chain1][chain2] = (1 - local_pae[confident] / 12).mean()
+        if chain_pair_type[chain1][chain2] != 'protein':
+            cLIS[chain1][chain2] = reactifptm[chain1][chain2] = np.nan
+            continue
 
-        if selected_pae.size > 0:  # Ensure we have values
-            valid_pae = selected_pae[selected_pae < 12]  # Apply the threshold
-            if valid_pae.size > 0:
-                scores = (12 - valid_pae) / 12  # Compute scores
-                avg_score = np.mean(scores)  # Average score for (chain1, chain2)
-                LIS[chain1][chain2] = avg_score
-            else:
-                LIS[chain1][chain2] = 0.0  # No valid values
-        else:
-            LIS[chain1][chain2]=0.0
+        local_distance = distances[pair]
+        confident_contacts = confident & (local_distance <= 8)
+        if confident_contacts.any():
+            cLIS[chain1][chain2] = (1 - local_pae[confident_contacts] / 12).mean()
+
+        contacts = local_distance < 8
+        row_counts = contacts.sum(axis=1)
+        active_rows = row_counts > 0
+        if active_rows.any():
+            row_scores = np.sum(ptm_func_vec(local_pae, react_d0), axis=1, where=contacts)
+            reactifptm[chain1][chain2] = (row_scores[active_rows] / row_counts[active_rows]).max()
 
 
 
@@ -915,8 +948,13 @@ for chain1 in unique_chains:
         if chain1 >= chain2: continue
         chainpairs.add(chain1 + "-" + chain2)
 
-OUT.write("\nChn1 Chn2  PAE Dist  Type   ipSAE    ipSAE_d0chn ipSAE_d0dom  ipTM_af  ipTM_d0chn     pDockQ     pDockQ2    LIS       n0res  n0chn  n0dom   d0res   d0chn   d0dom  nres1   nres2   dist1   dist2  Model\n")
-PML.write("# Chn1 Chn2  PAE Dist  Type   ipSAE    ipSAE_d0chn ipSAE_d0dom  ipTM_af  ipTM_d0chn     pDockQ     pDockQ2    LIS      n0res  n0chn  n0dom   d0res   d0chn   d0dom  nres1   nres2   dist1   dist2  Model\n")
+score_header = (
+    "Chn1 Chn2 PAE Dist Type ipSAE ipSAE_d0chn ipSAE_d0dom ipTM_af ipTM_d0chn "
+    "pDockQ pDockQ2 LIS n0res n0chn n0dom d0res d0chn d0dom nres1 nres2 dist1 dist2 "
+    "cLIS iLIS reactifpTM Model\n"
+)
+OUT.write("\n" + score_header)
+PML.write("# " + score_header)
 for pair in sorted(chainpairs):
     (chain_a, chain_b) = pair.split("-")
     pair1 = (chain_a, chain_b)
@@ -964,6 +1002,9 @@ for pair in sorted(chainpairs):
             f'{residues_2:5d}   '
             f'{dist_residues_1:5d}   '
             f'{dist_residues_2:5d}   '
+            f'{cLIS[chain1][chain2]:8.6f}   '
+            f'{math.sqrt(LIS[chain1][chain2] * cLIS[chain1][chain2]):8.6f}   '
+            f'{reactifptm[chain1][chain2]:8.6f}   '
             f'{pdb_stem}\n')
         OUT.write(outstring)
         PML.write("# " + outstring)
@@ -980,6 +1021,7 @@ for pair in sorted(chainpairs):
 
 
             LIS_Score=(LIS[chain1][chain2]+LIS[chain2][chain1])/2.0
+            clis_score = (cLIS[chain1][chain2] + cLIS[chain2][chain1]) / 2.0
             outstring=f'{chain2}    {chain1}     {pae_string:3}  {dist_string:3}  {"max":5} ' + (
                 f'{ipsae_d0res_max[chain1][chain2]:8.6f}    '
                 f'{ipsae_d0chn_max[chain1][chain2]:8.6f}    '
@@ -999,6 +1041,9 @@ for pair in sorted(chainpairs):
                 f'{residues_2:5d}   '
                 f'{dist_residues_1:5d}   '
                 f'{dist_residues_2:5d}   '
+                f'{clis_score:8.6f}   '
+                f'{math.sqrt(LIS_Score * clis_score):8.6f}   '
+                f'{max(reactifptm[chain1][chain2], reactifptm[chain2][chain1]):8.6f}   '
                 f'{pdb_stem}\n')
             OUT.write(outstring)
             PML.write("# " + outstring)

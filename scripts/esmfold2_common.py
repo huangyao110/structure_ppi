@@ -44,45 +44,25 @@ def _local_helpers():
 
 
 def import_esm():
-    """Import the Biohub ``esm`` package lazily with an actionable error.
-
-    The folding stack pins ``requires-python >=3.12,<3.13`` and a transformers
-    fork, so it must live in its own environment separate from the project's
-    default esm 3.2.1. Importing only when a fold is actually requested keeps the
-    lightweight subcommands (msa, ipsae, ...) usable in the base environment.
-    """
+    """Load the existing Transformers backend or the public Biohub backend."""
     try:
-        from esm.models.esmfold2 import ESMFold2InputBuilder  # noqa: F401
-        from esm.models.esmfold2.types import (  # noqa: F401
-            MSA,
-            ProteinInput,
-            StructurePredictionInput,
-        )
-        # The Biohub transformers fork ships ESMFold2Model but does not always
-        # re-export it at the top level; fall back to the module path.
+        import esm.models.esmfold2 as esmfold2_pkg
+        from esm.models.esmfold2 import ESMFold2InputBuilder
+        from esm.models.esmfold2.types import MSA, ProteinInput, StructurePredictionInput
+
         try:
-            from transformers import ESMFold2Model  # noqa: F401
+            from transformers import ESMFold2Model
         except ImportError:
-            from transformers.models.esmfold2.modeling_esmfold2 import (  # noqa: F401
-                ESMFold2Model,
-            )
+            try:
+                from transformers.models.esmfold2.modeling_esmfold2 import ESMFold2Model
+            except ImportError:
+                from esm.models.esmfold2 import EsmFold2Model as ESMFold2Model
     except ImportError as exc:  # pragma: no cover - environment dependent
         raise ImportError(
-            "ESMFold2 requires the Biohub 'esm' (>=3.3.0) package and its "
-            "transformers fork, installed in a Python 3.12 environment:\n"
-            "  python3.12 -m venv .esmfold2 && source .esmfold2/bin/activate\n"
-            "  pip install 'git+https://github.com/Biohub/esm.git'\n"
-            "  pip install 'git+https://github.com/Biohub/transformers.git@main'\n"
+            "ESMFold2 requires the Biohub 'esm' package in a compatible Python environment. "
+            "Run `python main.py check` or pass `--esm-python` with an existing Python 3.12 installation.\n"
             f"Underlying import error: {exc}"
         ) from exc
-
-    import esm.models.esmfold2 as esmfold2_pkg
-    from esm.models.esmfold2 import ESMFold2InputBuilder
-    from esm.models.esmfold2.types import MSA, ProteinInput, StructurePredictionInput
-    try:
-        from transformers import ESMFold2Model
-    except ImportError:
-        from transformers.models.esmfold2.modeling_esmfold2 import ESMFold2Model
 
     return {
         "ESMFold2Model": ESMFold2Model,
