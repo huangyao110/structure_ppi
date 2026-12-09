@@ -1,0 +1,106 @@
+import argparse
+import subprocess
+import sys
+from pathlib import Path
+
+
+SUBCOMMANDS = {
+    "msa": {
+        "script": "scripts/msa.py",
+        "help": "并行运行 protenix MSA, 从 FASTA/CSV 生成 0.a3m",
+        "example": "python main.py msa -i fasta/ -o msa_out -n 4",
+    },
+    "rename-msa": {
+        "script": "scripts/rename_msa_dirs_by_query_md5.py",
+        "help": "按 query 序列 MD5 重命名 MSA 目录，写出 hash_dir_map.tsv",
+        "example": "python main.py rename-msa msa_out --depth 2",
+    },
+    "to-proteinx": {
+        "script": "scripts/to_proteinx_input.py",
+        "help": "query x target 笛卡尔积，生成 ProteinX JSON 输入",
+        "example": "python main.py to-proteinx -q query.fa -t target.fa -a3m msa_out -o input.json",
+    },
+    "to-infer": {
+        "script": "scripts/to_infer.py",
+        "help": "query x target 笛卡尔积，生成 ProteinX 或 Boltz 推理输入",
+        "example": "python main.py to-infer -q query.fa -t target.fa -a3m msa_out -o boltz_in --format boltz",
+    },
+    "to-infer-pairs": {
+        "script": "scripts/to_infer_pairs.py",
+        "help": "按 TSV 配对列表，从 FASTA 目录生成 Boltz 推理输入",
+        "example": "python main.py to-infer-pairs -f fasta/ -p pairs.tsv -a3m msa_out -o boltz_in",
+    },
+    "ipsae": {
+        "script": "scripts/calc_ipsae.py",
+        "help": "扫描 Boltz 输出目录，计算 ipSAE/pDockQ 并写出 CSV",
+        "example": "python main.py ipsae -i boltz_results/ -o results.csv",
+    },
+    "esmfold2-embed": {
+        "script": "scripts/esmfold2_embed.py",
+        "help": "ESMFold2 阶段1：跑 ESMC 6B，缓存每个复合物的语言模型嵌入（需 py3.12 esm 环境）",
+        "example": "python main.py esmfold2-embed -q query.fa -t target.fa -a3m msa_out -m <ckpt> -o embeds/",
+    },
+    "esmfold2-fold": {
+        "script": "scripts/esmfold2_fold.py",
+        "help": "ESMFold2 阶段2：仅加载扩散 trunk，从缓存嵌入折叠并写出 ipSAE 兼容布局",
+        "example": "python main.py esmfold2-fold -i embeds/ -m <ckpt> -o esmfold2_out/",
+    },
+}
+
+
+def build_epilog() -> str:
+    lines = ["子命令详情:"]
+    for cmd, info in SUBCOMMANDS.items():
+        lines.append(f"  {cmd}")
+        lines.append(f"      说明: {info['help']}")
+        lines.append(f"      示例: {info['example']}")
+    lines.append("")
+    lines.append("查看子命令具体参数: python main.py <子命令> --help")
+    return "\n".join(lines)
+
+
+def build_help_parser() -> argparse.ArgumentParser:
+    """仅用于生成顶层帮助文本，不参与实际参数解析。"""
+    parser = argparse.ArgumentParser(
+        prog="main.py",
+        description="structppi_tools 统一脚本入口",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=build_epilog(),
+        add_help=False,
+    )
+    subparsers = parser.add_subparsers(metavar="<子命令>")
+    for cmd, info in SUBCOMMANDS.items():
+        subparsers.add_parser(cmd, help=info["help"], add_help=False)
+    return parser
+
+
+def run_subcommand(sub_cmd: str, script_args: list[str]) -> int:
+    root = Path(__file__).resolve().parent
+    script_path = root / SUBCOMMANDS[sub_cmd]["script"]
+    if not script_path.exists():
+        raise FileNotFoundError(f"脚本不存在: {script_path}")
+    if script_args and script_args[0] == "--":
+        script_args = script_args[1:]
+    cmd = [sys.executable, str(script_path), *script_args]
+    completed = subprocess.run(cmd, cwd=str(root))
+    return completed.returncode
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    if not argv:
+        build_help_parser().print_help(sys.stderr)
+        return 2
+    if argv[0] in ("-h", "--help"):
+        build_help_parser().print_help()
+        return 0
+    sub_cmd = argv[0]
+    if sub_cmd not in SUBCOMMANDS:
+        build_help_parser().print_help(sys.stderr)
+        print(f"\n未知子命令: {sub_cmd}", file=sys.stderr)
+        return 2
+    return run_subcommand(sub_cmd, argv[1:])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
