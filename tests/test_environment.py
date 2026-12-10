@@ -62,7 +62,7 @@ def test_check_and_doctor_can_use_an_af2_only_environment(tmp_path, monkeypatch,
     monkeypatch.setattr(environment, "gpu_information", lambda: (True, "ready", []))
     monkeypatch.setattr(environment.ctypes.util, "find_library", lambda name: "libzstd.so.1")
 
-    install = ["check", "--env-dir", str(env_dir), "--model", "af2", "--cuda-dir", str(cuda)]
+    install = ["create", "--env-dir", str(env_dir), "--model", "af2", "--cuda-dir", str(cuda)]
     assert environment.main(install) == 0
     assert "esm_python" not in environment.read_runtime(env_dir)
     assert environment.main(["doctor", "--env-dir", str(env_dir)]) == 0
@@ -91,7 +91,7 @@ def test_saved_runtime_keeps_explicit_backend_override(tmp_path, monkeypatch):
     assert Path(selected[-1][0]) == Path(settings["esm_python"])
 
 
-def test_check_defaults_to_http_even_with_an_old_protenix_setting(tmp_path, monkeypatch, capsys):
+def test_create_defaults_to_http_even_with_an_old_protenix_setting(tmp_path, monkeypatch, capsys):
     from scripts import config
 
     monkeypatch.delenv("STRUCTPPI_PROTENIX", raising=False)
@@ -162,20 +162,104 @@ def test_find_nvcc_skips_an_incompatible_toolkit(tmp_path, monkeypatch):
     assert environment.find_nvcc((12, 8)) == new
 
 
-def test_check_reports_missing_nvcc_before_installing_packages(tmp_path, monkeypatch, capsys):
+def test_create_reports_missing_cuda_bootstrap_before_installing_python(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(environment, "find_cuda_backend", lambda *args: None)
     monkeypatch.setattr(environment, "cuda_toolkit_candidates", lambda: [tmp_path / "missing" / "nvcc"])
     monkeypatch.setattr(environment, "gpu_information", lambda: (True, "ready", [("GPU", "595", "12.0", "1", "1")]))
+    monkeypatch.setattr(environment, "driver_cuda_version", lambda: (12, 8))
     monkeypatch.setattr(environment, "executable", lambda value: Path(value) if value in ("git", "bash", "g++") else None)
 
     def unexpected(*args):
-        pytest.fail("check should identify the missing Toolkit before installing Python packages")
+        pytest.fail("create should identify the missing Toolkit before installing Python packages")
 
     monkeypatch.setattr(environment, "install_venv", unexpected)
     with pytest.raises(SystemExit) as exc:
-        environment.main(["check", "--env-dir", str(tmp_path / "runtime"), "--model", "af2"])
+        environment.main(["create", "--env-dir", str(tmp_path / "runtime"), "--model", "af2"])
     assert exc.value.code == 1
     stderr = capsys.readouterr().err
     assert "No executable nvcc was found" in stderr
     assert "CUDA Toolkit 12.8 or newer" in stderr
     assert "CUDA_HOME" in stderr and "--cuda-dir" in stderr
+    assert "Conda is needed" in stderr
+
+
+def test_create_provisions_a_compatible_toolkit_and_reuses_it(tmp_path, monkeypatch):
+    root = tmp_path / "runtime"
+    cuda_prefix = root / environment.config.MANAGED_CUDA_TOOLKITS_DIR / "12.6.3"
+    nvcc = cuda_prefix / "bin" / "nvcc"
+    run_commands = []
+
+    def install_command(command, **kwargs):
+        run_commands.append((command, kwargs))
+        if command[-1] == "cuda-toolkit":
+            nvcc.parent.mkdir(parents=True)
+            nvcc.touch(mode=0o755)
+            (cuda_prefix / "conda-meta").mkdir()
+            (cuda_prefix / "conda-meta/history").touch()
+            (cuda_prefix / "targets/x86_64-linux/lib").mkdir(parents=True)
+            (cuda_prefix / "targets/x86_64-linux/include").mkdir()
+
+    def probe(command, **kwargs):
+        if command[0] == nvcc:
+            return True, "Cuda compilation tools, release 12.6, V12.6.85"
+        if "get-url" in command:
+            return True, environment.config.CUDA_REPOSITORY
+        assert "rev-parse" in command
+        return True, environment.config.CUDA_REVISION
+
+    tools = ("git", "bash", "g++")
+    real_executable = environment.executable
+    monkeypatch.setattr(environment, "executable", lambda value: Path(value) if value in tools else real_executable(value))
+    monkeypatch.setattr(environment, "cuda_toolkit_candidates", lambda: [])
+    monkeypatch.setattr(environment, "gpu_information", lambda: (True, "ready", [("GPU", "560", "8.0", "1", "1")]))
+    monkeypatch.setattr(environment, "driver_cuda_version", lambda: (12, 6))
+    monkeypatch.setattr(environment, "locate_conda", lambda: Path("/opt/conda/bin/conda"))
+    monkeypatch.setattr(environment, "install_command", install_command)
+    monkeypatch.setattr(environment, "probe", probe)
+    monkeypatch.setattr(environment, "install_venv", lambda *args: Path(sys.executable))
+    monkeypatch.setattr(environment, "find_cuda_backend", lambda *args: None)
+    monkeypatch.setattr(environment, "doctor", lambda args, settings: 0)
+
+    assert environment.main(["creat", "--env-dir", str(root), "--model", "af2"]) == 0
+    install = run_commands[0][0]
+    assert install == [Path("/opt/conda/bin/conda"), "create", "--yes", "--prefix", cuda_prefix, "--override-channels",
+                       "-c", "nvidia/label/cuda-12.6.3", "-c", "conda-forge", "cuda-toolkit"]
+    command, kwargs = run_commands[-1]
+    library = str(cuda_prefix / "targets/x86_64-linux/lib")
+    assert command == ["bash", "build.sh", "af2", f"--cuda-home={cuda_prefix}", f"--rpath={library}"]
+    assert kwargs["env"]["LIBRARY_PATH"].split(os.pathsep)[0] == library
+    assert kwargs["env"]["PATH"].split(os.pathsep)[0] == str(nvcc.parent)
+    assert environment.read_runtime(root)["cuda_dir"] == str(root / "colabfold-cuda")
+
+    run_commands.clear()
+    assert environment.cuda_build_compiler(root) == nvcc
+    assert run_commands == []
+
+
+def test_create_keeps_the_previous_runtime_if_validation_fails(tmp_path, monkeypatch):
+    previous = {"python": sys.executable, "cuda_dir": str(tmp_path / "existing")}
+    environment.write_runtime(tmp_path, previous)
+    monkeypatch.setattr(environment, "find_cuda_backend", lambda *args: tmp_path / "new")
+    monkeypatch.setattr(environment, "install_venv", lambda *args: Path(sys.executable))
+    monkeypatch.setattr(environment, "doctor", lambda args, settings: 1)
+    assert environment.main(["create", "--env-dir", str(tmp_path), "--model", "af2"]) == 1
+    assert environment.read_runtime(tmp_path) == previous
+
+
+def test_create_can_prepare_the_python_interpreter_for_esmfold2(tmp_path, monkeypatch):
+    operations = []
+    prefix = tmp_path / "esmfold2-python"
+    python = prefix / "bin/python"
+    monkeypatch.setattr(environment, "executable", lambda value: None)
+    monkeypatch.setattr(environment, "conda_executable", lambda *args: None)
+    monkeypatch.setattr(environment, "install_conda_prefix", lambda *args: operations.append(args))
+
+    def install_venv(root, interpreter, packages, import_code):
+        assert root == tmp_path / "esmfold2"
+        assert interpreter == python
+        assert environment.config.ESMFOLD2_REQUIREMENT in packages
+        return root / "bin/python"
+
+    monkeypatch.setattr(environment, "install_venv", install_venv)
+    assert environment.choose_esm(None, {}, tmp_path) == tmp_path / "esmfold2/bin/python"
+    assert operations == [(prefix, ("conda-forge",), "python=3.12")]

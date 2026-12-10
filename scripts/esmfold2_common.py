@@ -65,7 +65,7 @@ def import_esm():
     except ImportError as exc:  # pragma: no cover - environment dependent
         raise ImportError(
             "ESMFold2 requires the Biohub 'esm' package in a compatible Python environment. "
-            "Run `python main.py check` or pass `--esm-python` with an existing Python 3.12 installation.\n"
+            "Run `python main.py create --with-esm-python` or provide an existing environment with `--esm-python`.\n"
             f"Underlying import error: {exc}"
         ) from exc
 

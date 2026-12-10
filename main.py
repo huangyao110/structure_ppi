@@ -7,10 +7,10 @@ from scripts import config
 
 
 SUBCOMMANDS = {
-    "check": {
+    "create": {
         "script": "scripts/environment.py",
-        "help": "安装项目运行环境",
-        "example": "python main.py check",
+        "help": "创建适合本机的运行环境",
+        "example": "python main.py create --model af2",
     },
     "doctor": {
         "script": "scripts/environment.py",
@@ -110,7 +110,7 @@ def run_subcommand(sub_cmd: str, script_args: list[str]) -> int:
         script_args = script_args[1:]
     from scripts import environment
 
-    if sub_cmd in {"check", "doctor"}:
+    if sub_cmd in {"create", "doctor"}:
         return environment.main([sub_cmd, *script_args])
     try:
         environment.apply_runtime(sub_cmd)
@@ -131,6 +131,8 @@ def main() -> int:
         build_help_parser().print_help()
         return 0
     sub_cmd = argv[0]
+    if sub_cmd in config.CREATE_ALIASES:
+        sub_cmd = "create"
     if sub_cmd not in SUBCOMMANDS:
         build_help_parser().print_help(sys.stderr)
         print(f"\n未知子命令: {sub_cmd}", file=sys.stderr)

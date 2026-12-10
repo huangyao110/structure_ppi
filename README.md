@@ -9,7 +9,7 @@
 ```bash
 git clone https://github.com/huangyao110/structure_ppi.git
 cd structure_ppi
-python main.py check --model af2
+python main.py create --model af2
 ```
 
 准备 `query.fa` 和 `target.fa`，每份 FASTA 各含一条蛋白质链。序列使用标准氨基酸字母，未知残基用 `X` 表示。序列可以换行，应省去比对间隙。一个结果目录对应一对输入链。
@@ -27,53 +27,53 @@ python main.py run -q query.fa -t target.fa --model af2 --result-dir results/pai
 ### 系统要求
 
 - Linux、NVIDIA GPU，计算能力 7.5 或更高，以及可工作的 NVIDIA 驱动。`nvidia-smi` 应能列出 GPU。
-- 用于启动项目的 Python 3.11 或更高版本，且带有 `venv`。如需由 `check` 新建 Python 版 ESMFold2 环境，还需要 Python 3.12。
+- 用于启动项目的 Python 3.11 或更高版本，且带有 `venv`。独立 Python ESMFold2 命令使用 Python 3.12。系统缺少该版本时，`create` 可以通过 Conda 为它准备解释器。
 - 从源码编译 colabfold-cuda 需要 Git、Bash、支持 C++17 的 `g++` 和 CUDA Toolkit。Blackwell GPU（包括 RTX 50 系列）需要 CUDA 12.8 或更高版本。权重下载与解压需要 `curl`、`gzip` 和 libzstd。[colabfold-cuda 系统要求](https://github.com/sokrypton/colabfold-cuda#what-you-need)
 
-### 安装和诊断
+### 创建环境和检查环境
 
 | 命令 | 作用 |
 | --- | --- |
-| `python main.py check --model af2` | 创建项目 Python 环境，编译或复用 `cf-af2`，并自动检查本地依赖和 MSA 服务配置。 |
-| `python main.py doctor --model af2` | 单独检查 AF2 所需的本地依赖、GPU 和权重缓存。省略 `--model` 时读取 `check` 保存的模型选择。本地必需项失败时返回非零退出码。 |
+| `python main.py create --model af2` | 创建或补齐运行环境。复用或编译 `cf-af2`，配置 Python 依赖，验证就绪后保存。 |
+| `python main.py doctor --model af2` | 检查现有环境是否就绪，报告 Python、MSA 配置、CUDA、GPU 和权重缓存。省略 `--model` 时读取 `create` 保存的模型选择。必需项失败时返回非零退出码。 |
 
-两条命令都支持重复传入 `--model`。`--model all` 选择全部 CUDA 模型。要同时配置独立的 `esmfold2-embed` 和 `esmfold2-fold`，可加 `--with-esm-python` 或提供 `--esm-python`。直接运行 `check` 会安装整套环境。
+两条命令都支持重复传入 `--model`。`--model all` 选择全部 CUDA 模型。要同时配置独立的 `esmfold2-embed` 和 `esmfold2-fold`，可加 `--with-esm-python` 或提供 `--esm-python`。直接运行 `create` 会配置全部 CUDA 模型和独立 Python ESMFold2 环境。旧命令 `check` 和拼写 `creat` 仍可作为 `create` 的别名。
 
-默认安装目录为 `~/.local/share/structppi-tools`。设置了 `XDG_DATA_HOME` 时，安装目录为其下的 `structppi-tools/`。`check` 保存运行环境配置，之后 `run` 和分步命令会自动使用已配置的解释器和后端。MSA 使用项目自带的 HTTP 客户端。驱动和 CUDA Toolkit 由系统提供，推理权重由各模型后端首次使用时按需获取。[Biohub ESM 安装说明](https://github.com/Biohub/esm#installation-of-esm-package)
+默认安装目录为 `~/.local/share/structppi-tools`。设置了 `XDG_DATA_HOME` 时，安装目录为其下的 `structppi-tools/`。`create` 保存运行环境配置，之后 `run` 和分步命令会自动使用已配置的解释器和后端。MSA 使用项目自带的 HTTP 客户端。NVIDIA 驱动由系统提供。缺少 CUDA Toolkit 时，`create` 可使用 Conda 在项目安装目录下补齐。推理权重由各模型后端首次使用时按需获取。[Biohub ESM 安装说明](https://github.com/Biohub/esm#installation-of-esm-package)
 
 复用现有安装时，可按需传入下列参数。
 
 ```bash
-python main.py check --model af2 \
+python main.py create --model af2 \
   --cuda-dir /opt/colabfold-cuda
 ```
 
-#### 找不到 `nvcc` 时
+#### CUDA Toolkit 的自动准备
 
-`nvcc` 是 CUDA Toolkit 提供的编译器。`check` 会先尝试复用模型所需的 CUDA 二进制，再决定是否从源码编译。需要编译时，它会在 `CUDA_HOME`、`CUDA_PATH`、当前 `PATH`、已激活的 Conda 环境和常见的系统安装目录中寻找兼容的 `nvcc`，并显示选中的版本和位置。已有可用的 CUDA 二进制时，可以直接用上面的 `--cuda-dir` 示例复用。
+`nvcc` 是 CUDA Toolkit 提供的编译器。`create` 会先尝试复用模型所需的 CUDA 二进制，再决定是否从源码编译。需要编译时，它会在 `CUDA_HOME`、`CUDA_PATH`、当前 `PATH`、已激活的 Conda 环境和常见的系统安装目录中寻找兼容的 `nvcc`，并显示选中的版本和位置。已有可用的 CUDA 二进制时，可以直接用上面的 `--cuda-dir` 示例复用。找不到兼容的 `nvcc` 时，`create` 会根据 NVIDIA 驱动支持的版本选择 Toolkit，通过 Conda 安装在项目环境的 `cuda-toolkit/` 目录下，然后编译所选模型。该步骤需要可用的 Conda、网络连接和充足的磁盘空间。
 
-检测失败时，先确认机器上是否安装了 Toolkit。若它位于自定义目录，把 `CUDA_HOME` 设为包含 `bin/nvcc` 的目录。下面以 `/opt/cuda-12.8` 为例，实际路径由你的安装位置决定。
+自动安装失败时，可使用管理员安装的 Toolkit，或加载集群提供的 CUDA 模块。若它位于自定义目录，把 `CUDA_HOME` 设为包含 `bin/nvcc` 的目录。下面以 `/opt/cuda-12.8` 为例，实际路径由你的安装位置决定。
 
 ```bash
 export CUDA_HOME=/opt/cuda-12.8
 "$CUDA_HOME/bin/nvcc" --version
-python main.py check --model af2
+python main.py create --model af2
 ```
 
-如果机器缺少 Toolkit，按 NVIDIA 指南安装适合本机系统的版本。该项目在常规 GPU 上从 CUDA 12.0 起支持源码编译，Blackwell 需要 CUDA 12.8 或更高版本。`nvidia-smi` 可以检查驱动和 GPU，Toolkit 的版本由 `nvcc --version` 显示。[NVIDIA CUDA Toolkit 安装指南](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/)
+如果机器缺少 Toolkit，按 NVIDIA 指南安装适合本机系统的版本。当前构建脚本使用 CUDA 12.1 起提供的编译选项，Blackwell 需要 CUDA 12.8 或更高版本。`nvidia-smi` 可以检查驱动和 GPU，Toolkit 的版本由 `nvcc --version` 显示。[NVIDIA CUDA Toolkit 安装指南](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/)
 
 使用自定义安装目录时，为该次安装和后续命令设置同一个环境变量。
 
 ```bash
 export STRUCTPPI_ENV_DIR="$HOME/structure-ppi-runtime"
-python main.py check --model af2
+python main.py create --model af2
 ```
 
-`check` 和 `doctor` 也接受 `--env-dir`。`doctor --weights-dir /path/to/weights` 可以检查指定的权重缓存，默认检查 `~/.cache/localfold`。运行推理时，通过 `run` 或 `infer` 的 `--weights-dir` 使用同一缓存。`doctor` 会校验 MSA 服务地址和认证变量的配置，服务可达性和账号权限在生成 MSA 时验证。
+`create` 和 `doctor` 也接受 `--env-dir`。`doctor --weights-dir /path/to/weights` 可以检查指定的权重缓存，默认检查 `~/.cache/localfold`。运行推理时，通过 `run` 或 `infer` 的 `--weights-dir` 使用同一缓存。`doctor` 会校验 MSA 服务地址和认证变量的配置，服务可达性和账号权限在生成 MSA 时验证。
 
 ### MSA 服务与认证
 
-`msa` 和 `run` 使用项目自带的 HTTP 客户端，向远端服务提交搜索、等待完成并下载 A3M。所用服务须支持 Protenix MSA 协议，并在结果包中提供 `0.a3m`。`check` 会安装项目环境，旧版用于生成 MSA 的 `--protenix` 选项已移除。 [客户端实现](scripts/msa_client.py)
+`msa` 和 `run` 使用项目自带的 HTTP 客户端，向远端服务提交搜索、等待完成并下载 A3M。所用服务须支持 Protenix MSA 协议，并在结果包中提供 `0.a3m`。`create` 会安装项目环境，旧版用于生成 MSA 的 `--protenix` 选项已移除。 [客户端实现](scripts/msa_client.py)
 
 默认地址由 `scripts/config.py` 中的 `MSA_SERVER_URL` 提供。可以在 `msa` 或 `run` 命令中传入 `--msa-server`，也可以用 `MMSEQS_SERVICE_HOST_URL` 为当前终端设置地址。优先级为命令行参数、环境变量、配置文件。
 
@@ -101,7 +101,7 @@ python main.py msa -q query.fa -t target.fa -n 2 \
 | --- | --- |
 | `MSA_SERVER_URL` | 客户端直连的 MSA 服务地址。`--msa-server` 优先，其次是 `MMSEQS_SERVICE_HOST_URL`，最后是配置文件。 |
 | `MSA_USERNAME_ENV`、`MSA_PASSWORD_ENV` | 需要 HTTP Basic 认证时，由运行环境提供 `STRUCTPPI_MSA_USERNAME` 和 `STRUCTPPI_MSA_PASSWORD`。 |
-| `MODELS`、`CUDA_REVISION`、`WEIGHTS_DIR` | 模型版本、权重来源、CUDA 可执行文件、检查点和缓存位置。`check` 从源码编译时使用配置的 CUDA 修订，推理由 CUDA 后端按所选检查点加载权重。 |
+| `MODELS`、`CUDA_REVISION`、`WEIGHTS_DIR` | 模型版本、权重来源、CUDA 可执行文件、检查点和缓存位置。`create` 从源码编译时使用配置的 CUDA 修订，推理由 CUDA 后端按所选检查点加载权重。 |
 | `RESULT_DIRS`、`STAGE_LOG_PATTERN`、`STRUCTURE_STEM`、`SCORES_FILENAME` | 结果目录内各阶段的相对路径、顶层日志、结构文件和评分汇总的名称。使用自定义布局时，分步命令应使用同一份配置。 |
 | `MSA_WORKERS`、`MSA_TIMEOUT`、`MSA_HASH_DEPTH`、`SCORE_PAE_CUTOFF`、`SCORE_DISTANCE_CUTOFF` | MSA 与评分的默认参数。 |
 
@@ -244,8 +244,8 @@ CSV 也保留后端提供的原始置信度摘要。对于旧的多链输入，C
 
 | 问题 | 排查方法 |
 | --- | --- |
-| `doctor` 找不到 CUDA 后端 | 运行 `check --model <模型名>` 编译后端，或用 `--cuda-dir` 指向包含该模型所需二进制文件的目录。 |
-| `check` 找不到可用的 `nvcc` | 指定已有 Toolkit 的 `CUDA_HOME` 或安装兼容版本。也可以用 `--cuda-dir` 复用已编译的后端。[处理步骤](#找不到-nvcc-时) |
+| `doctor` 找不到 CUDA 后端 | 运行 `create --model <模型名>` 编译后端，或用 `--cuda-dir` 指向包含该模型所需二进制文件的目录。 |
+| `create` 无法自动准备 Toolkit | 检查 Conda、驱动版本以及安装日志。可用 `CUDA_HOME` 指定已安装的 Toolkit，或通过 `--cuda-dir` 复用编译结果。[处理步骤](#cuda-toolkit-的自动准备) |
 | MSA 服务返回 HTTP 401 或 403 | 核对 `--msa-server` 和当前终端的授权账号。`doctor` 通过表示本地配置有效，远程访问权限在实际生成时验证。 |
 | MSA 超时或缺少 `0.a3m` | 查看顶层 `msa.log`，确认服务任务状态和结果格式。重试同一结果目录会复用已校验成功的 A3M。 |
 | CUDA 后端报告显存不足 | 查看 `infer.log` 和 `doctor` 的可用显存。显存占用随模型、链长度和比对规模变化。选择单个模型可单独定位失败。 |

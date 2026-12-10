@@ -19,11 +19,15 @@ CORE_PACKAGES = ("biopython", "numpy", "pandas", "tqdm", "matplotlib", "seaborn"
 RUNTIME_HOME = Path("~/.local/share")
 RUNTIME_DIRNAME = "structppi-tools"
 RUNTIME_FILENAME = "runtime.json"
+CREATE_ALIASES = ("creat", "check")
+CONDA_FORGE_CHANNEL = "conda-forge"
 CUDA_DIR_ENV = "COLABFOLD_CUDA_DIR"
 CUDA_REPOSITORY = "https://github.com/sokrypton/colabfold-cuda.git"
 CUDA_REVISION = "d136a12e8f5b71f02815318601f29fe069fb5177"
-CUDA_TOOLKIT_MIN_VERSION = (12, 0)
+CUDA_TOOLKIT_MIN_VERSION = (12, 1)
 CUDA_TOOLKIT_BLACKWELL_MIN_VERSION = (12, 8)
+CUDA_TOOLKIT_CONDA_RELEASES = ("12.8.1", "12.6.3", "12.4.1", "12.2.2", "12.1.1")
+MANAGED_CUDA_TOOLKITS_DIR = "cuda-toolkit"
 CUDA_TOOLKIT_INSTALL_GUIDE = "https://docs.nvidia.com/cuda/cuda-installation-guide-linux/"
 WEIGHTS_DIR = Path("~/.cache/localfold")
 

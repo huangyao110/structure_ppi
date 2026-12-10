@@ -87,12 +87,16 @@ def executable(value: str | Path | None) -> Path | None:
     return Path(found).absolute() if found else None
 
 
-def conda_executable(env_name: str, program: str) -> Path | None:
+def conda_bases() -> list[Path]:
     candidates = [Path(sys.base_prefix), Path.home() / "miniconda3", Path.home() / "miniforge3"]
     if os.environ.get("CONDA_PREFIX"):
         prefix = Path(os.environ["CONDA_PREFIX"])
         candidates.insert(0, prefix.parent.parent if prefix.parent.name == "envs" else prefix)
-    for base in dict.fromkeys(candidates):
+    return list(dict.fromkeys(candidates))
+
+
+def conda_executable(env_name: str, program: str) -> Path | None:
+    for base in conda_bases():
         path = executable(base / "envs" / env_name / "bin" / program)
         if path is not None:
             return path
@@ -119,6 +123,23 @@ def command_error(output: str) -> str:
 def install_command(command: list[str | Path], cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
     print(f"+ {shlex.join(map(str, command))}", flush=True)
     subprocess.run(command, cwd=cwd, env=env, check=True)
+
+
+def locate_conda() -> Path:
+    for candidate in (os.environ.get("CONDA_EXE"), "conda", *(base / "bin" / "conda" for base in conda_bases())):
+        conda = executable(candidate)
+        if conda is not None:
+            return conda
+    raise RuntimeError("Conda is needed to create this dependency in user space. Install Miniconda or load Conda and rerun create.")
+
+
+def install_conda_prefix(prefix: Path, channels: tuple[str, ...], package: str) -> None:
+    conda = locate_conda()
+    action = "install" if (prefix / "conda-meta" / "history").is_file() else "create"
+    prefix.parent.mkdir(parents=True, exist_ok=True)
+    channel_args = [arg for channel in channels for arg in ("-c", channel)]
+    print(f"[INFO] Preparing {package} in {prefix}", flush=True)
+    install_command([conda, action, "--yes", "--prefix", prefix, "--override-channels", *channel_args, package])
 
 
 def install_venv(root: Path, interpreter: Path, packages: tuple[str, ...], import_code: str) -> Path:
@@ -150,7 +171,11 @@ def choose_esm(explicit: str | None, settings: dict[str, str], root: Path) -> Pa
         raise RuntimeError(f"The ESMFold2 API is unavailable in {explicit}")
     python = executable(f"python{ESMFOLD2_PYTHON}")
     if python is None:
-        raise RuntimeError(f"Install Python {ESMFOLD2_PYTHON} or provide --esm-python for the Python ESMFold2 commands")
+        prefix = root / "esmfold2-python"
+        python = executable(prefix / "bin/python")
+        if python is None:
+            install_conda_prefix(prefix, (config.CONDA_FORGE_CHANNEL,), f"python={ESMFOLD2_PYTHON}")
+            python = prefix / "bin/python"
     return install_venv(root / "esmfold2", python, (*config.CORE_PACKAGES, config.ESMFOLD2_REQUIREMENT), ESM_PROBE)
 
 
@@ -185,10 +210,15 @@ def cuda_toolkit_candidates() -> list[Path]:
     return [*candidates, *(root / "bin" / "nvcc" for root in roots)]
 
 
-def find_nvcc(minimum: tuple[int, int]) -> Path:
+class NvccUnavailable(RuntimeError):
+    """No suitable compiler was found in the selected locations."""
+
+
+def find_nvcc(minimum: tuple[int, int], candidates: list[Path] | None = None) -> Path:
     checked = set()
     problems = []
-    candidates = cuda_toolkit_candidates()
+    if candidates is None:
+        candidates = cuda_toolkit_candidates()
     for candidate in candidates:
         nvcc = executable(candidate)
         if nvcc is None:
@@ -211,16 +241,43 @@ def find_nvcc(minimum: tuple[int, int]) -> Path:
     major, minor = minimum
     problem = "No executable nvcc was found" if not checked else "No compatible CUDA Toolkit was found"
     locations = "\n".join(f"  {item}" for item in (problems or candidates))
-    raise RuntimeError(
+    raise NvccUnavailable(
         f"{problem}. Building colabfold-cuda requires CUDA Toolkit {major}.{minor} or newer.\n"
         f"Compiler locations checked:\n{locations}\n"
-        "If the Toolkit is installed elsewhere, set CUDA_HOME to its installation directory and rerun check.\n"
+        "If the Toolkit is installed elsewhere, set CUDA_HOME to its installation directory and rerun create.\n"
         "To reuse compiled CUDA binaries, pass --cuda-dir with the directory containing them.\n"
         f"CUDA Toolkit installation guide: {config.CUDA_TOOLKIT_INSTALL_GUIDE}"
     )
 
 
-def cuda_build_compiler() -> Path:
+def driver_cuda_version() -> tuple[int, int]:
+    try:
+        driver = ctypes.CDLL("libcuda.so.1")
+        version = ctypes.c_int()
+        status = driver.cuDriverGetVersion(ctypes.byref(version))
+    except (OSError, AttributeError) as exc:
+        raise RuntimeError(f"Cannot query the NVIDIA driver's supported CUDA version: {exc}") from exc
+    if status or version.value <= 0:
+        raise RuntimeError(f"Cannot determine the NVIDIA driver's supported CUDA version (code {status})")
+    return version.value // 1000, version.value % 1000 // 10
+
+
+def provision_cuda_toolkit(root: Path, minimum: tuple[int, int]) -> Path:
+    supported = driver_cuda_version()
+    for release in config.CUDA_TOOLKIT_CONDA_RELEASES:
+        major, minor, _ = map(int, release.split("."))
+        if minimum <= (major, minor) <= supported:
+            prefix = root / config.MANAGED_CUDA_TOOLKITS_DIR / release
+            print(f"[INFO] NVIDIA driver supports CUDA {supported[0]}.{supported[1]}; selecting Toolkit {release}", flush=True)
+            install_conda_prefix(prefix, (f"nvidia/label/cuda-{release}", config.CONDA_FORGE_CHANNEL), "cuda-toolkit")
+            return find_nvcc(minimum, [prefix / "bin/nvcc"])
+    raise RuntimeError(
+        f"The driver advertises CUDA {supported[0]}.{supported[1]}. Automatic setup requires a compatible Toolkit "
+        f"of at least {minimum[0]}.{minimum[1]}. Ask the system administrator about upgrading the NVIDIA driver."
+    )
+
+
+def cuda_build_compiler(root: Path) -> Path:
     gpus_ok, message, gpus = gpu_information()
     if not gpus_ok:
         raise RuntimeError(f"Cannot build colabfold-cuda: {message}. Verify that nvidia-smi lists the NVIDIA GPU.")
@@ -229,7 +286,14 @@ def cuda_build_compiler() -> Path:
         raise RuntimeError(f"CUDA build tools missing: {', '.join(missing)}. Install these tools or reuse a compiled backend with --cuda-dir.")
     blackwell_or_newer = any(int(gpu[2].split(".")[0]) >= 10 for gpu in gpus)
     minimum = config.CUDA_TOOLKIT_BLACKWELL_MIN_VERSION if blackwell_or_newer else config.CUDA_TOOLKIT_MIN_VERSION
-    return find_nvcc(minimum)
+    managed = sorted((root / config.MANAGED_CUDA_TOOLKITS_DIR).glob("*/bin/nvcc"), reverse=True)
+    try:
+        return find_nvcc(minimum, [*cuda_toolkit_candidates(), *managed])
+    except NvccUnavailable as missing:
+        try:
+            return provision_cuda_toolkit(root, minimum)
+        except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+            raise RuntimeError(f"{missing}\nAutomatic Toolkit setup failed: {exc}") from exc
 
 
 def build_cuda(root: Path, nvcc: Path, binaries: tuple[str, ...]) -> Path:
@@ -244,10 +308,23 @@ def build_cuda(root: Path, nvcc: Path, binaries: tuple[str, ...]) -> Path:
         install_command(["git", "fetch", "--depth", "1", "origin", config.CUDA_REVISION], cwd=root)
         install_command(["git", "checkout", "--detach", "FETCH_HEAD"], cwd=root)
     install_command(["git", "submodule", "update", "--init", "--recursive", "--depth", "1"], cwd=root)
-    cuda_toolkit = nvcc.resolve().parent.parent
+    real_nvcc = nvcc.resolve()
+    roots = (nvcc.parent.parent, real_nvcc.parent.parent)
+    conda_prefix = next((path for path in roots if (path / "conda-meta" / "history").is_file()), None)
+    cuda_toolkit = conda_prefix or real_nvcc.parent.parent
+    compiler_bin = (real_nvcc if conda_prefix is not None else nvcc).parent
     command = ["bash", "build.sh", *(name.removeprefix("cf-") for name in binaries), f"--cuda-home={cuda_toolkit}"]
     build_env = {**os.environ, "CUDA_HOME": str(cuda_toolkit),
-                 "PATH": os.pathsep.join((str(nvcc.parent), os.environ.get("PATH", os.defpath)))}
+                 "PATH": os.pathsep.join((str(compiler_bin), os.environ.get("PATH", os.defpath)))}
+    if conda_prefix is not None:
+        toolkit_roots = [conda_prefix, *sorted((conda_prefix / "targets").glob("*"))]
+        libdirs = os.pathsep.join(str(path / "lib") for path in toolkit_roots if (path / "lib").is_dir())
+        includes = os.pathsep.join(str(path / "include") for path in toolkit_roots if (path / "include").is_dir())
+        if libdirs:
+            command.append(f"--rpath={libdirs}")
+            build_env["LIBRARY_PATH"] = os.pathsep.join(filter(None, (libdirs, build_env.get("LIBRARY_PATH"))))
+        if includes:
+            build_env["CPATH"] = os.pathsep.join(filter(None, (includes, build_env.get("CPATH"))))
     install_command(command, cwd=root, env=build_env)
     return root
 
@@ -289,7 +366,7 @@ def write_runtime(root: Path, settings: dict) -> None:
             temporary.unlink(missing_ok=True)
 
 
-def check(args: argparse.Namespace) -> int:
+def create(args: argparse.Namespace) -> int:
     root = args.env_dir
     root.mkdir(parents=True, exist_ok=True)
     print(f"Environment directory: {root}", flush=True)
@@ -299,7 +376,7 @@ def check(args: argparse.Namespace) -> int:
         models = selected_models(args.model)
         binaries = selected_binaries(models)
         cuda_dir = find_cuda_backend(args.cuda_dir, previous, root, binaries)
-        nvcc = cuda_build_compiler() if cuda_dir is None else None
+        nvcc = cuda_build_compiler(root) if cuda_dir is None else None
         python = install_venv(root / "venv", Path(sys.executable), config.CORE_PACKAGES, CORE_PROBE)
         if nvcc is not None:
             cuda_dir = build_cuda(root / "colabfold-cuda", nvcc, binaries)
@@ -309,9 +386,12 @@ def check(args: argparse.Namespace) -> int:
             settings["esm_python"] = str(choose_esm(args.esm_python, previous, root))
         elif "esm_python" in previous:
             settings["esm_python"] = previous["esm_python"]
+        status = doctor(args, settings)
+        if status:
+            return status
         write_runtime(root, settings)
     print(f"Saved environment settings to {root / config.RUNTIME_FILENAME}")
-    return doctor(args)
+    return 0
 
 
 def cuda_driver() -> tuple[bool, str]:
@@ -329,9 +409,10 @@ def cuda_driver() -> tuple[bool, str]:
         return False, str(exc)
 
 
-def doctor(args: argparse.Namespace) -> int:
+def doctor(args: argparse.Namespace, settings: dict | None = None) -> int:
     root = args.env_dir
-    settings = read_runtime(root)
+    if settings is None:
+        settings = read_runtime(root)
     models = selected_models(args.model or settings.get("models"))
     failed = []
 
@@ -349,7 +430,7 @@ def doctor(args: argparse.Namespace) -> int:
 
     print(f"Environment directory: {root}")
     python = Path(settings.get("python", sys.executable))
-    check_command("Project Python dependencies", [python, "-B", "-c", CORE_PROBE], "Run check to install a Python environment")
+    check_command("Project Python dependencies", [python, "-B", "-c", CORE_PROBE], "Run create to install a Python environment")
     try:
         server_settings()
         report("MSA HTTP client", True, "server settings valid; access is checked during MSA generation")
@@ -359,7 +440,7 @@ def doctor(args: argparse.Namespace) -> int:
     cuda_dir = configured_path(args.cuda_dir or os.environ.get(config.CUDA_DIR_ENV) or settings.get("cuda_dir"))
     for name in selected_binaries(models):
         binary = executable(cuda_dir / name if cuda_dir else name)
-        check_command(name, [binary, "--help"] if binary else None, "Run check or provide --cuda-dir")
+        check_command(name, [binary, "--help"] if binary else None, "Run create or provide --cuda-dir")
     device_ok, message = cuda_driver()
     report("CUDA driver", device_ok, message)
     gpu_ok, message, gpus = gpu_information()
@@ -383,7 +464,7 @@ def doctor(args: argparse.Namespace) -> int:
         esm_path = args.esm_python or settings.get("esm_python")
         esm_python = executable(esm_path) if esm_path else conda_executable("esmfold2", "python") or Path(sys.executable)
         check_command("Python ESMFold2", [esm_python, "-B", "-c", ESM_PROBE] if esm_python else None,
-                      "Run check --with-esm-python or provide --esm-python")
+                      "Run create --with-esm-python or provide --esm-python")
 
     weights = (args.weights_dir or config.WEIGHTS_DIR).expanduser().resolve()
     ancestor = next(path for path in (weights, *weights.parents) if path.is_dir())
@@ -406,10 +487,15 @@ def doctor(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     action = args.pop(0)
-    parser = argparse.ArgumentParser(prog=f"main.py {action}", description=__doc__)
+    if action in config.CREATE_ALIASES:
+        action = "create"
+    description = "Create a local runtime and verify it before saving the configuration." if action == "create" else (
+        "Check whether the existing local runtime is ready to use."
+    )
+    parser = argparse.ArgumentParser(prog=f"main.py {action}", description=description)
     parser.add_argument("--env-dir", type=Path, default=environment_dir(), help="Directory for the managed environment")
     parser.add_argument("--cuda-dir", help="Use an existing built colabfold-cuda checkout")
-    model_default = "all CUDA models and Python ESMFold2" if action == "check" else "models saved by check, or the full environment"
+    model_default = "all CUDA models and Python ESMFold2" if action == "create" else "models saved by create, or the full environment"
     parser.add_argument("--model", choices=(*config.MODELS, "all"), action="append",
                         help=f"Select CUDA models (repeatable). Default: {model_default}")
     parser.add_argument("--esm-python", help=f"Use an existing Python {ESMFOLD2_PYTHON} ESMFold2 environment")
@@ -418,6 +504,6 @@ def main(argv: list[str] | None = None) -> int:
     options = parser.parse_args(args)
     options.env_dir = options.env_dir.expanduser().resolve()
     try:
-        return check(options) if action == "check" else doctor(options)
+        return create(options) if action == "create" else doctor(options)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"{action}: {exc}\n")
