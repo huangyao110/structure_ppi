@@ -22,6 +22,9 @@ RUNTIME_FILENAME = "runtime.json"
 CUDA_DIR_ENV = "COLABFOLD_CUDA_DIR"
 CUDA_REPOSITORY = "https://github.com/sokrypton/colabfold-cuda.git"
 CUDA_REVISION = "d136a12e8f5b71f02815318601f29fe069fb5177"
+CUDA_TOOLKIT_MIN_VERSION = (12, 0)
+CUDA_TOOLKIT_BLACKWELL_MIN_VERSION = (12, 8)
+CUDA_TOOLKIT_INSTALL_GUIDE = "https://docs.nvidia.com/cuda/cuda-installation-guide-linux/"
 WEIGHTS_DIR = Path("~/.cache/localfold")
 
 

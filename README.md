@@ -48,6 +48,20 @@ python main.py check --model af2 \
   --cuda-dir /opt/colabfold-cuda
 ```
 
+#### 找不到 `nvcc` 时
+
+`nvcc` 是 CUDA Toolkit 提供的编译器。`check` 会先尝试复用模型所需的 CUDA 二进制，再决定是否从源码编译。需要编译时，它会在 `CUDA_HOME`、`CUDA_PATH`、当前 `PATH`、已激活的 Conda 环境和常见的系统安装目录中寻找兼容的 `nvcc`，并显示选中的版本和位置。已有可用的 CUDA 二进制时，可以直接用上面的 `--cuda-dir` 示例复用。
+
+检测失败时，先确认机器上是否安装了 Toolkit。若它位于自定义目录，把 `CUDA_HOME` 设为包含 `bin/nvcc` 的目录。下面以 `/opt/cuda-12.8` 为例，实际路径由你的安装位置决定。
+
+```bash
+export CUDA_HOME=/opt/cuda-12.8
+"$CUDA_HOME/bin/nvcc" --version
+python main.py check --model af2
+```
+
+如果机器缺少 Toolkit，按 NVIDIA 指南安装适合本机系统的版本。该项目在常规 GPU 上从 CUDA 12.0 起支持源码编译，Blackwell 需要 CUDA 12.8 或更高版本。`nvidia-smi` 可以检查驱动和 GPU，Toolkit 的版本由 `nvcc --version` 显示。[NVIDIA CUDA Toolkit 安装指南](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/)
+
 使用自定义安装目录时，为该次安装和后续命令设置同一个环境变量。
 
 ```bash
@@ -231,6 +245,7 @@ CSV 也保留后端提供的原始置信度摘要。对于旧的多链输入，C
 | 问题 | 排查方法 |
 | --- | --- |
 | `doctor` 找不到 CUDA 后端 | 运行 `check --model <模型名>` 编译后端，或用 `--cuda-dir` 指向包含该模型所需二进制文件的目录。 |
+| `check` 找不到可用的 `nvcc` | 指定已有 Toolkit 的 `CUDA_HOME` 或安装兼容版本。也可以用 `--cuda-dir` 复用已编译的后端。[处理步骤](#找不到-nvcc-时) |
 | MSA 服务返回 HTTP 401 或 403 | 核对 `--msa-server` 和当前终端的授权账号。`doctor` 通过表示本地配置有效，远程访问权限在实际生成时验证。 |
 | MSA 超时或缺少 `0.a3m` | 查看顶层 `msa.log`，确认服务任务状态和结果格式。重试同一结果目录会复用已校验成功的 A3M。 |
 | CUDA 后端报告显存不足 | 查看 `infer.log` 和 `doctor` 的可用显存。显存占用随模型、链长度和比对规模变化。选择单个模型可单独定位失败。 |

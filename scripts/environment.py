@@ -116,9 +116,9 @@ def command_error(output: str) -> str:
     return output.splitlines()[-1] if output else "command returned a nonzero exit status"
 
 
-def install_command(command: list[str | Path], cwd: Path | None = None) -> None:
+def install_command(command: list[str | Path], cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
     print(f"+ {shlex.join(map(str, command))}", flush=True)
-    subprocess.run(command, cwd=cwd, check=True)
+    subprocess.run(command, cwd=cwd, env=env, check=True)
 
 
 def install_venv(root: Path, interpreter: Path, packages: tuple[str, ...], import_code: str) -> Path:
@@ -168,23 +168,71 @@ def gpu_information() -> tuple[bool, str, list[tuple[str, str, str, str, str]]]:
     return bool(supported), "compute capability 7.5 or newer is required", gpus
 
 
-def build_cuda(root: Path, cuda_toolkit: str | None, binaries: tuple[str, ...]) -> Path:
+def cuda_toolkit_candidates() -> list[Path]:
+    candidates = []
+    for name in ("CUDA_HOME", "CUDA_PATH"):
+        configured = os.environ.get(name)
+        if configured:
+            candidates.append(Path(configured).expanduser().absolute() / "bin" / "nvcc")
+    nvcc = executable("nvcc")
+    if nvcc is not None:
+        candidates.append(nvcc)
+    conda = os.environ.get("CONDA_PREFIX")
+    if conda:
+        candidates.append(Path(conda).expanduser().absolute() / "bin" / "nvcc")
+    roots = [Path("/usr/local/cuda"), Path("/opt/cuda"), Path("/usr/lib/cuda")]
+    roots.extend(sorted(Path("/usr/local").glob("cuda-*"), reverse=True))
+    return [*candidates, *(root / "bin" / "nvcc" for root in roots)]
+
+
+def find_nvcc(minimum: tuple[int, int]) -> Path:
+    checked = set()
+    problems = []
+    candidates = cuda_toolkit_candidates()
+    for candidate in candidates:
+        nvcc = executable(candidate)
+        if nvcc is None:
+            continue
+        real_path = nvcc.resolve()
+        if real_path in checked:
+            continue
+        checked.add(real_path)
+        ok, output = probe([nvcc, "--version"], timeout=10)
+        match = re.search(r"release (\d+)\.(\d+)", output) if ok else None
+        if match is None:
+            problems.append(f"{nvcc}: {command_error(output)}")
+            continue
+        version = tuple(map(int, match.groups()))
+        if version >= minimum:
+            print(f"[OK] CUDA Toolkit {match[1]}.{match[2]}: {nvcc}", flush=True)
+            return nvcc
+        problems.append(f"{nvcc} reports CUDA {match[1]}.{match[2]}")
+
+    major, minor = minimum
+    problem = "No executable nvcc was found" if not checked else "No compatible CUDA Toolkit was found"
+    locations = "\n".join(f"  {item}" for item in (problems or candidates))
+    raise RuntimeError(
+        f"{problem}. Building colabfold-cuda requires CUDA Toolkit {major}.{minor} or newer.\n"
+        f"Compiler locations checked:\n{locations}\n"
+        "If the Toolkit is installed elsewhere, set CUDA_HOME to its installation directory and rerun check.\n"
+        "To reuse compiled CUDA binaries, pass --cuda-dir with the directory containing them.\n"
+        f"CUDA Toolkit installation guide: {config.CUDA_TOOLKIT_INSTALL_GUIDE}"
+    )
+
+
+def cuda_build_compiler() -> Path:
     gpus_ok, message, gpus = gpu_information()
     if not gpus_ok:
-        raise RuntimeError(f"Cannot build colabfold-cuda: {message}")
-    missing = [name for name in ("git", "bash", "g++", "nvcc") if executable(name) is None]
+        raise RuntimeError(f"Cannot build colabfold-cuda: {message}. Verify that nvidia-smi lists the NVIDIA GPU.")
+    missing = [name for name in ("git", "bash", "g++") if executable(name) is None]
     if missing:
-        raise RuntimeError(f"CUDA build tools missing: {', '.join(missing)}")
-    nvcc_ok, output = probe(["nvcc", "--version"], timeout=10)
-    version = re.search(r"release (\d+)\.(\d+)", output)
-    if not nvcc_ok or version is None:
-        raise RuntimeError("Could not determine the CUDA toolkit version")
-    toolkit_version = tuple(map(int, version.groups()))
-    if toolkit_version < (12, 0) or (
-        any(int(gpu[2].split(".")[0]) >= 10 for gpu in gpus) and toolkit_version < (12, 8)
-    ):
-        raise RuntimeError("colabfold-cuda requires CUDA 12 or newer, and CUDA 12.8 or newer on Blackwell")
+        raise RuntimeError(f"CUDA build tools missing: {', '.join(missing)}. Install these tools or reuse a compiled backend with --cuda-dir.")
+    blackwell_or_newer = any(int(gpu[2].split(".")[0]) >= 10 for gpu in gpus)
+    minimum = config.CUDA_TOOLKIT_BLACKWELL_MIN_VERSION if blackwell_or_newer else config.CUDA_TOOLKIT_MIN_VERSION
+    return find_nvcc(minimum)
 
+
+def build_cuda(root: Path, nvcc: Path, binaries: tuple[str, ...]) -> Path:
     if not (root / ".git").is_dir():
         install_command(["git", "init", "--quiet", root])
         install_command(["git", "remote", "add", "origin", config.CUDA_REPOSITORY], cwd=root)
@@ -196,14 +244,15 @@ def build_cuda(root: Path, cuda_toolkit: str | None, binaries: tuple[str, ...]) 
         install_command(["git", "fetch", "--depth", "1", "origin", config.CUDA_REVISION], cwd=root)
         install_command(["git", "checkout", "--detach", "FETCH_HEAD"], cwd=root)
     install_command(["git", "submodule", "update", "--init", "--recursive", "--depth", "1"], cwd=root)
-    command = ["bash", "build.sh", *(name.removeprefix("cf-") for name in binaries)]
-    if cuda_toolkit:
-        command.append(f"--cuda-home={cuda_toolkit}")
-    install_command(command, cwd=root)
+    cuda_toolkit = nvcc.resolve().parent.parent
+    command = ["bash", "build.sh", *(name.removeprefix("cf-") for name in binaries), f"--cuda-home={cuda_toolkit}"]
+    build_env = {**os.environ, "CUDA_HOME": str(cuda_toolkit),
+                 "PATH": os.pathsep.join((str(nvcc.parent), os.environ.get("PATH", os.defpath)))}
+    install_command(command, cwd=root, env=build_env)
     return root
 
 
-def choose_cuda(explicit: str | None, settings: dict[str, str], root: Path, binaries: tuple[str, ...]) -> Path:
+def find_cuda_backend(explicit: str | None, settings: dict, root: Path, binaries: tuple[str, ...]) -> Path | None:
     requested = configured_path(explicit or os.environ.get(config.CUDA_DIR_ENV))
     directories = [requested] if requested else [configured_path(settings.get("cuda_dir")), root / "colabfold-cuda"]
     if not requested:
@@ -216,7 +265,7 @@ def choose_cuda(explicit: str | None, settings: dict[str, str], root: Path, bina
             return directory
     if requested:
         raise RuntimeError(f"Expected working {', '.join(binaries)} in {requested}")
-    return build_cuda(root / "colabfold-cuda", os.environ.get("CUDA_HOME"), binaries)
+    return None
 
 
 def selected_models(requested: list[str] | None) -> tuple[str, ...]:
@@ -247,9 +296,13 @@ def check(args: argparse.Namespace) -> int:
     with (root / ".install.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         previous = read_runtime(root)
-        python = install_venv(root / "venv", Path(sys.executable), config.CORE_PACKAGES, CORE_PROBE)
         models = selected_models(args.model)
-        cuda_dir = choose_cuda(args.cuda_dir, previous, root, selected_binaries(models))
+        binaries = selected_binaries(models)
+        cuda_dir = find_cuda_backend(args.cuda_dir, previous, root, binaries)
+        nvcc = cuda_build_compiler() if cuda_dir is None else None
+        python = install_venv(root / "venv", Path(sys.executable), config.CORE_PACKAGES, CORE_PROBE)
+        if nvcc is not None:
+            cuda_dir = build_cuda(root / "colabfold-cuda", nvcc, binaries)
         settings = dict(python=str(python), cuda_dir=str(cuda_dir))
         settings["models"] = list(models)
         if args.with_esm_python or args.esm_python or args.model is None:

@@ -1,6 +1,9 @@
 import argparse
+import os
 import sys
 from pathlib import Path
+
+import pytest
 
 from scripts import environment
 
@@ -52,6 +55,7 @@ def test_check_and_doctor_can_use_an_af2_only_environment(tmp_path, monkeypatch,
 
     monkeypatch.setattr(environment, "probe", probe)
     monkeypatch.setattr(environment, "install_venv", lambda *args: Path(sys.executable))
+    monkeypatch.setattr(environment, "cuda_build_compiler", unexpected)
     monkeypatch.setattr(environment, "build_cuda", unexpected)
     monkeypatch.setattr(environment, "choose_esm", unexpected)
     monkeypatch.setattr(environment, "cuda_driver", lambda: (True, "one device"))
@@ -99,7 +103,6 @@ def test_check_defaults_to_http_even_with_an_old_protenix_setting(tmp_path, monk
         "python": sys.executable, "cuda_dir": str(tmp_path), "protenix": "/unavailable/protenix",
     })
     monkeypatch.setattr(environment, "install_venv", lambda *args: Path(sys.executable))
-    monkeypatch.setattr(environment, "choose_cuda", lambda *args: tmp_path)
     monkeypatch.setattr(environment, "probe", lambda *args: (True, ""))
     monkeypatch.setattr(environment, "cuda_driver", lambda: (True, "one device"))
     monkeypatch.setattr(environment, "gpu_information", lambda: (True, "ready", []))
@@ -113,3 +116,66 @@ def test_check_defaults_to_http_even_with_an_old_protenix_setting(tmp_path, monk
     output = capsys.readouterr().out
     assert "[OK] MSA HTTP client" in output
     assert "Protenix MSA" not in output
+
+
+def test_build_uses_nvcc_from_cuda_home_outside_path(tmp_path, monkeypatch):
+    toolkit = tmp_path / "my toolkit"
+    nvcc = toolkit / "bin" / "nvcc"
+    nvcc.parent.mkdir(parents=True)
+    nvcc.touch(mode=0o755)
+    monkeypatch.setenv("CUDA_HOME", str(toolkit))
+    monkeypatch.setenv("PATH", str(tmp_path / "other-bin"))
+    checkout = tmp_path / "colabfold-cuda"
+    (checkout / ".git").mkdir(parents=True)
+    calls = []
+
+    def probe(command, timeout=30):
+        if command[0] == nvcc:
+            return True, "Cuda compilation tools, release 12.8, V12.8.93"
+        if "get-url" in command:
+            return True, environment.config.CUDA_REPOSITORY
+        assert "rev-parse" in command
+        return True, environment.config.CUDA_REVISION
+
+    monkeypatch.setattr(environment, "probe", probe)
+    monkeypatch.setattr(environment, "install_command", lambda command, **kwargs: calls.append((command, kwargs)))
+    assert environment.executable("nvcc") is None
+    compiler = environment.find_nvcc((12, 8))
+    assert compiler == nvcc
+    environment.build_cuda(checkout, compiler, ("cf-af2",))
+    command, kwargs = calls[-1]
+    assert command == ["bash", "build.sh", "af2", f"--cuda-home={toolkit}"]
+    assert kwargs["env"]["CUDA_HOME"] == str(toolkit)
+    assert kwargs["env"]["PATH"].split(os.pathsep)[0] == str(nvcc.parent)
+    assert os.environ["PATH"] == str(tmp_path / "other-bin")
+
+
+def test_find_nvcc_skips_an_incompatible_toolkit(tmp_path, monkeypatch):
+    old = tmp_path / "old-nvcc"
+    new = tmp_path / "new-nvcc"
+    for path in (old, new):
+        path.touch(mode=0o755)
+    monkeypatch.setattr(environment, "cuda_toolkit_candidates", lambda: [old, new])
+    monkeypatch.setattr(environment, "probe", lambda command, **_: (
+        True, "Cuda compilation tools, release 12.6" if command[0] == old else "Cuda compilation tools, release 12.8",
+    ))
+    assert environment.find_nvcc((12, 8)) == new
+
+
+def test_check_reports_missing_nvcc_before_installing_packages(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(environment, "find_cuda_backend", lambda *args: None)
+    monkeypatch.setattr(environment, "cuda_toolkit_candidates", lambda: [tmp_path / "missing" / "nvcc"])
+    monkeypatch.setattr(environment, "gpu_information", lambda: (True, "ready", [("GPU", "595", "12.0", "1", "1")]))
+    monkeypatch.setattr(environment, "executable", lambda value: Path(value) if value in ("git", "bash", "g++") else None)
+
+    def unexpected(*args):
+        pytest.fail("check should identify the missing Toolkit before installing Python packages")
+
+    monkeypatch.setattr(environment, "install_venv", unexpected)
+    with pytest.raises(SystemExit) as exc:
+        environment.main(["check", "--env-dir", str(tmp_path / "runtime"), "--model", "af2"])
+    assert exc.value.code == 1
+    stderr = capsys.readouterr().err
+    assert "No executable nvcc was found" in stderr
+    assert "CUDA Toolkit 12.8 or newer" in stderr
+    assert "CUDA_HOME" in stderr and "--cuda-dir" in stderr
