@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 from collections import deque
+from importlib import metadata
 from pathlib import Path
 from tempfile import NamedTemporaryFile, mkdtemp
 
@@ -146,6 +147,37 @@ def command_error(output: str) -> str:
 def install_command(command: list[str | Path], cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
     print(f"+ {shlex.join(map(str, command))}", flush=True)
     subprocess.run(command, cwd=cwd, env=env, check=True)
+
+
+def installed_commit() -> str | None:
+    try:
+        record = metadata.distribution("structppi").read_text("direct_url.json")
+    except metadata.PackageNotFoundError:
+        return None
+    return json.loads(record or "{}").get("vcs_info", {}).get("commit_id")
+
+
+def update_package(with_esm_python: bool) -> None:
+    repo = f"{config.PROJECT_URL}.git"
+    ref = f"refs/heads/{config.UPDATE_BRANCH}"
+    result = subprocess.check_output(["git", "ls-remote", "--exit-code", repo, ref], text=True, timeout=60)
+    commit, branch = result.split()
+    if branch != ref or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError(f"Unexpected Git revision for {ref}")
+    if installed_commit() == commit and not with_esm_python:
+        print(f"structppi is up to date ({commit[:12]})")
+        return
+
+    package = "structppi[esm-python]" if with_esm_python else "structppi"
+    source = f"{package} @ git+{repo}@{commit}"
+    pip = [sys.executable, "-m", "pip", "install"]
+    install_command([*pip, "--upgrade", source])
+    # pip can skip replacing a same-version package even when its Git revision changed.
+    if installed_commit() != commit:
+        install_command([*pip, "--force-reinstall", "--no-deps", source])
+    if installed_commit() != commit:
+        raise RuntimeError(f"Could not verify the installed commit. Expected {commit}")
+    print(f"Updated structppi to {metadata.version('structppi')} ({commit[:12]})")
 
 
 def locate_conda() -> Path:
@@ -589,6 +621,16 @@ def main(argv: list[str] | None = None) -> int:
     action = args.pop(0)
     if action in config.CREATE_ALIASES:
         action = "create"
+    if action == "update":
+        parser = argparse.ArgumentParser(prog=f"{Path(sys.argv[0]).name} update",
+                                         description="从 GitHub main 分支更新当前 Python 环境中的 structppi")
+        parser.add_argument("--with-esm-python", action="store_true", help="同时安装独立 Python ESMFold2 的可选依赖")
+        options = parser.parse_args(args)
+        try:
+            update_package(options.with_esm_python)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            parser.exit(1, f"update: {exc}\n")
+        return 0
     description = "Create a local runtime and verify it before saving the configuration." if action == "create" else (
         "Verify dependencies, fetch missing weights and run a small inference and scoring sample."
     )

@@ -11,6 +11,11 @@ else:
 CLI_NAME = "structppi" if __package__ else "python main.py"
 
 SUBCOMMANDS = {
+    "update": {
+        "script": "scripts/environment.py",
+        "help": "从 GitHub 更新当前 Python 环境中安装的 structppi",
+        "example": "structppi update",
+    },
     "create": {
         "script": "scripts/environment.py",
         "help": "创建适合本机的运行环境",
@@ -99,6 +104,7 @@ def build_help_parser() -> argparse.ArgumentParser:
         epilog=build_epilog(),
         add_help=False,
     )
+    parser.add_argument("--version", action="version", version=f"structppi {config.__version__}", help="显示版本号")
     subparsers = parser.add_subparsers(metavar="<子命令>")
     for cmd, info in SUBCOMMANDS.items():
         subparsers.add_parser(cmd, help=info["help"], add_help=False)
@@ -112,7 +118,7 @@ def run_subcommand(sub_cmd: str, script_args: list[str]) -> int:
         raise FileNotFoundError(f"脚本不存在: {script_path}")
     if script_args and script_args[0] == "--":
         script_args = script_args[1:]
-    if sub_cmd in {"create", "doctor"}:
+    if sub_cmd in {"create", "doctor", "update"}:
         return environment.main([sub_cmd, *script_args])
     try:
         environment.apply_runtime(sub_cmd)
@@ -131,6 +137,9 @@ def main() -> int:
         return 2
     if argv[0] in ("-h", "--help"):
         build_help_parser().print_help()
+        return 0
+    if argv == ["--version"]:
+        print(f"structppi {config.__version__}")
         return 0
     sub_cmd = argv[0]
     if sub_cmd in config.CREATE_ALIASES:

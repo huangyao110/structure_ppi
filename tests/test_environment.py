@@ -8,6 +8,43 @@ from types import SimpleNamespace
 import pytest
 
 from scripts import environment
+from main import run_subcommand
+
+
+@pytest.mark.parametrize("installed, extra, expected_options", [
+    (["old", "latest", "latest"], False, [["--upgrade"]]),
+    (["old", "old", "latest"], False, [["--upgrade"], ["--force-reinstall", "--no-deps"]]),
+    (["latest"], False, []),
+    (["latest", "latest", "latest"], True, [["--upgrade"]]),
+])
+def test_update_installs_remote_commit_in_current_python(monkeypatch, installed, extra, expected_options):
+    commit = "a" * 40
+    states = iter(installed)
+    repo = f"{environment.config.PROJECT_URL}.git"
+    ref = f"refs/heads/{environment.config.UPDATE_BRANCH}"
+
+    def git_command(command, **kwargs):
+        assert command == ["git", "ls-remote", "--exit-code", repo, ref]
+        return f"{commit}\t{ref}\n"
+
+    def direct_url(name):
+        assert name == "structppi"
+        state = next(states)
+        record = '{"vcs_info":{"commit_id":"%s"}}' % commit if state == "latest" else None
+        return SimpleNamespace(read_text=lambda filename: record)
+
+    calls = []
+    monkeypatch.setattr(environment.subprocess, "check_output", git_command)
+    monkeypatch.setattr(environment.metadata, "distribution", direct_url)
+    monkeypatch.setattr(environment.metadata, "version", lambda name: "0.2.0")
+    monkeypatch.setattr(environment, "install_command", calls.append)
+    monkeypatch.setattr(environment, "apply_runtime", lambda cmd: pytest.fail("update switched environments"))
+    assert run_subcommand("update", ["--with-esm-python"] if extra else []) == 0
+    package = "structppi[esm-python]" if extra else "structppi"
+    assert calls == [
+        [sys.executable, "-m", "pip", "install", *options, f"{package} @ git+{repo}@{commit}"]
+        for options in expected_options
+    ]
 
 
 def test_pip_install_uses_active_environment_over_old_default(tmp_path, monkeypatch):

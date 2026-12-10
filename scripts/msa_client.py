@@ -50,7 +50,7 @@ def server_urls(override: str | None = None) -> tuple[str, ...]:
 
 def request(url: str, authorization: str | None, timeout: float, form: dict | None = None):
     payload = urlencode(form).encode("utf-8") if form is not None else None
-    req = Request(url, data=payload, headers={"User-Agent": "structppi/0.1 (https://github.com/huangyao110/structure_ppi)"})
+    req = Request(url, data=payload, headers={"User-Agent": f"structppi/{config.__version__} ({config.PROJECT_URL})"})
     if authorization is not None:
         req.add_unredirected_header("Authorization", authorization)
     try:

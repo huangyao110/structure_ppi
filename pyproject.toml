@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "structppi"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Two-chain protein structure inference and interface scoring"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -18,6 +18,9 @@ esm-python = ["esm==3.4.1.post1"]
 
 [project.scripts]
 structppi = "structppi.main:main"
+
+[tool.hatch.version]
+path = "scripts/config.py"
 
 [tool.hatch.build]
 include = [

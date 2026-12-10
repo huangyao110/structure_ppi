@@ -4,6 +4,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+__version__ = "0.2.0"
+PROJECT_URL = "https://github.com/huangyao110/structure_ppi"
+UPDATE_BRANCH = "main"
+
+
 # MSA and environment setup
 COLABFOLD_MSA_URL = "https://api.colabfold.com"
 DEEPFOLD_MSA_URL = "https://plmmsa.deepfold.org/v2/colabfold/plmmsa"

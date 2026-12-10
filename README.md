@@ -2,7 +2,7 @@
 
 双链蛋白质复合物的结构推理与界面评分工具。输入两份单链 FASTA，依次生成多序列比对（MSA）、用本地 CUDA 模型预测复合物结构，再汇总各模型的界面置信度。每一步的输出和日志归入同一个结果目录。
 
-[快速开始](#快速开始) · [环境安装](#环境安装) · [MSA 服务与认证](#msa-服务与认证) · [分步运行](#分步运行) · [模型与参数](#模型与参数) · [结果与日志](#结果与日志) · [界面评分](#界面评分) · [常见问题](#常见问题)
+[快速开始](#快速开始) · [环境安装](#环境安装) · [更新已安装的包](#更新已安装的包) · [MSA 服务与认证](#msa-服务与认证) · [分步运行](#分步运行) · [模型与参数](#模型与参数) · [结果与日志](#结果与日志) · [界面评分](#界面评分) · [常见问题](#常见问题)
 
 ## 快速开始
 
@@ -31,9 +31,27 @@ structppi run -q query.fa -t target.fa --model af2 --result-dir results/pair-ab
 
 ### Python 和 GPU
 
-推荐 **Python 3.12**。主流程支持 Python 3.11 起，独立的 Python ESMFold2 两阶段命令使用 3.12。Conda 负责提供 Python 和 pip，`python -m pip install .` 会在当前环境安装项目、Python 依赖、上游预编译的 LocalFold 推理程序和 NVIDIA 数学库。安装新版本时，在更新后的仓库里重新执行这条 pip 命令。
+推荐 **Python 3.12**。主流程支持 Python 3.11 起，独立的 Python ESMFold2 两阶段命令使用 3.12。Conda 负责提供 Python 和 pip，`python -m pip install .` 会在当前环境安装项目、Python 依赖、上游预编译的 LocalFold 推理程序和 NVIDIA 数学库。
 
 Linux 预编译包支持 x86_64 和 aarch64，要求 glibc 2.28 或更高、NVIDIA T4 或更新的 GPU（计算能力 ≥ 7.5），以及 580 或更新的 NVIDIA 驱动。运行 `nvidia-smi` 可以查看驱动版本。权重下载与解压会用到系统的 `curl`、`gzip` 和 libzstd。使用预编译包可以省去 CUDA Toolkit 和编译器的安装。[LocalFold 预编译包与系统要求](https://pypi.org/project/localfold/0.1.4/)
+
+### 更新已安装的包
+
+激活安装 structppi 的 Conda 环境后，可以在任意目录更新到 GitHub `main` 分支的最新提交，并查看版本。
+
+```bash
+conda activate structppi
+structppi update
+structppi --version
+```
+
+如果旧版提示「未知子命令: update」，在同一环境中执行下面的命令完成首次升级。此后直接运行 `structppi update`。
+
+```bash
+python -m pip install --upgrade "git+https://github.com/huangyao110/structure_ppi.git@main"
+```
+
+使用独立 Python ESMFold2 命令的用户可运行 `structppi update --with-esm-python` 来一并更新可选依赖。直接运行仓库中 `python main.py` 的用户，可在仓库目录执行 `git pull --ff-only origin main` 更新源码。
 
 ### 用 doctor 验证安装
 
