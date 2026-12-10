@@ -30,6 +30,9 @@ CUDA_TOOLKIT_CONDA_RELEASES = ("12.8.1", "12.6.3", "12.4.1", "12.2.2", "12.1.1")
 MANAGED_CUDA_TOOLKITS_DIR = "cuda-toolkit"
 CUDA_TOOLKIT_INSTALL_GUIDE = "https://docs.nvidia.com/cuda/cuda-installation-guide-linux/"
 WEIGHTS_DIR = Path("~/.cache/localfold")
+DOCTOR_DEFAULT_MODEL = "af2"
+DOCTOR_RESULTS_DIR = "doctor-results"
+DOCTOR_SAMPLE_CHAINS = {"query": "AEKLAEELAKKLAE", "target": "GSVTQANLSTGQVA"}
 
 
 @dataclass(frozen=True)

@@ -1,0 +1,46 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "structppi"
+version = "0.1.0"
+description = "Two-chain protein structure inference and interface scoring"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "biopython", "numpy", "pandas", "tqdm", "matplotlib", "seaborn",
+    "localfold==0.1.4",
+]
+
+[project.optional-dependencies]
+esm-python = ["esm==3.4.1.post1"]
+
+[project.scripts]
+structppi = "structppi.main:main"
+
+[tool.hatch.build]
+include = [
+    "/main.py",
+    "/scripts/__init__.py",
+    "/scripts/config.py",
+    "/scripts/environment.py",
+    "/scripts/msa.py",
+    "/scripts/msa_cache.py",
+    "/scripts/msa_client.py",
+    "/scripts/infer_cuda.py",
+    "/scripts/calc_ipsae.py",
+    "/scripts/ipsae.py",
+    "/scripts/workflow.py",
+    "/scripts/esmfold2_common.py",
+    "/scripts/esmfold2_embed.py",
+    "/scripts/esmfold2_fold.py",
+    "/scripts/rename_msa_dirs_by_query_md5.py",
+    "/scripts/to_infer.py",
+    "/scripts/to_infer_pairs.py",
+    "/scripts/to_proteinx_input.py",
+    "/scripts/utils.py",
+]
+
+[tool.hatch.build.targets.wheel.sources]
+"" = "structppi"

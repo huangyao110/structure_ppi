@@ -7,73 +7,57 @@
 ## 快速开始
 
 ```bash
+conda create -n structppi python=3.12 pip -y
+conda activate structppi
 git clone https://github.com/huangyao110/structure_ppi.git
 cd structure_ppi
-python main.py create --model af2
+python -m pip install .
+structppi doctor --model af2
 ```
+
+看到 `Sample inference and scoring passed for af2` 表示当前环境已经在 GPU 上完成过一次 AF2 推理和评分。以后打开新终端，只需先运行 `conda activate structppi`，就可以从任意目录使用 `structppi`。
 
 准备 `query.fa` 和 `target.fa`，每份 FASTA 各含一条蛋白质链。序列使用标准氨基酸字母，未知残基用 `X` 表示。序列可以换行，应省去比对间隙。一个结果目录对应一对输入链。
 
 首次生成 A3M 时，项目会直连远程 MSA 服务。所用服务需要认证时，请在运行前配置授权账号。[MSA 服务与认证](#msa-服务与认证)
 
 ```bash
-python main.py run -q query.fa -t target.fa --model af2 --result-dir results/pair-ab
+structppi run -q query.fa -t target.fa --model af2 --result-dir results/pair-ab
 ```
 
 `run` 依次执行 **MSA → 推理 → 评分**。上面的命令使用 AlphaFold-Multimer v3。结构写入 `results/pair-ab/infer/af2/fold.cif`，评分汇总写入 `results/pair-ab/score/scores.csv`。中途失败后，用相同命令和结果目录继续。
 
 ## 环境安装
 
-### 系统要求
+### Python 和 GPU
 
-- Linux、NVIDIA GPU，计算能力 7.5 或更高，以及可工作的 NVIDIA 驱动。`nvidia-smi` 应能列出 GPU。
-- 用于启动项目的 Python 3.11 或更高版本，且带有 `venv`。独立 Python ESMFold2 命令使用 Python 3.12。系统缺少该版本时，`create` 可以通过 Conda 为它准备解释器。
-- 从源码编译 colabfold-cuda 需要 Git、Bash、支持 C++17 的 `g++` 和 CUDA Toolkit。Blackwell GPU（包括 RTX 50 系列）需要 CUDA 12.8 或更高版本。权重下载与解压需要 `curl`、`gzip` 和 libzstd。[colabfold-cuda 系统要求](https://github.com/sokrypton/colabfold-cuda#what-you-need)
+推荐 **Python 3.12**。主流程支持 Python 3.11 起，独立的 Python ESMFold2 两阶段命令使用 3.12。Conda 负责提供 Python 和 pip，`python -m pip install .` 会在当前环境安装项目、Python 依赖、上游预编译的 LocalFold 推理程序和 NVIDIA 数学库。安装新版本时，在更新后的仓库里重新执行这条 pip 命令。
 
-### 创建环境和检查环境
+Linux 预编译包支持 x86_64 和 aarch64，要求 glibc 2.28 或更高、NVIDIA T4 或更新的 GPU（计算能力 ≥ 7.5），以及 580 或更新的 NVIDIA 驱动。运行 `nvidia-smi` 可以查看驱动版本。权重下载与解压会用到系统的 `curl`、`gzip` 和 libzstd。使用预编译包可以省去 CUDA Toolkit 和编译器的安装。[LocalFold 预编译包与系统要求](https://pypi.org/project/localfold/0.1.4/)
 
-| 命令 | 作用 |
+### 用 doctor 验证安装
+
+`structppi doctor` 在新安装中默认验证 AF2。它会检查当前 Python、GPU 和后端，用内置的两条短肽和本地 A3M 运行 MSA 复用、GPU 推理和评分。首次推理会下载所选模型缺少的权重，以后复用缓存。每次检查都会在 `./doctor-results/sample-*/` 生成新的结构、评分和三个阶段的日志。终端会显示实际路径，任一步失败都会返回非零退出码。
+
+| 需求 | 命令 |
 | --- | --- |
-| `python main.py create --model af2` | 创建或补齐运行环境。复用或编译 `cf-af2`，配置 Python 依赖，验证就绪后保存。 |
-| `python main.py doctor --model af2` | 检查现有环境是否就绪，报告 Python、MSA 配置、CUDA、GPU 和权重缓存。省略 `--model` 时读取 `create` 保存的模型选择。必需项失败时返回非零退出码。 |
+| 验证指定模型 | `structppi doctor --model af2` |
+| 验证多个模型 | `structppi doctor --model af2 --model boltz-2`，也可用 `--model all` |
+| 指定权重和样例结果的存放位置 | `structppi doctor --model af2 --weights-dir /data/weights --result-dir results/doctor` |
+| 连同远程 MSA 服务一起验证 | 配好服务地址和认证后，运行 `structppi doctor --model af2 --live-msa` |
+| 仅检查本地依赖和缓存 | `structppi doctor --quick`，适合暂时无法联网或 GPU 正忙时排查依赖 |
 
-两条命令都支持重复传入 `--model`。`--model all` 选择全部 CUDA 模型。要同时配置独立的 `esmfold2-embed` 和 `esmfold2-fold`，可加 `--with-esm-python` 或提供 `--esm-python`。直接运行 `create` 会配置全部 CUDA 模型和独立 Python ESMFold2 环境。旧命令 `check` 和拼写 `creat` 仍可作为 `create` 的别名。
+默认权重目录是 `~/.cache/localfold`。如果为 `doctor` 指定了 `--weights-dir`，之后的 `run` 和 `infer` 也使用相同参数。生成真实 MSA 的地址和账号可用 `--live-msa` 单独验证。默认样例可以在权重已缓存时离线运行。
 
-默认安装目录为 `~/.local/share/structppi-tools`。设置了 `XDG_DATA_HOME` 时，安装目录为其下的 `structppi-tools/`。`create` 保存运行环境配置，之后 `run` 和分步命令会自动使用已配置的解释器和后端。MSA 使用项目自带的 HTTP 客户端。NVIDIA 驱动由系统提供。缺少 CUDA Toolkit 时，`create` 可使用 Conda 在项目安装目录下补齐。推理权重由各模型后端首次使用时按需获取。[Biohub ESM 安装说明](https://github.com/Biohub/esm#installation-of-esm-package)
+### 已有环境和独立 ESMFold2
 
-复用现有安装时，可按需传入下列参数。
-
-```bash
-python main.py create --model af2 \
-  --cuda-dir /opt/colabfold-cuda
-```
-
-#### CUDA Toolkit 的自动准备
-
-`nvcc` 是 CUDA Toolkit 提供的编译器。`create` 会先尝试复用模型所需的 CUDA 二进制，再决定是否从源码编译。需要编译时，它会在 `CUDA_HOME`、`CUDA_PATH`、当前 `PATH`、已激活的 Conda 环境和常见的系统安装目录中寻找兼容的 `nvcc`，并显示选中的版本和位置。已有可用的 CUDA 二进制时，可以直接用上面的 `--cuda-dir` 示例复用。找不到兼容的 `nvcc` 时，`create` 会根据 NVIDIA 驱动支持的版本选择 Toolkit，通过 Conda 安装在项目环境的 `cuda-toolkit/` 目录下，然后编译所选模型。该步骤需要可用的 Conda、网络连接和充足的磁盘空间。
-
-自动安装失败时，可使用管理员安装的 Toolkit，或加载集群提供的 CUDA 模块。若它位于自定义目录，把 `CUDA_HOME` 设为包含 `bin/nvcc` 的目录。下面以 `/opt/cuda-12.8` 为例，实际路径由你的安装位置决定。
-
-```bash
-export CUDA_HOME=/opt/cuda-12.8
-"$CUDA_HOME/bin/nvcc" --version
-python main.py create --model af2
-```
-
-如果机器缺少 Toolkit，按 NVIDIA 指南安装适合本机系统的版本。当前构建脚本使用 CUDA 12.1 起提供的编译选项，Blackwell 需要 CUDA 12.8 或更高版本。`nvidia-smi` 可以检查驱动和 GPU，Toolkit 的版本由 `nvcc --version` 显示。[NVIDIA CUDA Toolkit 安装指南](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/)
-
-使用自定义安装目录时，为该次安装和后续命令设置同一个环境变量。
-
-```bash
-export STRUCTPPI_ENV_DIR="$HOME/structure-ppi-runtime"
-python main.py create --model af2
-```
-
-`create` 和 `doctor` 也接受 `--env-dir`。`doctor --weights-dir /path/to/weights` 可以检查指定的权重缓存，默认检查 `~/.cache/localfold`。运行推理时，通过 `run` 或 `infer` 的 `--weights-dir` 使用同一缓存。`doctor` 会校验 MSA 服务地址和认证变量的配置，服务可达性和账号权限在生成 MSA 时验证。
+- 已有能工作的 CUDA 后端时，可用 `--cuda-dir /path/to/colabfold-cuda` 指定其目录。新装的 pip 环境优先使用自身的解释器和后端。
+- 驱动较旧、需要从源码编译时，仓库仍提供 `python main.py create --model af2` 和原有别名 `check`、`creat`。要显式使用先前由 `create` 保存的环境，为后续命令设置 `STRUCTPPI_ENV_DIR` 指向含 `runtime.json` 的目录。[CUDA 后端编译说明](https://github.com/sokrypton/colabfold-cuda#install)
+- 普通 `--model esmfold2` 使用同一套 CUDA 推理程序。需要单独运行 `esmfold2-embed` 或 `esmfold2-fold` 时，在 Python 3.12 环境中执行 `python -m pip install '.[esm-python]'`，再用 `structppi doctor --quick --with-esm-python` 检查 Python 接口。[Biohub ESM 安装说明](https://github.com/Biohub/esm#installation-of-esm-package)
 
 ### MSA 服务与认证
 
-`msa` 和 `run` 使用项目自带的 HTTP 客户端，向远端服务提交搜索、等待完成并下载 A3M。所用服务须支持 Protenix MSA 协议，并在结果包中提供 `0.a3m`。`create` 会安装项目环境，旧版用于生成 MSA 的 `--protenix` 选项已移除。 [客户端实现](scripts/msa_client.py)
+`msa` 和 `run` 使用项目自带的 HTTP 客户端，向远端服务提交搜索、等待完成并下载 A3M。所用服务须支持 Protenix MSA 协议，并在结果包中提供 `0.a3m`。[客户端实现](scripts/msa_client.py)
 
 默认地址由 `scripts/config.py` 中的 `MSA_SERVER_URL` 提供。可以在 `msa` 或 `run` 命令中传入 `--msa-server`，也可以用 `MMSEQS_SERVICE_HOST_URL` 为当前终端设置地址。优先级为命令行参数、环境变量、配置文件。
 
@@ -89,7 +73,7 @@ export STRUCTPPI_MSA_USERNAME STRUCTPPI_MSA_PASSWORD
 可以在单独的 MSA 步骤中验证服务，并让同一对输入中缺失的两条链同时发起搜索。将示例地址换成你已获准使用的服务地址。若使用配置中的地址，命令里可以省略 `--msa-server`。
 
 ```bash
-python main.py msa -q query.fa -t target.fa -n 2 \
+structppi msa -q query.fa -t target.fa -n 2 \
   --msa-server https://msa.example.org/api/msa --result-dir results/pair-ab
 ```
 
@@ -110,12 +94,12 @@ python main.py msa -q query.fa -t target.fa -n 2 \
 三个步骤使用同一个 `--result-dir`。以下示例假定 `inputs/` 包含 `query.fa` 和 `target.fa`。
 
 ```bash
-python main.py msa -q inputs/query.fa -t inputs/target.fa --result-dir results/pair-ab
+structppi msa -q inputs/query.fa -t inputs/target.fa --result-dir results/pair-ab
 
-python main.py infer -q inputs/query.fa -t inputs/target.fa \
+structppi infer -q inputs/query.fa -t inputs/target.fa \
   --model af2 --result-dir results/pair-ab
 
-python main.py score --result-dir results/pair-ab
+structppi score --result-dir results/pair-ab
 ```
 
 ### 1. 生成或复用 MSA
@@ -131,7 +115,7 @@ python main.py score --result-dir results/pair-ab
 已有的 `0.a3m` 可在推理时通过 `-a3m` 或 `--msa-dir` 复用。两条链各自的 A3M 首条序列须与对应 FASTA 查询一致。
 
 ```bash
-python main.py infer -q query.fa -t target.fa --model af2 \
+structppi infer -q query.fa -t target.fa --model af2 \
   -a3m /path/to/msa-cache --result-dir results/pair-ab
 ```
 
@@ -140,9 +124,9 @@ python main.py infer -q query.fa -t target.fa --model af2 \
 用 `--result-dir` 运行 `infer` 时，默认读取结果目录中的 `msa/`，输出到 `infer/`。用 `-o` 单独指定推理输出时，可以省略 MSA，直接用两条查询序列进行本地推理。
 
 ```bash
-python main.py infer -q query.fa -t target.fa --model af2 \
+structppi infer -q query.fa -t target.fa --model af2 \
   -o results/sequence-only/infer
-python main.py score --result-dir results/sequence-only
+structppi score --result-dir results/sequence-only
 ```
 
 `infer` 会尝试所选的每个模型。使用 `--result-dir` 重跑时，输入序列、A3M、后端和权重目录匹配的已完成预测会被复用。缺失和先前失败的模型会重新推理。终端会指出失败的模型。`run` 会继续汇总已有成功预测，并返回非零退出码。已有结果的设置与本次命令不匹配时，请使用新的结果目录。
@@ -152,14 +136,14 @@ python main.py score --result-dir results/sequence-only
 `score --result-dir` 默认从 `infer/` 读入预测。已有结构可重复打分，每组阈值的详细报告按完整阈值命名。`scores.csv` 汇总最近一次打分结果，包含 `pae_cutoff` 和 `dist_cutoff`，每次执行参数也记录在 `score.log`。
 
 ```bash
-python main.py score --result-dir results/pair-ab \
+structppi score --result-dir results/pair-ab \
   --pae-cutoff 10 --dist-cutoff 10
 ```
 
 已有 Boltz 或兼容布局的输出也可以直接评分。
 
 ```bash
-python main.py ipsae -i /path/to/predictions -o results/scores.csv
+structppi ipsae -i /path/to/predictions -o results/scores.csv
 ```
 
 ## 模型与参数
@@ -175,7 +159,7 @@ python main.py ipsae -i /path/to/predictions -o results/scores.csv
 重复传入 `--model` 可以比较多个模型，`--model all` 运行表中的五个模型。CUDA 后端采用上游发布的权重和数值精度，分数会随模型、权重版本和输入而变化。AF2 参数采用 CC BY 4.0 许可，其余模型权重使用各自上游的条款。[colabfold-cuda 权重说明](https://github.com/sokrypton/colabfold-cuda#weights-and-their-terms) · [AlphaFold 参数许可](https://github.com/google-deepmind/alphafold#model-parameters)
 
 ```bash
-python main.py run -q query.fa -t target.fa \
+structppi run -q query.fa -t target.fa \
   --model af2 --model boltz-2 \
   --weights-dir /path/to/weights --result-dir results/pair-ab-multimodel
 ```
@@ -191,7 +175,7 @@ python main.py run -q query.fa -t target.fa \
 | `--msa-cpu` / `--msa-timeout` | MSA 并发任务数及单个任务超时秒数，默认 4 和 3600。 |
 | `--pae-cutoff` / `--dist-cutoff` | ipSAE 报告的 PAE 和距离选项，默认均为 10 Å。 |
 
-用 `python main.py <命令> --help` 查看完整参数。项目还提供 `rename-msa`、`to-infer`、`to-infer-pairs` 和 `to-proteinx` 等输入处理命令，以及使用单独 Python 环境的 `esmfold2-embed` 和 `esmfold2-fold` 两阶段入口。
+用 `structppi <命令> --help` 查看完整参数。项目还提供 `rename-msa`、`to-infer`、`to-infer-pairs` 和 `to-proteinx` 等输入处理命令，以及使用单独 Python 环境的 `esmfold2-embed` 和 `esmfold2-fold` 两阶段入口。
 
 ## 结果与日志
 
@@ -244,15 +228,15 @@ CSV 也保留后端提供的原始置信度摘要。对于旧的多链输入，C
 
 | 问题 | 排查方法 |
 | --- | --- |
-| `doctor` 找不到 CUDA 后端 | 运行 `create --model <模型名>` 编译后端，或用 `--cuda-dir` 指向包含该模型所需二进制文件的目录。 |
-| `create` 无法自动准备 Toolkit | 检查 Conda、驱动版本以及安装日志。可用 `CUDA_HOME` 指定已安装的 Toolkit，或通过 `--cuda-dir` 复用编译结果。[处理步骤](#cuda-toolkit-的自动准备) |
+| `doctor` 找不到 CUDA 后端 | 激活安装项目的 Conda 环境，在仓库中运行 `python -m pip install .`，或用 `--cuda-dir` 指向包含该模型所需二进制文件的目录。 |
+| `create` 无法自动准备 Toolkit | 检查 Conda、驱动版本以及安装日志。可用 `CUDA_HOME` 指定已安装的 Toolkit，或通过 `--cuda-dir` 复用编译结果。 |
 | 安装 Toolkit 时 Conda 返回 HTTP 503 | `create` 会尝试从 NVIDIA 主频道安装同一版本。若两个频道都暂时不可用，待恢复后用原来的参数重跑 `create`。 |
 | MSA 服务返回 HTTP 401 或 403 | 核对 `--msa-server` 和当前终端的授权账号。`doctor` 通过表示本地配置有效，远程访问权限在实际生成时验证。 |
 | MSA 超时或缺少 `0.a3m` | 查看顶层 `msa.log`，确认服务任务状态和结果格式。重试同一结果目录会复用已校验成功的 A3M。 |
 | CUDA 后端报告显存不足 | 查看 `infer.log` 和 `doctor` 的可用显存。显存占用随模型、链长度和比对规模变化。选择单个模型可单独定位失败。 |
 | `score` 被标记为 `SKIPPED` | 查看前一阶段的日志。解决失败原因后，用相同命令和目录继续。 |
 | `Model output already exists` | 为变更设置后的预测选择新结果目录。旧版生成的预测可以用 `score --result-dir` 直接打分。 |
-| 权重下载失败或磁盘不足 | 用 `doctor --weights-dir` 查看缓存路径和剩余空间，再用 `run` 或 `infer` 的 `--weights-dir` 选择同一缓存。 |
+| 权重下载失败或磁盘不足 | 用 `doctor --quick --weights-dir /path/to/weights` 查看缓存路径和剩余空间，再用 `run` 或 `infer` 的 `--weights-dir` 选择同一缓存。 |
 
 ### 运行测试
 

@@ -3,10 +3,23 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from scripts import environment
+
+
+def test_pip_install_uses_active_environment_over_old_default(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    monkeypatch.delenv("STRUCTPPI_ENV_DIR", raising=False)
+    root = environment.environment_dir()
+    root.mkdir()
+    saved = {"python": "/old/venv/bin/python", "cuda_dir": "/old/cuda"}
+    environment.write_runtime(root, saved)
+    monkeypatch.setitem(sys.modules, "localfold", SimpleNamespace(BIN="/active/localfold/bin"))
+    assert environment.active_runtime() == {"python": sys.executable, "cuda_dir": "/active/localfold/bin"}
+    assert environment.active_runtime(root) == saved
 
 
 def test_doctor_checks_selected_runtime_without_installing(tmp_path, monkeypatch, capsys):
@@ -30,7 +43,8 @@ def test_doctor_checks_selected_runtime_without_installing(tmp_path, monkeypatch
     monkeypatch.setattr(environment.ctypes.util, "find_library", lambda name: "libzstd.so.1")
     options = argparse.Namespace(
         env_dir=env_dir, cuda_dir=str(cuda),
-        esm_python=sys.executable, weights_dir=tmp_path / "weights", model=None, with_esm_python=False,
+        esm_python=sys.executable, weights_dir=tmp_path / "weights", model=["all"], with_esm_python=False,
+        quick=False,
     )
     assert environment.doctor(options) == 1
     assert (str(cuda / "cf-af2"), "--help") in calls
@@ -66,7 +80,7 @@ def test_check_and_doctor_can_use_an_af2_only_environment(tmp_path, monkeypatch,
     install = ["create", "--env-dir", str(env_dir), "--model", "af2", "--cuda-dir", str(cuda)]
     assert environment.main(install) == 0
     assert "esm_python" not in environment.read_runtime(env_dir)
-    assert environment.main(["doctor", "--env-dir", str(env_dir)]) == 0
+    assert environment.main(["doctor", "--env-dir", str(env_dir), "--quick"]) == 0
     assert (str(cuda / "cf-af2"), "--help") in checked
     output = capsys.readouterr().out
     assert "cf-af3" not in output and "cf-ef2" not in output and "Python ESMFold2" not in output

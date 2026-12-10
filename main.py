@@ -3,8 +3,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-from scripts import config
+if __package__:
+    from .scripts import config, environment
+else:
+    from scripts import config, environment
 
+CLI_NAME = "structppi" if __package__ else "python main.py"
 
 SUBCOMMANDS = {
     "create": {
@@ -14,8 +18,8 @@ SUBCOMMANDS = {
     },
     "doctor": {
         "script": "scripts/environment.py",
-        "help": "检查 Python、MSA、CUDA 和模型缓存",
-        "example": "python main.py doctor",
+        "help": "检查环境、准备模型权重，并运行双链推理和评分样例",
+        "example": "structppi doctor --model af2",
     },
     "run": {
         "script": "scripts/workflow.py",
@@ -80,16 +84,16 @@ def build_epilog() -> str:
     for cmd, info in SUBCOMMANDS.items():
         lines.append(f"  {cmd}")
         lines.append(f"      说明: {info['help']}")
-        lines.append(f"      示例: {info['example']}")
+        lines.append(f"      示例: {info['example'].replace('python main.py', CLI_NAME)}")
     lines.append("")
-    lines.append("查看子命令具体参数: python main.py <子命令> --help")
+    lines.append(f"查看子命令具体参数: {CLI_NAME} <子命令> --help")
     return "\n".join(lines)
 
 
 def build_help_parser() -> argparse.ArgumentParser:
     """仅用于生成顶层帮助文本，不参与实际参数解析。"""
     parser = argparse.ArgumentParser(
-        prog="main.py",
+        prog=CLI_NAME,
         description="structppi_tools 统一脚本入口",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=build_epilog(),
@@ -108,8 +112,6 @@ def run_subcommand(sub_cmd: str, script_args: list[str]) -> int:
         raise FileNotFoundError(f"脚本不存在: {script_path}")
     if script_args and script_args[0] == "--":
         script_args = script_args[1:]
-    from scripts import environment
-
     if sub_cmd in {"create", "doctor"}:
         return environment.main([sub_cmd, *script_args])
     try:

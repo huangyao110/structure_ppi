@@ -6,6 +6,7 @@ import ctypes
 import ctypes.util
 import fcntl
 import json
+import math
 import os
 import re
 import shlex
@@ -14,7 +15,7 @@ import subprocess
 import sys
 from collections import deque
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, mkdtemp
 
 
 if __package__:
@@ -64,8 +65,29 @@ def read_runtime(root: Path) -> dict:
     return settings
 
 
+def pip_backend() -> Path | None:
+    try:
+        from localfold import BIN
+    except ModuleNotFoundError as exc:
+        if exc.name != "localfold":
+            raise
+        return None
+    return Path(BIN)
+
+
+def active_runtime(root: Path | None = None) -> dict:
+    explicit = root is not None or bool(os.environ.get("STRUCTPPI_ENV_DIR"))
+    root = root or environment_dir()
+    binary_dir = pip_backend()
+    if explicit or binary_dir is None:
+        settings = read_runtime(root)
+        if settings or binary_dir is None:
+            return settings
+    return {"python": sys.executable, "cuda_dir": str(binary_dir)}
+
+
 def apply_runtime(command: str) -> None:
-    settings = read_runtime(environment_dir())
+    settings = active_runtime()
     if not settings:
         return
     interpreter = settings.get("esm_python") if command.startswith("esmfold2-") else settings["python"]
@@ -446,11 +468,46 @@ def cuda_driver() -> tuple[bool, str]:
         return False, str(exc)
 
 
+def run_doctor_sample(python: Path, models: tuple[str, ...], weights: Path,
+                      cuda_dir: Path | None, results: Path, live_msa: bool) -> None:
+    results = results.expanduser().resolve()
+    results.mkdir(parents=True, exist_ok=True)
+    root = Path(mkdtemp(prefix="sample-", dir=results))
+    print(f"[INFO] Sample results and stage logs: {root}", flush=True)
+    print("[INFO] Requesting sample alignments from the configured server." if live_msa else
+          "[INFO] Using local sample alignments.", flush=True)
+    print("[INFO] Missing weights will be downloaded by the inference backend.", flush=True)
+    command = [python, Path(__file__).with_name("workflow.py"), "--result-dir", root, "--weights-dir", weights]
+    if cuda_dir is not None:
+        command.extend(["--cuda-dir", cuda_dir])
+    for model in models:
+        command.extend(["--model", model])
+    for role, sequence in config.DOCTOR_SAMPLE_CHAINS.items():
+        fasta = root / f"{role}.fa"
+        fasta.write_text(f">{role}\n{sequence}\n", encoding="ascii")
+        if not live_msa:
+            alignment_dir = root / config.RESULT_DIRS["msa"] / role
+            alignment_dir.mkdir(parents=True)
+            shutil.copyfile(fasta, alignment_dir / config.A3M_FILENAME)
+        command.extend([f"--{role}", fasta])
+    if subprocess.run(command).returncode:
+        raise RuntimeError(f"Sample failed. See the msa, infer and score logs in {root}")
+    scores = root / config.RESULT_DIRS["score"] / config.SCORES_FILENAME
+    with scores.open(encoding="utf-8") as handle:
+        rows = {row.get(""): row for row in csv.DictReader(handle)}
+    for model in models:
+        structure = root / config.RESULT_DIRS["infer"] / model / config.STRUCTURE_CIF
+        score = rows.get(model, {}).get("ipsae")
+        if not structure.is_file() or not structure.stat().st_size or not score or not math.isfinite(float(score)):
+            raise RuntimeError(f"Missing structure or interface score for {model} in {root}")
+    print(f"[OK] Sample inference and scoring passed for {', '.join(models)}: {scores}", flush=True)
+
+
 def doctor(args: argparse.Namespace, settings: dict | None = None) -> int:
-    root = args.env_dir
+    run_sample = settings is None and not args.quick
     if settings is None:
-        settings = read_runtime(root)
-    models = selected_models(args.model or settings.get("models"))
+        settings = active_runtime(args.env_dir)
+    models = selected_models(args.model or settings.get("models") or [config.DOCTOR_DEFAULT_MODEL])
     failed = []
 
     def report(label: str, ok: bool, detail: str) -> None:
@@ -465,9 +522,9 @@ def doctor(args: argparse.Namespace, settings: dict | None = None) -> int:
         ok, output = probe(command)
         report(label, ok, str(command[0]) if ok else command_error(output))
 
-    print(f"Environment directory: {root}")
     python = Path(settings.get("python", sys.executable))
-    check_command("Project Python dependencies", [python, "-B", "-c", CORE_PROBE], "Run create to install a Python environment")
+    print(f"Python: {python}\nModels: {', '.join(models)}", flush=True)
+    check_command("Project Python dependencies", [python, "-B", "-c", CORE_PROBE], "")
     try:
         server_settings()
         report("MSA HTTP client", True, "server settings valid; access is checked during MSA generation")
@@ -477,9 +534,14 @@ def doctor(args: argparse.Namespace, settings: dict | None = None) -> int:
     cuda_dir = configured_path(args.cuda_dir or os.environ.get(config.CUDA_DIR_ENV) or settings.get("cuda_dir"))
     for name in selected_binaries(models):
         binary = executable(cuda_dir / name if cuda_dir else name)
-        check_command(name, [binary, "--help"] if binary else None, "Run create or provide --cuda-dir")
+        check_command(name, [binary, "--help"] if binary else None,
+                      "Install the project with python -m pip install . or provide --cuda-dir")
     device_ok, message = cuda_driver()
     report("CUDA driver", device_ok, message)
+    if device_ok and cuda_dir is not None and cuda_dir == pip_backend():
+        supported = driver_cuda_version()
+        report("LocalFold wheel driver compatibility", supported >= (13, 0),
+               f"driver supports CUDA {supported[0]}.{supported[1]}; the wheel requires CUDA 13 or newer (NVIDIA driver 580+)")
     gpu_ok, message, gpus = gpu_information()
     if gpu_ok:
         for name, driver, cc, available, total in gpus:
@@ -497,9 +559,9 @@ def doctor(args: argparse.Namespace, settings: dict | None = None) -> int:
     except OSError as exc:
         report("libzstd", False, str(exc))
 
-    if args.with_esm_python or args.esm_python or (args.model is None and ("models" not in settings or "esm_python" in settings)):
+    if args.with_esm_python or args.esm_python or (args.model is None and "esm_python" in settings):
         esm_path = args.esm_python or settings.get("esm_python")
-        esm_python = executable(esm_path) if esm_path else conda_executable("esmfold2", "python") or Path(sys.executable)
+        esm_python = executable(esm_path) if esm_path else python
         check_command("Python ESMFold2", [esm_python, "-B", "-c", ESM_PROBE] if esm_python else None,
                       "Run create --with-esm-python or provide --esm-python")
 
@@ -513,11 +575,13 @@ def doctor(args: argparse.Namespace, settings: dict | None = None) -> int:
             print(f"[OK] {model}: weight files found")
         else:
             print(f"[WARN] {model}: weights needed on first inference")
-    print("[INFO] No MSA request or model inference was launched. GPU memory needs depend on the model and input.")
     if failed:
         print(f"Environment check failed: {', '.join(failed)}", file=sys.stderr)
         return 1
-    print("Local environment checks passed.")
+    if run_sample:
+        run_doctor_sample(python, models, weights, cuda_dir, args.result_dir, args.live_msa)
+    else:
+        print("Local dependency checks passed. Run doctor without --quick for a GPU sample.")
     return 0
 
 
@@ -527,19 +591,28 @@ def main(argv: list[str] | None = None) -> int:
     if action in config.CREATE_ALIASES:
         action = "create"
     description = "Create a local runtime and verify it before saving the configuration." if action == "create" else (
-        "Check whether the existing local runtime is ready to use."
+        "Verify dependencies, fetch missing weights and run a small inference and scoring sample."
     )
-    parser = argparse.ArgumentParser(prog=f"main.py {action}", description=description)
-    parser.add_argument("--env-dir", type=Path, default=environment_dir(), help="Directory for the managed environment")
+    parser = argparse.ArgumentParser(prog=f"{Path(sys.argv[0]).name} {action}", description=description)
+    parser.add_argument("--env-dir", type=Path, help="Use a legacy managed environment from this directory")
     parser.add_argument("--cuda-dir", help="Use an existing built colabfold-cuda checkout")
-    model_default = "all CUDA models and Python ESMFold2" if action == "create" else "models saved by create, or the full environment"
+    model_default = "all CUDA models and Python ESMFold2" if action == "create" else "saved models for a managed runtime, otherwise AF2"
     parser.add_argument("--model", choices=(*config.MODELS, "all"), action="append",
                         help=f"Select CUDA models (repeatable). Default: {model_default}")
     parser.add_argument("--esm-python", help=f"Use an existing Python {ESMFOLD2_PYTHON} ESMFold2 environment")
     parser.add_argument("--with-esm-python", action="store_true", help="Include the standalone Python ESMFold2 environment")
-    parser.add_argument("--weights-dir", type=Path, help="Check a specific colabfold-cuda weights cache")
+    parser.add_argument("--weights-dir", type=Path, help="Directory for model weights (reused across runs)")
+    if action == "doctor":
+        mode = parser.add_mutually_exclusive_group()
+        mode.add_argument("--quick", action="store_true", help="Check local dependencies and cache status only")
+        mode.add_argument("--live-msa", action="store_true", help="Generate sample alignments on the configured MSA server")
+        parser.add_argument("--result-dir", type=Path, default=Path(config.DOCTOR_RESULTS_DIR),
+                            help="Parent directory for a fresh sample and its stage logs (default: %(default)s)")
     options = parser.parse_args(args)
-    options.env_dir = options.env_dir.expanduser().resolve()
+    if options.env_dir is not None:
+        options.env_dir = options.env_dir.expanduser().resolve()
+    elif action == "create":
+        options.env_dir = environment_dir()
     try:
         return create(options) if action == "create" else doctor(options)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:

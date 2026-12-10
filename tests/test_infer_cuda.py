@@ -85,6 +85,42 @@ def make_runner(path, code):
     path.chmod(0o755)
 
 
+def test_doctor_runs_fresh_samples_with_shared_weights(tmp_path, monkeypatch, msa_server):
+    from scripts import config, environment
+
+    monkeypatch.setenv("STRUCTPPI_ENV_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setattr(config, "DOCTOR_SAMPLE_CHAINS", {"query": "G", "target": "G"})
+    monkeypatch.setattr(environment, "gpu_information", lambda: (True, "ready", []))
+    monkeypatch.setattr(environment, "cuda_driver", lambda: (True, "ready"))
+    weights = tmp_path / "weights"
+    results = tmp_path / "results"
+    runner = tmp_path / "cf-af2"
+    fake = '''if "--help" in sys.argv: sys.exit(0)\n'''
+    fake += FAKE_CUDA + '''
+cache = Path(flags["--weights-dir"])
+cache.mkdir(exist_ok=True)
+with (cache / "runs").open("a") as handle:
+    handle.write("fold\\n")
+'''
+    make_runner(runner, "import sys\n" + fake)
+    args = ["doctor", "--cuda-dir", str(tmp_path), "--weights-dir", str(weights), "--result-dir", str(results)]
+    assert environment.main([*args, "--quick"]) == 0
+    assert not results.exists() and not weights.exists()
+    assert environment.main(args) == 0
+    assert not msa_server.requests
+    assert environment.main([*args, "--live-msa"]) == 0
+    assert msa_server.submitted == ["G"]
+    assert (weights / "runs").read_text().splitlines() == ["fold", "fold"]
+    assert len(list(results.glob("*/infer/af2/fold.cif"))) == 2
+    assert len(list(results.glob("*/score/scores.csv"))) == 2
+
+    make_runner(runner, 'import sys\nsys.exit(0 if "--help" in sys.argv else 9)\n')
+    with pytest.raises(SystemExit) as failure:
+        environment.main(args)
+    assert failure.value.code == 1
+    assert any("Status: FAILED" in log.read_text() for log in results.glob("*/infer.log"))
+
+
 def test_cuda_models_share_an_ipsae_compatible_output(tmp_path):
     import pandas as pd
 
