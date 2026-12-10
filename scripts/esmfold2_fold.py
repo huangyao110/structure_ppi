@@ -12,6 +12,7 @@ from contextlib import nullcontext
 from pathlib import Path
 
 try:
+    from . import config
     from .esmfold2_common import (
         import_esm,
         make_builder,
@@ -22,6 +23,7 @@ except ImportError:
     _here = Path(__file__).resolve().parent
     if str(_here) not in sys.path:
         sys.path.insert(0, str(_here))
+    import config
     from esmfold2_common import (
         import_esm,
         make_builder,
@@ -64,9 +66,9 @@ def run_fold(
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    cache_files = sorted(embed_dir.glob("*.pt"))
+    cache_files = sorted(embed_dir.glob(f"*{config.EMBED_CACHE_SUFFIX}"))
     if not cache_files:
-        logger.error("No embedding caches (*.pt) found in %s", embed_dir)
+        logger.error("No embedding caches (*%s) found in %s", config.EMBED_CACHE_SUFFIX, embed_dir)
         return 1
 
     logger.info("Loading ESMFold2 trunk (no ESMC) from %s", model_path)
@@ -81,7 +83,7 @@ def run_fold(
     done = 0
     for cache_path in cache_files:
         name = cache_path.stem
-        if (output_dir / name / f"pae_{name}.npz").exists() and not overwrite:
+        if (output_dir / name / config.BOLTZ_PAE_PATTERN.format(name=name)).exists() and not overwrite:
             logger.info("skip (folded): %s", name)
             done += 1
             continue
@@ -148,12 +150,12 @@ def main() -> int:
     parser.add_argument(
         "--ccd", default=None, help="Dir containing ccd.pkl (default: the --model dir)"
     )
-    parser.add_argument("--device", default="cuda")
-    parser.add_argument("--num-loops", type=int, default=20)
-    parser.add_argument("--num-sampling-steps", type=int, default=200)
-    parser.add_argument("--num-diffusion-samples", type=int, default=1)
+    parser.add_argument("--device", default=config.ESMFOLD2_DEVICE)
+    parser.add_argument("--num-loops", type=int, default=config.ESMFOLD2_LOOPS)
+    parser.add_argument("--num-sampling-steps", type=int, default=config.ESMFOLD2_SAMPLING_STEPS)
+    parser.add_argument("--num-diffusion-samples", type=int, default=config.ESMFOLD2_DIFFUSION_SAMPLES)
     parser.add_argument("--seed", type=int, default=None)
-    parser.add_argument("--lm-dropout", type=float, default=0.0)
+    parser.add_argument("--lm-dropout", type=float, default=config.ESMFOLD2_LM_DROPOUT)
     parser.add_argument(
         "--chunk-size", type=int, default=None,
         help="Chunk transformer FFNs over sequence length to cap memory on large complexes",

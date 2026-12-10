@@ -1,0 +1,112 @@
+"""Project defaults, backend sources, and on-disk result layout."""
+
+from dataclasses import dataclass
+from pathlib import Path
+
+
+# MSA and environment setup
+MSA_SERVER_URL = "https://protenix-server.com/api/msa"
+MSA_SERVER_ENV = "MMSEQS_SERVICE_HOST_URL"
+PROTENIX_ENV = "STRUCTPPI_PROTENIX"
+PROTENIX_REQUIREMENT = "protenix==2.0.0"
+PROTENIX_FALLBACK = Path("~/miniconda3/envs/protenix/bin/protenix")
+MSA_WORKERS = 4
+MSA_TIMEOUT = 3600
+MSA_HASH_DEPTH = 2
+
+CORE_PACKAGES = ("biopython", "numpy", "pandas", "tqdm", "matplotlib", "seaborn")
+RUNTIME_HOME = Path("~/.local/share")
+RUNTIME_DIRNAME = "structppi-tools"
+RUNTIME_FILENAME = "runtime.json"
+CUDA_DIR_ENV = "COLABFOLD_CUDA_DIR"
+CUDA_REPOSITORY = "https://github.com/sokrypton/colabfold-cuda.git"
+CUDA_REVISION = "d136a12e8f5b71f02815318601f29fe069fb5177"
+WEIGHTS_DIR = Path("~/.cache/localfold")
+
+
+@dataclass(frozen=True)
+class Model:
+    version: str
+    source: str
+    binary: str
+    checkpoint: str
+    output_format: str
+    weight_files: tuple[str, ...]
+
+
+AF3_BUNDLE = "https://huggingface.co/sokrypton/af3-any-model/tree"
+MODELS = {
+    "opendde-v2": Model(
+        "OpenDDE 2.0.0 (Aureka)",
+        f"{AF3_BUNDLE}/73fab36883c193147799069fe40ce9d3b7eb0b10/opendde",
+        "cf-af3", "opendde_v2", "cif", ("af3am-opendde_v2/opendde_v2.int8.bin.zst",),
+    ),
+    "mol-1": Model(
+        "Mol-1 (Molence Bio)",
+        f"{AF3_BUNDLE}/1b41e3337b861081c321420c3f4a40ff9e2a6044/mol1",
+        "cf-af3", "mol1", "cif", ("af3am-mol1/mol1.int8.bin.zst",),
+    ),
+    "af2": Model(
+        "AlphaFold-Multimer v3 (Google DeepMind)",
+        "https://huggingface.co/sokrypton/localfold/tree/b61b5a3ed56470025daeac7986f884bb5451d2fd/af2-multimer-int5",
+        "cf-af2", "model_1_multimer_v3", "pdb",
+        tuple(f"model-multimer/weights-{index:02d}.int5.bin" for index in range(8)) + ("model-multimer/manifest.json",),
+    ),
+    "esmfold2": Model(
+        "ESMFold2 with ESM-C 6B (Biohub)",
+        f"{AF3_BUNDLE}/6527d516857d9006063536809505951e2c30df9f/esmfold2",
+        "cf-ef2", "ef2", "pdb",
+        ("af3am-esmfold2/esmfold2.bin.zst", "af3am-esmfold2/esmfold2.lm.npz", "af3am-esmc/esmc.bin.zst"),
+    ),
+    "boltz-2": Model(
+        "Boltz-2",
+        f"{AF3_BUNDLE}/ba282d31e471ec044458e8653dcbbe22150ff346/boltz2",
+        "cf-af3", "boltz2", "cif", ("af3am-boltz2/boltz2.int8.bin.zst",),
+    ),
+}
+
+
+# Paths relative to --result-dir and filenames shared by writers and readers
+RESULT_DIRS = {"msa": "msa", "infer": "infer", "score": "score"}
+STAGE_LOG_PATTERN = "{stage}.log"
+INPUTS_FILENAME = "inputs.json"
+LEGACY_MSA_INPUT = "query_target.fasta"
+PROTENIX_A3M_FILENAME = "0.a3m"
+A3M_FILENAME = PROTENIX_A3M_FILENAME
+MSA_INDEX_FILENAME = "hash_dir_map.tsv"
+MSA_WORK_PREFIX = ".msa-work-"
+PREDICTION_WORK_PREFIX = ".colabfold-"
+PREDICTION_FILENAME = "prediction.json"
+STRUCTURE_STEM = "fold"
+STRUCTURE_CIF = f"{STRUCTURE_STEM}.cif"
+CONFIDENCE_FILENAME = f"{STRUCTURE_STEM}_confidences.json"
+CONFIDENCE_SUMMARY_FILENAME = f"{STRUCTURE_STEM}_summary_confidences.json"
+SCORES_FILENAME = "scores.csv"
+LEGACY_SCORES_FILENAME = "boltz_results_with_ipsae.csv"
+SCORE_REPORT_PATTERN = "{structure}_{pae}_{distance}"
+SCORE_PAE_CUTOFF = 10
+SCORE_DISTANCE_CUTOFF = 10
+
+
+# Standalone Python ESMFold2 commands and their Boltz-compatible output layout
+ESMFOLD2_REQUIREMENT = "esm==3.4.1.post1"
+ESMFOLD2_PYTHON_VERSION = (3, 12)
+ESMFOLD2_DEVICE = "cuda"
+ESMFOLD2_PRECISION = "bf16"
+ESMFOLD2_MAX_MSA_SEQUENCES = 1000
+ESMFOLD2_LOOPS = 20
+ESMFOLD2_SAMPLING_STEPS = 200
+ESMFOLD2_DIFFUSION_SAMPLES = 1
+ESMFOLD2_LM_DROPOUT = 0.0
+EMBED_CACHE_SUFFIX = ".pt"
+BOLTZ_STRUCTURE_PATTERN = "{name}.cif"
+BOLTZ_PAE_PATTERN = "pae_{name}.npz"
+BOLTZ_PLDDT_PATTERN = "plddt_{name}.npz"
+BOLTZ_CONFIDENCE_PATTERN = "confidence_{name}.json"
+
+# Score plots
+PLOT_GROUP_SIZE = 20
+PLOT_DPI = 300
+PLOT_PALETTE = "Set3"
+PLOT_XLABEL = "Data Index Range"
+PLOT_SIZE_CM = (8.5, 6)

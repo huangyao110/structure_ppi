@@ -15,6 +15,11 @@ from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+if __package__:
+    from . import config
+else:
+    import config
+
 
 STAGE_SCRIPTS = {"msa": "msa.py", "infer": "infer_cuda.py", "score": "calc_ipsae.py"}
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -40,15 +45,15 @@ def pair_identity(chains: tuple[str, str]) -> dict[str, str]:
 
 
 def register_pair(root: Path, chains: tuple[str, str]) -> None:
-    manifest = managed_path(root, "inputs.json")
+    manifest = managed_path(root, config.INPUTS_FILENAME)
     current = pair_identity(chains)
     if manifest.exists():
         previous = json.loads(manifest.read_text(encoding="utf-8"))
         if not isinstance(previous, dict) or current.keys() != previous.keys():
             raise ValueError(f"Invalid input record: {manifest}")
     else:
-        legacy_fasta = managed_path(root, "msa/query_target.fasta")
-        predictions = managed_path(root, "infer")
+        legacy_fasta = managed_path(root, Path(config.RESULT_DIRS["msa"]) / config.LEGACY_MSA_INPUT)
+        predictions = managed_path(root, config.RESULT_DIRS["infer"])
         if legacy_fasta.is_file():
             from Bio import SeqIO
 
@@ -86,27 +91,28 @@ def result_directory(path: Path):
         os.close(descriptor)
 
 
-def managed_path(root: Path, name: str) -> Path:
+def managed_path(root: Path, name: str | Path) -> Path:
     path = root / name
-    if path.resolve() != path:
-        raise ValueError(f"Expected a regular result path, got a symlink: {path}")
+    if path.resolve() != path or not path.is_relative_to(root):
+        raise ValueError(f"Expected a regular path inside {root}: {path}")
     return path
 
 
 def stage_arguments(stage: str, root: Path, args: list[str]) -> list[str]:
-    output = managed_path(root, stage)
+    output = managed_path(root, config.RESULT_DIRS[stage])
     if stage == "msa":
-        return [*args, "--output", str(output), "--combined-log", "--managed"]
+        return [*args, "--output", str(output), "--combined-log", "--managed-root", str(root)]
     if stage == "infer":
-        return ["--msa-dir", str(managed_path(root, "msa")), *args, "--output", str(output), "--managed"]
+        msa = managed_path(root, config.RESULT_DIRS["msa"])
+        return ["--msa-dir", str(msa), *args, "--output", str(output), "--managed-root", str(root)]
     return [
-        "--input", str(managed_path(root, "infer")), *args,
-        "--output", str(managed_path(root, "score/scores.csv")), "--details-dir", str(output), "--strict",
+        "--input", str(managed_path(root, config.RESULT_DIRS["infer"])), *args,
+        "--output", str(managed_path(root, output / config.SCORES_FILENAME)), "--details-dir", str(output), "--strict",
     ]
 
 
 def run_stage(stage: str, root: Path, args: list[str], skip_reason: str | None = None) -> int:
-    log_path = managed_path(root, f"{stage}.log")
+    log_path = managed_path(root, config.STAGE_LOG_PATTERN.format(stage=stage))
     print(f"[{stage}] Logging to {log_path}", flush=True)
     with log_path.open("a", encoding="utf-8", buffering=1) as log:
         if log.tell():
@@ -166,22 +172,22 @@ def run_individual_stage(stage: str, args: list[str]) -> int:
 
 def main() -> int:
     if __package__:
-        from .infer_cuda import MODELS, read_chain
+        from .infer_cuda import read_chain
     else:
-        from infer_cuda import MODELS, read_chain
+        from infer_cuda import read_chain
 
     parser = argparse.ArgumentParser(prog="main.py run", description=__doc__)
     parser.add_argument("-q", "--query", type=Path, required=True)
     parser.add_argument("-t", "--target", type=Path, required=True)
     parser.add_argument("-o", "--output", "--result-dir", dest="result_dir", type=Path, required=True)
-    parser.add_argument("--model", choices=(*MODELS, "all"), action="append", required=True)
+    parser.add_argument("--model", choices=(*config.MODELS, "all"), action="append", required=True)
     parser.add_argument("--cuda-dir", type=Path, help="Directory with the built colabfold-cuda executables")
     parser.add_argument("--weights-dir", type=Path, help="Override the colabfold-cuda weights cache")
     parser.add_argument("--protenix", help="Path to the Protenix executable")
-    parser.add_argument("--msa-cpu", type=int, default=4, help="Concurrent MSA jobs (default: 4)")
-    parser.add_argument("--msa-timeout", type=int, default=3600, help="MSA timeout per job in seconds (default: 3600)")
-    parser.add_argument("--pae-cutoff", type=nonnegative_float, default=10, help="ipSAE PAE cutoff (default: 10)")
-    parser.add_argument("--dist-cutoff", type=nonnegative_float, default=10, help="ipSAE distance cutoff (default: 10)")
+    parser.add_argument("--msa-cpu", type=int, default=config.MSA_WORKERS, help="Concurrent MSA jobs (default: %(default)s)")
+    parser.add_argument("--msa-timeout", type=int, default=config.MSA_TIMEOUT, help="MSA timeout per job in seconds (default: %(default)s)")
+    parser.add_argument("--pae-cutoff", type=nonnegative_float, default=config.SCORE_PAE_CUTOFF, help="ipSAE PAE cutoff (default: %(default)s)")
+    parser.add_argument("--dist-cutoff", type=nonnegative_float, default=config.SCORE_DISTANCE_CUTOFF, help="ipSAE distance cutoff (default: %(default)s)")
     args = parser.parse_args()
     if args.msa_cpu < 1 or args.msa_timeout < 1:
         parser.error("--msa-cpu and --msa-timeout must be positive")

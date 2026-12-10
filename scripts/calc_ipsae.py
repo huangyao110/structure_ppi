@@ -10,9 +10,11 @@ import pandas as pd
 from pandas.errors import EmptyDataError
 
 if __package__:
+    from . import config
     from .utils import file_sha256
     from .workflow import add_output_arguments, nonnegative_float, run_individual_stage
 else:
+    import config
     from utils import file_sha256
     from workflow import add_output_arguments, nonnegative_float, run_individual_stage
 
@@ -41,16 +43,26 @@ def read_boltz_result(file: Path):
             res[file.name]["pae"] = f
         elif f.name.endswith(".npz") and "plddt" in f.name:
             res[file.name]["plddt"] = f
+    names = {
+        "cif": config.BOLTZ_STRUCTURE_PATTERN,
+        "pae": config.BOLTZ_PAE_PATTERN,
+        "plddt": config.BOLTZ_PLDDT_PATTERN,
+        "json": config.BOLTZ_CONFIDENCE_PATTERN,
+    }
+    for key, pattern in names.items():
+        path = file / pattern.format(name=file.name)
+        if path.is_file():
+            res[file.name][key] = path
     return res
 
 
 def read_result(path: Path):
-    confidences = path / "fold_confidences.json"
+    confidences = path / config.CONFIDENCE_FILENAME
     if confidences.is_file():
         return {path.name: {
             "pae": confidences,
-            "json": path / "fold_summary_confidences.json",
-            "cif": path / "fold.cif",
+            "json": path / config.CONFIDENCE_SUMMARY_FILENAME,
+            "cif": path / config.STRUCTURE_CIF,
         }}
     return read_boltz_result(path)
 
@@ -82,13 +94,14 @@ def resolve_output_csv(output_path: Path) -> Path:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         return output_path
     output_path.mkdir(parents=True, exist_ok=True)
-    return output_path / "boltz_results_with_ipsae.csv"
+    return output_path / config.LEGACY_SCORES_FILENAME
 
 
 def build_ipsae_txt_path(structure_file: Path, pae_cutoff: float, dist_cutoff: float) -> Path:
     pae_string, dist_string = [f"{int(cutoff):02d}" if int(cutoff) == cutoff else str(cutoff)
                                for cutoff in (pae_cutoff, dist_cutoff)]
-    return structure_file.parent / f"{structure_file.stem}_{pae_string}_{dist_string}.txt"
+    stem = config.SCORE_REPORT_PATTERN.format(structure=structure_file.stem, pae=pae_string, distance=dist_string)
+    return structure_file.parent / f"{stem}.txt"
 
 
 def run_ipsae(
@@ -100,7 +113,10 @@ def run_ipsae(
         details_dir.mkdir(parents=True, exist_ok=True)
         output_txt = details_dir / output_txt.name
     cache_file = output_txt.with_suffix(".cache-key")
-    cache_key = "\n".join(file_sha256(path) for path in (structure_file, pae_file, ipsae_path))
+    cache_key = "\n".join([
+        str(pae_cutoff), str(dist_cutoff),
+        *(file_sha256(path) for path in (structure_file, pae_file, ipsae_path)),
+    ])
     if cache_file.is_file() and cache_file.read_text(encoding="utf-8") == cache_key and has_valid_ipsae_output(output_txt):
         return output_txt
 
@@ -125,8 +141,8 @@ def run_ipsae(
 def calc_ipsae(
     boltz_predres_out: str,
     output_dir: str,
-    pae_cutoff: float = 10,
-    dist_cutoff: float = 10,
+    pae_cutoff: float = config.SCORE_PAE_CUTOFF,
+    dist_cutoff: float = config.SCORE_DISTANCE_CUTOFF,
     details_dir: Path | None = None,
 ):
     input_root = Path(boltz_predres_out)
@@ -134,7 +150,7 @@ def calc_ipsae(
         raise FileNotFoundError(f"Input path not found: {input_root}")
 
     result_dirs = [path for path in sorted(input_root.iterdir())
-                   if path.is_dir() and not path.name.startswith(".colabfold-")]
+                   if path.is_dir() and not path.name.startswith(config.PREDICTION_WORK_PREFIX)]
     results = [read_result(path) for path in result_dirs]
 
     json_res = {}
@@ -186,11 +202,11 @@ def main():
     )
     parser.add_argument("-i", "--input",
                         help="推理输出根目录，每个子目录包含结构和置信度文件")
-    add_output_arguments(parser, "输出 CSV 路径，或目录（目录则写入 boltz_results_with_ipsae.csv）")
-    parser.add_argument("--pae-cutoff", type=nonnegative_float, default=10,
-                        help="ipSAE 计算的 PAE 阈值 (默认: 10)")
-    parser.add_argument("--dist-cutoff", type=nonnegative_float, default=10,
-                        help="ipSAE 计算的距离阈值 Å (默认: 10)")
+    add_output_arguments(parser, f"输出 CSV 路径，或目录（目录则写入 {config.LEGACY_SCORES_FILENAME}）")
+    parser.add_argument("--pae-cutoff", type=nonnegative_float, default=config.SCORE_PAE_CUTOFF,
+                        help="ipSAE 计算的 PAE 阈值 (默认: %(default)s)")
+    parser.add_argument("--dist-cutoff", type=nonnegative_float, default=config.SCORE_DISTANCE_CUTOFF,
+                        help="ipSAE 计算的距离阈值 Å (默认: %(default)s)")
     parser.add_argument("--details-dir", type=Path, help="Directory for per-model scoring reports")
     parser.add_argument("--strict", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()

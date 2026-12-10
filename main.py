@@ -3,6 +3,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from scripts import config
+
 
 SUBCOMMANDS = {
     "check": {
@@ -22,13 +24,13 @@ SUBCOMMANDS = {
     },
     "msa": {
         "script": "scripts/msa.py",
-        "help": "并行运行 protenix MSA, 从 FASTA/CSV 生成 0.a3m",
+        "help": f"并行运行 Protenix MSA，从 FASTA/CSV 生成 {config.A3M_FILENAME}",
         "example": "python main.py msa -q query.fa -t target.fa --result-dir results/",
     },
     "rename-msa": {
         "script": "scripts/rename_msa_dirs_by_query_md5.py",
-        "help": "按 query 序列 MD5 重命名 MSA 目录，写出 hash_dir_map.tsv",
-        "example": "python main.py rename-msa msa_out --depth 2",
+        "help": f"按 query 序列 MD5 重命名 MSA 目录，写出 {config.MSA_INDEX_FILENAME}",
+        "example": f"python main.py rename-msa msa_out --depth {config.MSA_HASH_DEPTH}",
     },
     "to-proteinx": {
         "script": "scripts/to_proteinx_input.py",

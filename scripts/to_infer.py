@@ -4,11 +4,13 @@ import logging
 from Bio.SeqRecord import SeqRecord
 import sys
 try:
+    from . import config
     from .utils import md5_str, safe_id
 except ImportError:
     current_dir = Path(__file__).resolve().parent
     if str(current_dir) not in sys.path:
         sys.path.insert(0, str(current_dir))
+    import config
     from utils import md5_str, safe_id
 try:
     from .to_proteinx_input import (
@@ -89,7 +91,7 @@ def process_for_boltz(
             continue
         
         # 获取原始0.a3m文件路径
-        query_msa_path = a3m_map[query_hash] / "0.a3m"
+        query_msa_path = a3m_map[query_hash] / config.A3M_FILENAME
         
         for target in targets:
             target_seq_str = str(target.seq)
@@ -101,7 +103,7 @@ def process_for_boltz(
                     skipped_targets.add(target.id)
                 continue
             
-            target_msa_path = a3m_map[target_hash] / "0.a3m"
+            target_msa_path = a3m_map[target_hash] / config.A3M_FILENAME
             
             # 生成复合物名称（清理非法字符）
             pair_count += 1
@@ -146,7 +148,7 @@ if __name__ == "__main__":
     parser.add_argument('-t', '--target', type=str, required=True,
                        help='Target FASTA file (protein sequences to pair with)')
     parser.add_argument('-a3m', '--a3m_dir', type=str, required=True,
-                       help='Root directory containing A3M subdirectories (searched recursively for 0.a3m files)')
+                       help=f'Root directory containing {config.A3M_FILENAME} files')
     
     # 新增：输出格式选择
     parser.add_argument('--format', type=str, choices=['proteinx', 'boltz'], default='proteinx',
@@ -192,8 +194,8 @@ if __name__ == "__main__":
             print(f"    ├── complex_0001_query1_target1/")
             print(f"    │   ├── complex_0001_query1_target1.fasta")
             print(f"    │   └── msa/")
-            print(f"    │       ├── A.a3m  (copied from 0.a3m)")
-            print(f"    │       └── B.a3m  (copied from 0.a3m)")
+            print(f"    │       ├── A.a3m  (copied from {config.A3M_FILENAME})")
+            print(f"    │       └── B.a3m  (copied from {config.A3M_FILENAME})")
             print(f"    └── ...")
         else:
             print("\n✗ Error: No valid complexes generated. Check logs and MSA availability.")

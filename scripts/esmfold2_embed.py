@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 
 try:
+    from . import config
     from .esmfold2_common import (
         import_esm,
         make_builder,
@@ -22,6 +23,7 @@ except ImportError:
     _here = Path(__file__).resolve().parent
     if str(_here) not in sys.path:
         sys.path.insert(0, str(_here))
+    import config
     from esmfold2_common import (
         import_esm,
         make_builder,
@@ -71,7 +73,7 @@ def run_embed(
 
     done = 0
     for spec in specs:
-        cache_path = output_dir / f"{spec.name}.pt"
+        cache_path = output_dir / f"{spec.name}{config.EMBED_CACHE_SUFFIX}"
         if cache_path.exists() and not overwrite:
             logger.info("skip (cached): %s", spec.name)
             done += 1
@@ -140,9 +142,9 @@ def main() -> int:
         help="Force single-sequence (ignore MSA)",
     )
     parser.add_argument("--seed", type=int, default=None)
-    parser.add_argument("--device", default="cuda")
-    parser.add_argument("--esmc-precision", default="bf16")
-    parser.add_argument("--max-msa-sequences", type=int, default=1000)
+    parser.add_argument("--device", default=config.ESMFOLD2_DEVICE)
+    parser.add_argument("--esmc-precision", default=config.ESMFOLD2_PRECISION)
+    parser.add_argument("--max-msa-sequences", type=int, default=config.ESMFOLD2_MAX_MSA_SEQUENCES)
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
 

@@ -8,6 +8,11 @@ from typing import Dict, Iterable, List, Tuple
 
 import pandas as pd
 
+if __package__:
+    from . import config
+else:
+    import config
+
 
 def str_hash(s: str, algorithm: str = "md5", salt: str = "") -> str:
     """
@@ -136,7 +141,7 @@ def write_hash_dir_map(map_file: Path, mapping_rows: Iterable[Tuple[str, str]]) 
 
 def read_hash_dir_map(a3m_root: Path) -> Dict[str, Path]:
     """读取 hash_dir_map.tsv，返回 {hash: 绝对目录} 映射"""
-    map_file = a3m_root / "hash_dir_map.tsv"
+    map_file = a3m_root / config.MSA_INDEX_FILENAME
     mappings: Dict[str, Path] = {}
     if not map_file.exists():
         return mappings
@@ -155,7 +160,7 @@ def read_hash_dir_map(a3m_root: Path) -> Dict[str, Path]:
                 if abs_dir.exists() and abs_dir.is_dir():
                     mappings[seq_hash] = abs_dir
     except Exception as e:
-        logging.warning(f"Error reading hash_dir_map.tsv: {e}")
+        logging.warning("Error reading %s: %s", map_file, e)
     return mappings
 
 

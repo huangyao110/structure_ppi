@@ -5,11 +5,13 @@ import sys
 import csv
 
 try:
+    from . import config
     from .utils import md5_str, safe_id
 except ImportError:
     current_dir = Path(__file__).resolve().parent
     if str(current_dir) not in sys.path:
         sys.path.insert(0, str(current_dir))
+    import config
     from utils import md5_str, safe_id
 
 try:
@@ -110,8 +112,8 @@ def process_for_boltz_from_dir(
             continue
         
         # 获取原始0.a3m文件绝对路径
-        query_msa_path = a3m_map[query_hash] / "0.a3m"
-        target_msa_path = a3m_map[target_hash] / "0.a3m"
+        query_msa_path = a3m_map[query_hash] / config.A3M_FILENAME
+        target_msa_path = a3m_map[target_hash] / config.A3M_FILENAME
         
         # 生成复合物名称
         pair_count += 1

@@ -3,11 +3,13 @@ import sys
 from pathlib import Path
 
 try:
+    from . import config
     from .utils import build_hash_output_dir, md5_str, write_hash_dir_map
 except ImportError:
     current_dir = Path(__file__).resolve().parent
     if str(current_dir) not in sys.path:
         sys.path.insert(0, str(current_dir))
+    import config
     from utils import build_hash_output_dir, md5_str, write_hash_dir_map
 
 
@@ -89,15 +91,15 @@ def rename_one(
 
 
 def collect_targets(root: Path) -> list[tuple[Path, Path]]:
-    pairs = {(p.parent, p) for p in root.rglob("0.a3m") if p.is_file()}
+    pairs = {(p.parent, p) for p in root.rglob(config.A3M_FILENAME) if p.is_file()}
     return sorted(pairs, key=lambda item: (len(item[0].parts), str(item[0])), reverse=True)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="根据0.a3m中的query序列MD5重命名目录")
-    parser.add_argument("root", type=str, help="目标目录。仅重命名每个0.a3m所在父目录")
+    parser = argparse.ArgumentParser(description=f"按 {config.A3M_FILENAME} 首条序列的 MD5 重命名目录")
+    parser.add_argument("root", type=str, help=f"目标目录。仅重命名每个 {config.A3M_FILENAME} 所在父目录")
     parser.add_argument("--dry-run", action="store_true", help="仅打印重命名计划，不实际执行")
-    parser.add_argument("--depth", type=int, default=2, help="统一分片深度（默认: 2）")
+    parser.add_argument("--depth", type=int, default=config.MSA_HASH_DEPTH, help="统一分片深度（默认: %(default)s）")
     args = parser.parse_args()
 
     root = Path(args.root).expanduser().resolve()
@@ -106,7 +108,7 @@ def main() -> None:
 
     targets = collect_targets(root)
     if not targets:
-        raise SystemExit(f"{root} 下未找到可处理的0.a3m")
+        raise SystemExit(f"{root} 下未找到可处理的 {config.A3M_FILENAME}")
 
     renamed = 0
     skipped = 0
@@ -134,7 +136,7 @@ def main() -> None:
         renamed += 1
 
     if not args.dry_run:
-        map_file = root / "hash_dir_map.tsv"
+        map_file = root / config.MSA_INDEX_FILENAME
         write_hash_dir_map(map_file, mapping_rows)
         print(f"[TSV] {map_file}")
 

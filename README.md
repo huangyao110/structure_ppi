@@ -57,6 +57,17 @@ python main.py check --model af2
 
 `check` 和 `doctor` 也接受 `--env-dir`。`doctor --weights-dir /path/to/weights` 可以检查指定的权重缓存，默认检查 `~/.cache/localfold`。运行推理时，通过 `run` 或 `infer` 的 `--weights-dir` 使用同一缓存。`doctor` 的本地探测涵盖工具启动和依赖加载，远程 MSA 服务和特定输入的显存峰值在实际运行时验证。
 
+### 项目配置
+
+`scripts/config.py` 统一维护以下项目默认值。显式传入的 `--weights-dir`、`--cpu`、`--timeout` 和评分阈值等命令行选项优先。[config.py](scripts/config.py)
+
+| 配置 | 用途 |
+| --- | --- |
+| `MSA_SERVER_URL` | 生成 MSA 时传给 Protenix 的服务地址。已有 `MMSEQS_SERVICE_HOST_URL` 环境变量优先。当前 Protenix 模式只接受其官方端点，其他地址须由后端支持。 |
+| `MODELS`、`CUDA_REVISION`、`WEIGHTS_DIR` | 模型版本、权重来源、CUDA 可执行文件、检查点和缓存位置。`check` 从源码编译时使用配置的 CUDA 修订，推理由 CUDA 后端按所选检查点加载权重。 |
+| `RESULT_DIRS`、`STAGE_LOG_PATTERN`、`STRUCTURE_STEM`、`SCORES_FILENAME` | 结果目录内各阶段的相对路径、顶层日志、结构文件和评分汇总的名称。使用自定义布局时，分步命令应使用同一份配置。 |
+| `MSA_WORKERS`、`MSA_TIMEOUT`、`MSA_HASH_DEPTH`、`SCORE_PAE_CUTOFF`、`SCORE_DISTANCE_CUTOFF` | MSA 与评分的默认参数。 |
+
 ## 分步运行
 
 三个步骤使用同一个 `--result-dir`。以下示例假定 `inputs/` 包含 `query.fa` 和 `target.fa`。
@@ -72,11 +83,11 @@ python main.py score --result-dir results/pair-ab
 
 ### 1. 生成或复用 MSA
 
-`msa -q query.fa -t target.fa` 会为两份 FASTA 中的序列生成 A3M。两份文件中的相同序列共享一个缓存，日志会分别列出 query 和 target 记录对应的 `0.a3m` 路径。若任意一条序列的 MSA 失败，命令返回非零退出码。
+`msa` 和 `run` 都会先检查结果目录的 `msa/`。A3M 的首条序列匹配时直接复用，只有缺失的序列才交给 Protenix。两份文件中的相同序列共享一个 A3M。新 A3M 通过校验后写入缓存，`msa.log` 会列出复用数量以及 query 和 target 对应的路径。若其中一条生成失败，下次用同一目录重试时会保留已成功的结果。
 
 两份 FASTA 各含一条序列时，`msa --result-dir` 和 `infer --result-dir` 会在 `inputs.json` 中记录并校验两条链的序列标识。路径和 FASTA 标题可以变更。更换任一条链时，请使用新的结果目录。多序列 MSA 和 `msa -i` 可用于准备共用的 MSA 缓存。
 
-`msa -i` 也支持 FASTA、带序列列的 CSV 或包含这些文件的目录。生成的 A3M 按序列哈希保存，`hash_dir_map.tsv` 记录哈希到相对目录的映射。`run` 会为同一复合物准备两条链的 MSA。
+`msa -i` 也支持 FASTA、带序列列的 CSV 或包含这些文件的目录。生成的 A3M 按序列哈希保存，`hash_dir_map.tsv` 记录哈希到相对目录的映射。索引缺失或过期时，`msa` 和 `infer` 都可以按 `0.a3m` 的首条序列查找已有比对。
 
 默认后端是 Protenix，其 MSA 命令会将查询序列提交到配置的远程 MMseqs2 服务。已有的 `0.a3m` 可在推理时通过 `-a3m` 或 `--msa-dir` 复用。两条链各自的 A3M 首条序列须与对应 FASTA 查询一致。[Protenix MSA 说明](https://github.com/bytedance/Protenix/blob/main/docs/training_inference_instructions.md)
 

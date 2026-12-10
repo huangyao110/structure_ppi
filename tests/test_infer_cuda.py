@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -50,20 +51,20 @@ END
 """)
 plddt_key = "token_plddts" if runner == "cf-ef2" else "atom_plddts"
 plddt = [90, 90, 95] if runner == "cf-af2" else [90, 95]
-out.with_name("fold_confidences.json").write_text(json.dumps({
+out.with_name(out.stem + "_confidences.json").write_text(json.dumps({
     plddt_key: plddt, "pae": [[0, 3], [4, 0]],
     "token_chain_ids": ["A", "B"], "token_res_ids": [1, 1],
 }))
 summary = {"iptm": 0.8, "runner": runner, "checkpoint": flags["--model"]}
 if summary["runner"] == "cf-af3":
     summary["chain_pair_iptm"] = [[0, 0.8], [0.8, 0]]
-out.with_name("fold_summary_confidences.json").write_text(json.dumps(summary))
+out.with_name(out.stem + "_summary_confidences.json").write_text(json.dumps(summary))
 '''
 
 
-def run_cli(workdir, *args):
+def run_cli(workdir, *args, entrypoint=ENTRYPOINT):
     return subprocess.run(
-        [sys.executable, "-B", str(ENTRYPOINT), *args], cwd=workdir,
+        [sys.executable, "-B", str(entrypoint), *args], cwd=workdir,
         capture_output=True, text=True, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
     )
 
@@ -162,6 +163,48 @@ print("Protenix mock stderr", file=sys.stderr)
 '''
 
 
+def test_run_uses_project_config_for_backend_and_output_layout(tmp_path, monkeypatch):
+    import pandas as pd
+
+    checkout = tmp_path / "project"
+    scripts = checkout / "scripts"
+    scripts.mkdir(parents=True)
+    entrypoint = checkout / "main.py"
+    shutil.copyfile(ENTRYPOINT, entrypoint)
+    names = ("__init__", "config", "utils", "environment", "msa", "msa_cache", "workflow", "infer_cuda", "calc_ipsae", "ipsae")
+    for name in names:
+        shutil.copyfile(ENTRYPOINT.parent / f"scripts/{name}.py", scripts / f"{name}.py")
+    settings = scripts / "config.py"
+    source = settings.read_text().replace('STRUCTURE_STEM = "fold"', 'STRUCTURE_STEM = "structure"')
+    settings.write_text(source + '''\n
+MSA_SERVER_URL = "https://msa.example.invalid/api"
+RESULT_DIRS = {"msa": "alignments/cache", "infer": "models", "score": "metrics"}
+STAGE_LOG_PATTERN = "step-{stage}.log"
+A3M_FILENAME = "alignment.a3m"
+SCORES_FILENAME = "summary.csv"
+SCORE_PAE_CUTOFF = 9.5
+WEIGHTS_DIR = Path("configured-weights")
+''')
+    monkeypatch.setenv("STRUCTPPI_ENV_DIR", str(tmp_path / "runtime"))
+    monkeypatch.delenv("MMSEQS_SERVICE_HOST_URL", raising=False)
+    make_inputs(tmp_path)
+    make_runner(tmp_path / "protenix", FAKE_MSA + 'import os\nassert os.environ["MMSEQS_SERVICE_HOST_URL"] == "https://msa.example.invalid/api"\n')
+    make_runner(tmp_path / "cf-af2", FAKE_CUDA + 'assert Path(flags["--weights-dir"]).name == "configured-weights"\n')
+
+    result = run_cli(
+        tmp_path, "run", "-q", "query.fa", "-t", "target.fa", "--model", "af2",
+        "--cuda-dir", ".", "--protenix", "./protenix", "--result-dir", "configured", entrypoint=entrypoint,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    root = tmp_path / "configured"
+    assert (root / "inputs.json").is_file()
+    assert (root / "step-msa.log").is_file()
+    assert len(list((root / "alignments/cache").rglob("alignment.a3m"))) == 1
+    assert (root / "models/af2/structure.cif").is_file()
+    scores = pd.read_csv(root / "metrics/summary.csv", index_col=0)
+    assert scores.loc["af2", "pae_cutoff"] == 9.5
+
+
 def test_msa_outputs_alignments_for_both_query_and_target(tmp_path):
     from scripts.infer_cuda import find_alignments
 
@@ -184,6 +227,59 @@ def test_msa_outputs_alignments_for_both_query_and_target(tmp_path):
     assert f"query shared_query -> {shared_msa}" in log
     assert f"target shared_target -> {shared_msa}" in log
     assert len(list((root / "msa").rglob("0.a3m"))) == 3
+
+
+def test_msa_and_infer_share_validated_cache_lookup(tmp_path):
+    from scripts.infer_cuda import find_alignments
+    from scripts.utils import md5_str, read_hash_dir_map, write_hash_dir_map
+
+    (tmp_path / "query.fa").write_text(">query\nG\n")
+    (tmp_path / "target.fa").write_text(">target\nV\n")
+    root = tmp_path / "pair"
+    cache = root / "msa"
+    for folder, data in (("legacy", "#1\t1\n>query\nG\n"), ("stale", ">other\nA\n")):
+        (cache / folder).mkdir(parents=True)
+        (cache / folder / "0.a3m").write_text(data)
+    stale_index = [(md5_str("G"), "stale"), (md5_str("A"), "stale")]
+    write_hash_dir_map(cache / "hash_dir_map.tsv", stale_index)
+
+    only_target = FAKE_MSA.replace(
+        'Path(out, "0.a3m").write_text',
+        'assert Path(source).read_text().splitlines()[1] == "V"\nPath(out, "0.a3m").write_text',
+    )
+    make_runner(tmp_path / "protenix", only_target)
+    args = ("msa", "-q", "query.fa", "-t", "target.fa", "--result-dir", "pair")
+    result = run_cli(tmp_path, *args, "--protenix", "./protenix")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "MSA cache: 1 reused, 1 missing" in (root / "msa.log").read_text()
+    index = read_hash_dir_map(cache)
+    assert index[md5_str("G")] == cache / "legacy"
+    assert index[md5_str("A")] == cache / "stale"
+
+    write_hash_dir_map(cache / "hash_dir_map.tsv", stale_index)
+    assert find_alignments(cache, ("G", "V")) == [cache / "legacy/0.a3m", index[md5_str("V")] / "0.a3m"]
+    reuse = run_cli(tmp_path, *args, "--protenix", "./unavailable")
+    assert reuse.returncode == 0, reuse.stdout + reuse.stderr
+    assert "MSA cache: 2 reused, 0 missing" in (root / "msa.log").read_text()
+
+
+def test_msa_publishes_only_valid_outputs_and_identifies_missing_chain(tmp_path):
+    from scripts.utils import md5_str, read_hash_dir_map
+
+    (tmp_path / "query.fa").write_text(">query\nG\n")
+    (tmp_path / "target.fa").write_text(">target\nV\n")
+    mismatched = FAKE_MSA.replace("Path(source).read_text()", "'>query\\nG\\n'")
+    make_runner(tmp_path / "protenix", mismatched)
+    result = run_cli(
+        tmp_path, "msa", "-q", "query.fa", "-t", "target.fa",
+        "--protenix", "./protenix", "--result-dir", "pair",
+    )
+    assert result.returncode == 1
+    assert "No valid A3M for target target" in result.stdout
+    cache = tmp_path / "pair/msa"
+    assert list(read_hash_dir_map(cache)) == [md5_str("G")]
+    assert len(list(cache.rglob("0.a3m"))) == 1
+    assert not list(cache.glob(".msa-work-*"))
 
 
 @pytest.mark.parametrize("stage", ("msa", "infer", "score"))

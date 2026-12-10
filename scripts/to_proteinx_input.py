@@ -6,18 +6,22 @@ from Bio.SeqRecord import SeqRecord
 import json
 import sys
 try:
+    from . import config
+    from .msa_cache import alignment_files
     from .utils import md5_str, read_hash_dir_map
 except ImportError:
     current_dir = Path(__file__).resolve().parent
     if str(current_dir) not in sys.path:
         sys.path.insert(0, str(current_dir))
+    import config
+    from msa_cache import alignment_files
     from utils import md5_str, read_hash_dir_map
 
 logger = logging.getLogger(__name__)
 
 
 def resolve_msa_precomputed_dir(msa_root_dir: Path) -> Path:
-    nested_dir = msa_root_dir / "0"
+    nested_dir = msa_root_dir / Path(config.PROTENIX_A3M_FILENAME).stem
     if nested_dir.exists() and nested_dir.is_dir():
         return nested_dir
     return msa_root_dir
@@ -40,7 +44,7 @@ def collect_a3m_mappings(a3m_root: Path) -> Dict[str, Path]:
 
     tsv_map = read_hash_dir_map(a3m_root)
     if tsv_map:
-        logger.info(f"Loaded {len(tsv_map)} entries from hash_dir_map.tsv")
+        logger.info("Loaded %d entries from %s", len(tsv_map), config.MSA_INDEX_FILENAME)
         a3m_map.update(tsv_map)
 
     known_dirs = set()
@@ -51,7 +55,7 @@ def collect_a3m_mappings(a3m_root: Path) -> Dict[str, Path]:
             continue
 
     added = 0
-    for a3m_file in a3m_root.rglob('0.a3m'):
+    for a3m_file in alignment_files(a3m_root):
         if not a3m_file.is_file():
             continue
         msa_dir = a3m_file.parent
@@ -255,7 +259,7 @@ if __name__ == "__main__":
     parser.add_argument('-t', '--target', type=str, required=True,
                        help='Target FASTA file (protein sequences to pair with)')
     parser.add_argument('-a3m', '--a3m_dir', type=str, required=True,
-                       help='Root directory containing A3M subdirectories (searched recursively for 0.a3m files)')
+                       help=f'Root directory containing {config.A3M_FILENAME} files')
     parser.add_argument('-o', '--output', type=str, required=True,
                        help='Output JSON file path')
     

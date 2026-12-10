@@ -22,6 +22,11 @@ from typing import Any, Iterator, List, Optional
 
 import numpy as np
 
+if __package__:
+    from . import config
+else:
+    import config
+
 logger = logging.getLogger(__name__)
 
 
@@ -129,7 +134,7 @@ def iter_pairs(
         path = a3m_map.get(md5_str(seq))
         if path is None:
             return None
-        a3m = Path(path) / "0.a3m"
+        a3m = Path(path) / config.A3M_FILENAME
         return a3m if a3m.exists() else None
 
     pair_count = 0
@@ -159,7 +164,7 @@ def iter_pairs(
             )
 
 
-def build_spi(spec: ComplexSpec, api: dict, max_msa_sequences: int = 1000):
+def build_spi(spec: ComplexSpec, api: dict, max_msa_sequences: int = config.ESMFOLD2_MAX_MSA_SEQUENCES):
     """Build a two-chain ``StructurePredictionInput`` (chains A and B)."""
     ProteinInput = api["ProteinInput"]
     StructurePredictionInput = api["StructurePredictionInput"]
@@ -264,13 +269,13 @@ def write_ipsae_files(
     complex_dir = out_root / name
     complex_dir.mkdir(parents=True, exist_ok=True)
 
-    (complex_dir / f"{name}.cif").write_text(cif_str)
+    (complex_dir / config.BOLTZ_STRUCTURE_PATTERN.format(name=name)).write_text(cif_str)
 
-    np.savez_compressed(complex_dir / f"pae_{name}.npz", pae=np.asarray(pae, dtype=np.float32))
+    np.savez_compressed(complex_dir / config.BOLTZ_PAE_PATTERN.format(name=name), pae=np.asarray(pae, dtype=np.float32))
 
     if plddt is not None:
         np.savez_compressed(
-            complex_dir / f"plddt_{name}.npz", plddt=np.asarray(plddt, dtype=np.float32)
+            complex_dir / config.BOLTZ_PLDDT_PATTERN.format(name=name), plddt=np.asarray(plddt, dtype=np.float32)
         )
 
     confidence: dict[str, Any] = {}
@@ -282,7 +287,7 @@ def write_ipsae_files(
     if pair_dict is not None:
         confidence["pair_chains_iptm"] = pair_dict
     if confidence:
-        (complex_dir / f"confidence_{name}.json").write_text(json.dumps(confidence, indent=2))
+        (complex_dir / config.BOLTZ_CONFIDENCE_PATTERN.format(name=name)).write_text(json.dumps(confidence, indent=2))
 
     return complex_dir
 
