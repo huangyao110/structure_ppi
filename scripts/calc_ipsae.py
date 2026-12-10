@@ -3,10 +3,18 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from tqdm import tqdm
 import pandas as pd
 from pandas.errors import EmptyDataError
+
+if __package__:
+    from .utils import file_sha256
+    from .workflow import add_output_arguments, nonnegative_float, run_individual_stage
+else:
+    from utils import file_sha256
+    from workflow import add_output_arguments, nonnegative_float, run_individual_stage
 
 ipsae_path = Path(__file__).resolve().parent / "ipsae.py"
 SCORE_COLUMNS = {
@@ -78,8 +86,8 @@ def resolve_output_csv(output_path: Path) -> Path:
 
 
 def build_ipsae_txt_path(structure_file: Path, pae_cutoff: float, dist_cutoff: float) -> Path:
-    pae_string = f"{int(pae_cutoff):02d}"
-    dist_string = f"{int(dist_cutoff):02d}"
+    pae_string, dist_string = [f"{int(cutoff):02d}" if int(cutoff) == cutoff else str(cutoff)
+                               for cutoff in (pae_cutoff, dist_cutoff)]
     return structure_file.parent / f"{structure_file.stem}_{pae_string}_{dist_string}.txt"
 
 
@@ -91,30 +99,26 @@ def run_ipsae(
     if details_dir is not None:
         details_dir.mkdir(parents=True, exist_ok=True)
         output_txt = details_dir / output_txt.name
-    if has_valid_ipsae_output(output_txt):
+    cache_file = output_txt.with_suffix(".cache-key")
+    cache_key = "\n".join(file_sha256(path) for path in (structure_file, pae_file, ipsae_path))
+    if cache_file.is_file() and cache_file.read_text(encoding="utf-8") == cache_key and has_valid_ipsae_output(output_txt):
         return output_txt
-    if output_txt.exists():
-        output_txt.unlink()
 
-    cmd = [
-        sys.executable,
-        str(ipsae_path),
-        str(pae_file),
-        str(structure_file),
-        str(pae_cutoff),
-        str(dist_cutoff),
-    ]
-    if details_dir is not None:
-        cmd.append(str(output_txt.with_suffix("")))
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode != 0:
-        if output_txt.exists():
-            output_txt.unlink()
-        raise RuntimeError(
-            f"ipsae failed for {structure_file.name}: {result.stderr.strip() or result.stdout.strip()}"
-        )
-    if not has_valid_ipsae_output(output_txt):
-        raise FileNotFoundError(f"Expected ipSAE output not found: {output_txt}")
+    with TemporaryDirectory(prefix=".score-", dir=output_txt.parent) as temporary:
+        staged = Path(temporary) / output_txt.name
+        command = [sys.executable, str(ipsae_path), str(pae_file), str(structure_file),
+                   str(pae_cutoff), str(dist_cutoff), str(staged.with_suffix(""))]
+        result = subprocess.run(command, capture_output=True, text=True)
+        if result.returncode != 0:
+            raise RuntimeError(f"ipsae failed for {structure_file.name}: {result.stderr.strip() or result.stdout.strip()}")
+        if not has_valid_ipsae_output(staged):
+            raise FileNotFoundError(f"Expected ipSAE output not found: {output_txt}")
+        cache_file.unlink(missing_ok=True)
+        for report in staged.parent.iterdir():
+            report.replace(output_txt.parent / report.name)
+        staged_key = staged.parent / cache_file.name
+        staged_key.write_text(cache_key, encoding="utf-8")
+        staged_key.replace(cache_file)
     return output_txt
 
 
@@ -163,33 +167,45 @@ def calc_ipsae(
         data[name] = scores[name]
     data["pdcokq"] = data["pdockq"]  # Legacy CSV column name.
     data["ipsae_error"] = data.index.map(failed_samples)
+    data["pae_cutoff"] = pae_cutoff
+    data["dist_cutoff"] = dist_cutoff
 
     output_csv = resolve_output_csv(Path(output_dir))
-    data.to_csv(output_csv)
+    with TemporaryDirectory(prefix=".scores-", dir=output_csv.parent) as temporary:
+        staged = Path(temporary) / output_csv.name
+        data.to_csv(staged)
+        staged.replace(output_csv)
     print(f"Wrote {len(data)} score rows to {output_csv}")
     return data
 
 
 def main():
     parser = argparse.ArgumentParser(
+        prog="main.py score",
         description="扫描推理输出并汇总 ipSAE、pDockQ2、iLIS 和 reactifpTM 等界面评分"
     )
-    parser.add_argument("-i", "--input", required=True,
+    parser.add_argument("-i", "--input",
                         help="推理输出根目录，每个子目录包含结构和置信度文件")
-    parser.add_argument("-o", "--output", required=True,
-                        help="输出 CSV 路径，或目录（目录则写入 boltz_results_with_ipsae.csv）")
-    parser.add_argument("--pae-cutoff", type=float, default=10,
+    add_output_arguments(parser, "输出 CSV 路径，或目录（目录则写入 boltz_results_with_ipsae.csv）")
+    parser.add_argument("--pae-cutoff", type=nonnegative_float, default=10,
                         help="ipSAE 计算的 PAE 阈值 (默认: 10)")
-    parser.add_argument("--dist-cutoff", type=float, default=10,
+    parser.add_argument("--dist-cutoff", type=nonnegative_float, default=10,
                         help="ipSAE 计算的距离阈值 Å (默认: 10)")
     parser.add_argument("--details-dir", type=Path, help="Directory for per-model scoring reports")
     parser.add_argument("--strict", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    scores = calc_ipsae(args.input, args.output, args.pae_cutoff, args.dist_cutoff, args.details_dir)
-    if args.strict and scores.empty:
+    if args.result_dir is not None:
+        return run_individual_stage("score", sys.argv[1:])
+    if args.input is None:
+        parser.error("-i/--input is required with -o/--output")
+    try:
+        scores = calc_ipsae(args.input, args.output, args.pae_cutoff, args.dist_cutoff, args.details_dir)
+    except (OSError, ValueError) as exc:
+        parser.exit(1, f"score: {exc}\n")
+    if scores.empty:
         print("score: no predictions to score", file=sys.stderr)
         return 1
-    if args.strict and scores["ipsae"].isna().any():
+    if scores["ipsae"].isna().any():
         for name, error in scores.loc[scores["ipsae"].isna(), "ipsae_error"].items():
             print(f"score: {name}: {error if pd.notna(error) else 'missing score'}", file=sys.stderr)
         return 1

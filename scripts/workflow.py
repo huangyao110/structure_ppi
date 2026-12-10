@@ -2,6 +2,9 @@
 
 import argparse
 import fcntl
+import hashlib
+import json
+import math
 import os
 import shlex
 import subprocess
@@ -10,10 +13,62 @@ import time
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 
 STAGE_SCRIPTS = {"msa": "msa.py", "infer": "infer_cuda.py", "score": "calc_ipsae.py"}
 SCRIPT_DIR = Path(__file__).resolve().parent
+PARTIAL_INFERENCE = 3
+
+
+def nonnegative_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        raise argparse.ArgumentTypeError("expected a finite, nonnegative number")
+    return number
+
+
+def add_output_arguments(parser: argparse.ArgumentParser, output_help: str) -> None:
+    outputs = parser.add_mutually_exclusive_group(required=True)
+    outputs.add_argument("--result-dir", type=Path, help="Shared result directory for msa, infer and score")
+    outputs.add_argument("-o", "--output", type=Path, help=output_help)
+
+
+def pair_identity(chains: tuple[str, str]) -> dict[str, str]:
+    return {role: hashlib.sha256(sequence.encode("ascii")).hexdigest()
+            for role, sequence in zip(("query", "target"), chains)}
+
+
+def register_pair(root: Path, chains: tuple[str, str]) -> None:
+    manifest = managed_path(root, "inputs.json")
+    current = pair_identity(chains)
+    if manifest.exists():
+        previous = json.loads(manifest.read_text(encoding="utf-8"))
+        if not isinstance(previous, dict) or current.keys() != previous.keys():
+            raise ValueError(f"Invalid input record: {manifest}")
+    else:
+        legacy_fasta = managed_path(root, "msa/query_target.fasta")
+        predictions = managed_path(root, "infer")
+        if legacy_fasta.is_file():
+            from Bio import SeqIO
+
+            sequences = [str(record.seq).upper() for record in SeqIO.parse(legacy_fasta, "fasta")]
+            if len(sequences) not in (1, 2):
+                raise ValueError(f"Invalid input record: {legacy_fasta}")
+            previous = pair_identity((sequences[0], sequences[-1]))
+        elif predictions.is_dir() and any(path.is_dir() and not path.name.startswith(".") for path in predictions.iterdir()):
+            raise ValueError(f"{root} contains predictions without a query/target record. Use a new --result-dir for inference.")
+        else:
+            previous = current
+
+    changed = [role for role in current if current[role] != previous[role]]
+    if changed:
+        raise ValueError(f"Input changed in {root}: {', '.join(changed)}. Use a new --result-dir.")
+    if not manifest.exists():
+        with TemporaryDirectory(prefix=".inputs-", dir=root) as temporary:
+            staged = Path(temporary) / manifest.name
+            staged.write_text(json.dumps(current, indent=2) + "\n", encoding="utf-8")
+            staged.replace(manifest)
 
 
 @contextmanager
@@ -41,9 +96,9 @@ def managed_path(root: Path, name: str) -> Path:
 def stage_arguments(stage: str, root: Path, args: list[str]) -> list[str]:
     output = managed_path(root, stage)
     if stage == "msa":
-        return [*args, "--output", str(output), "--combined-log", "--strict"]
+        return [*args, "--output", str(output), "--combined-log", "--managed"]
     if stage == "infer":
-        return ["--msa-dir", str(managed_path(root, "msa")), *args, "--output", str(output)]
+        return ["--msa-dir", str(managed_path(root, "msa")), *args, "--output", str(output), "--managed"]
     return [
         "--input", str(managed_path(root, "infer")), *args,
         "--output", str(managed_path(root, "score/scores.csv")), "--details-dir", str(output), "--strict",
@@ -53,7 +108,7 @@ def stage_arguments(stage: str, root: Path, args: list[str]) -> list[str]:
 def run_stage(stage: str, root: Path, args: list[str], skip_reason: str | None = None) -> int:
     log_path = managed_path(root, f"{stage}.log")
     print(f"[{stage}] Logging to {log_path}", flush=True)
-    with log_path.open("a", encoding="utf-8") as log:
+    with log_path.open("a", encoding="utf-8", buffering=1) as log:
         if log.tell():
             print(file=log)
         started = time.monotonic()
@@ -69,9 +124,18 @@ def run_stage(stage: str, root: Path, args: list[str], skip_reason: str | None =
                 code = 0
             else:
                 command = [sys.executable, "-u", str(SCRIPT_DIR / STAGE_SCRIPTS[stage]), *options]
-                completed = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT)
-                code = completed.returncode if completed.returncode >= 0 else 128 - completed.returncode
-                status = "OK" if code == 0 else "FAILED"
+                with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                      text=True, errors="replace") as process:
+                    for line in process.stdout:
+                        log.write(line)
+                        if line.startswith((f"{stage}:", "Running ", "Reused ", "Wrote ")):
+                            print(line, end="", flush=True)
+                    returncode = process.wait()
+                code = returncode if returncode >= 0 else 128 - returncode
+                if stage == "infer" and code == PARTIAL_INFERENCE:
+                    status = "PARTIAL"
+                else:
+                    status = "OK" if code == 0 else "FAILED"
         except KeyboardInterrupt:
             status = "INTERRUPTED"
             code = 130
@@ -92,10 +156,7 @@ def run_stage(stage: str, root: Path, args: list[str], skip_reason: str | None =
 def run_individual_stage(stage: str, args: list[str]) -> int:
     parser = argparse.ArgumentParser(prog=f"main.py {stage}", add_help=False, allow_abbrev=False)
     parser.add_argument("--result-dir", type=Path, required=True)
-    parser.add_argument("-o", "--output")
     options, forwarded = parser.parse_known_args(args)
-    if options.output is not None:
-        parser.error("--result-dir determines the stage output path; omit --output")
     try:
         with result_directory(options.result_dir) as root:
             return run_stage(stage, root, forwarded)
@@ -119,31 +180,22 @@ def main() -> int:
     parser.add_argument("--protenix", help="Path to the Protenix executable")
     parser.add_argument("--msa-cpu", type=int, default=4, help="Concurrent MSA jobs (default: 4)")
     parser.add_argument("--msa-timeout", type=int, default=3600, help="MSA timeout per job in seconds (default: 3600)")
-    parser.add_argument("--pae-cutoff", type=float, default=10, help="ipSAE PAE cutoff (default: 10)")
-    parser.add_argument("--dist-cutoff", type=float, default=10, help="ipSAE distance cutoff (default: 10)")
+    parser.add_argument("--pae-cutoff", type=nonnegative_float, default=10, help="ipSAE PAE cutoff (default: 10)")
+    parser.add_argument("--dist-cutoff", type=nonnegative_float, default=10, help="ipSAE distance cutoff (default: 10)")
     args = parser.parse_args()
     if args.msa_cpu < 1 or args.msa_timeout < 1:
         parser.error("--msa-cpu and --msa-timeout must be positive")
 
     try:
         query, target = (args.query.expanduser().resolve(), args.target.expanduser().resolve())
-        chains = (read_chain(query), read_chain(target))
+        for path in (query, target):
+            read_chain(path)
         with result_directory(args.result_dir) as root:
-            msa_dir = managed_path(root, "msa")
-            msa_dir.mkdir(exist_ok=True)
-            msa_input = managed_path(root, "msa/query_target.fasta")
-            msa_contents = "".join(f">chain_{index}\n{chain}\n" for index, chain in enumerate(dict.fromkeys(chains), 1))
-            if msa_input.exists():
-                if msa_input.read_text(encoding="utf-8") != msa_contents:
-                    raise FileExistsError(f"MSA input in {root} belongs to a different protein pair")
-            else:
-                with msa_input.open("x", encoding="utf-8") as handle:
-                    handle.write(msa_contents)
-
-            msa = ["--input", str(msa_input), "--cpu", str(args.msa_cpu), "--timeout", str(args.msa_timeout)]
+            inputs = ["--query", str(query), "--target", str(target)]
+            msa = [*inputs, "--cpu", str(args.msa_cpu), "--timeout", str(args.msa_timeout)]
             if args.protenix is not None:
                 msa.extend(["--protenix", args.protenix])
-            infer = ["--query", str(query), "--target", str(target)]
+            infer = [*inputs, "--report-partial"]
             for model in args.model:
                 infer.extend(["--model", model])
             for flag, path in (("--cuda-dir", args.cuda_dir), ("--weights-dir", args.weights_dir)):
@@ -151,16 +203,20 @@ def main() -> int:
                     infer.extend([flag, str(path.expanduser().resolve())])
             score = ["--pae-cutoff", str(args.pae_cutoff), "--dist-cutoff", str(args.dist_cutoff)]
 
-            failed_stage = None
-            code = 0
-            for stage, options in (("msa", msa), ("infer", infer), ("score", score)):
-                if failed_stage is None:
-                    code = run_stage(stage, root, options)
-                    if code:
-                        failed_stage = stage
-                else:
-                    run_stage(stage, root, options, skip_reason=f"The {failed_stage} step exited with code {code}.")
-            return code
+            msa_code = run_stage("msa", root, msa)
+            if msa_code:
+                reason = f"The msa step exited with code {msa_code}."
+                run_stage("infer", root, infer, skip_reason=reason)
+                run_stage("score", root, score, skip_reason=reason)
+                return msa_code
+
+            infer_code = run_stage("infer", root, infer)
+            can_score = infer_code in (0, PARTIAL_INFERENCE)
+            score_code = run_stage("score", root, score, skip_reason=None if can_score else
+                                   f"The infer step exited with code {infer_code} without results to score.")
+            if infer_code == PARTIAL_INFERENCE:
+                return 1
+            return infer_code or score_code
     except (OSError, ValueError, RuntimeError) as exc:
         parser.exit(1, f"run: {exc}\n")
 

@@ -1,20 +1,26 @@
 import argparse
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
 from collections import deque
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import List, Optional, Tuple
+
+from Bio import SeqIO
 
 DEFAULT_PROTENIX = "/home/zlab/miniconda3/envs/protenix/bin/protenix"
 
 try:
+    from .workflow import add_output_arguments, register_pair, run_individual_stage
     from .utils import (
         build_hash_output_dir,
         md5_str,
+        read_hash_dir_map,
         read_input_sequences,
         setup_logging,
         write_hash_dir_map,
@@ -23,9 +29,11 @@ except ImportError:
     current_dir = Path(__file__).resolve().parent
     if str(current_dir) not in sys.path:
         sys.path.insert(0, str(current_dir))
+    from workflow import add_output_arguments, register_pair, run_individual_stage
     from utils import (
         build_hash_output_dir,
         md5_str,
+        read_hash_dir_map,
         read_input_sequences,
         setup_logging,
         write_hash_dir_map,
@@ -113,11 +121,20 @@ def build_msa_command(fasta_file: Path, output_dir: Path, protenix: str = DEFAUL
     ]
 
 
+def has_alignment(fasta_file: Path, result_file: Path) -> bool:
+    if not result_file.is_file() or result_file.stat().st_size == 0:
+        return False
+    _, sequences = read_input_sequences(fasta_file)
+    with result_file.open() as handle:
+        query = next(SeqIO.parse(handle, "fasta"), None)
+    return query is not None and str(query.seq).upper() == sequences[0].upper()
+
+
 def split_existing_tasks(tasks: List[Tuple[Path, Path]]) -> Tuple[List[Tuple[Path, Path]], List[Tuple[Path, Path]]]:
     pending, existing = [], []
     for fasta_file, output_dir in tasks:
         result_file = output_dir / "0.a3m"
-        if result_file.is_file() and result_file.stat().st_size > 0:
+        if has_alignment(fasta_file, result_file):
             existing.append((fasta_file, output_dir))
         else:
             pending.append((fasta_file, output_dir))
@@ -140,6 +157,7 @@ def run_msa_subprocess_pool(
         while pending_queue and len(active) < max_workers:
             fasta_file, output_dir = pending_queue.popleft()
             output_dir.mkdir(parents=True, exist_ok=True)
+            (output_dir / "0.a3m").unlink(missing_ok=True)
             log_file = None if combined_log else (output_dir / "msa.log").open("w", encoding="utf-8")
             try:
                 process = subprocess.Popen(
@@ -177,6 +195,7 @@ def run_msa_subprocess_pool(
                 if time.time() - item["start_time"] > timeout:
                     process.kill()
                     process.wait()
+                    (output_dir / "0.a3m").unlink(missing_ok=True)
                     if log_file is not None:
                         log_file.close()
                     logging.error(f"[TIMEOUT] {fasta_file.name} 处理超时")
@@ -189,16 +208,17 @@ def run_msa_subprocess_pool(
             if log_file is not None:
                 log_file.close()
             result_file = output_dir / "0.a3m"
-            has_result = result_file.is_file() and result_file.stat().st_size > 0
+            has_result = return_code == 0 and has_alignment(fasta_file, result_file)
             if return_code == 0 and has_result:
                 logging.info(f"[DONE] {fasta_file.name} 完成")
                 successful.append(output_dir)
             else:
+                result_file.unlink(missing_ok=True)
                 try:
                     log_tail = (output_dir / "msa.log").read_text(encoding="utf-8")[-300:] if log_file else ""
                 except Exception:
                     log_tail = ""
-                missing = " Missing or empty 0.a3m." if not has_result else ""
+                missing = " 0.a3m is missing or does not match the input sequence." if return_code == 0 else ""
                 logging.error(f"[ERROR] {fasta_file.name} 失败: code={return_code}.{missing} {log_tail}")
                 failed.append(fasta_file.name)
 
@@ -291,12 +311,42 @@ def run_msa_parallel(
     return successful
 
 
+def run_query_target_msa(query: Path, target: Path, output: Path, *, managed: bool = False, **options) -> None:
+    records = []
+    for role, path in (("query", query), ("target", target)):
+        first = len(records)
+        for record in SeqIO.parse(path, "fasta"):
+            sequence = str(record.seq).upper()
+            if not re.fullmatch(r"[ACDEFGHIKLMNPQRSTVWYX]+", sequence):
+                raise ValueError(f"{role} {path}: record {record.id!r} must be an ungapped protein sequence")
+            records.append((role, record.id, sequence))
+        if len(records) == first:
+            raise ValueError(f"{role} {path} does not contain any FASTA records")
+
+    if managed and len(records) == 2:
+        register_pair(output.parent, (records[0][2], records[1][2]))
+    output.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".msa-inputs-", dir=output) as temporary:
+        files_by_sequence = {}
+        for _, record_id, sequence in records:
+            if sequence not in files_by_sequence:
+                fasta = Path(temporary) / f"{len(files_by_sequence) + 1}.fasta"
+                write_single_fasta(record_id, sequence, fasta)
+                files_by_sequence[sequence] = fasta
+        run_msa_parallel(list(files_by_sequence.values()), output, strict=True, **options)
+
+    alignment_dirs = read_hash_dir_map(output)
+    for role, record_id, sequence in records:
+        logging.info("%s %s -> %s", role, record_id, alignment_dirs[md5_str(sequence)] / "0.a3m")
+
+
 def main():
-    parser = argparse.ArgumentParser(description='并行MSA处理工具（Protenix）')
-    parser.add_argument('-i', '--input', type=str, required=True,
-                       help='输入的FASTA/CSV文件或目录路径')
-    parser.add_argument('-o', '--output', type=str, required=True,
-                       help='输出目录路径')
+    parser = argparse.ArgumentParser(prog="main.py msa", description='并行MSA处理工具（Protenix）')
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument('-i', '--input', type=Path, help='输入的 FASTA/CSV 文件或目录')
+    inputs.add_argument('-q', '--query', type=Path, help='query FASTA，须与 -t 一同使用')
+    parser.add_argument('-t', '--target', type=Path, help='target FASTA，须与 -q 一同使用')
+    add_output_arguments(parser, '直接写入 MSA 的目录')
     parser.add_argument('-n', '--cpu', type=int, default=4,
                        help='并发任务数 (默认: 4)')
     parser.add_argument('--timeout', type=int, default=3600,
@@ -306,31 +356,17 @@ def main():
     parser.add_argument('--protenix', help='Path to the Protenix executable')
     parser.add_argument('--combined-log', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--strict', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--managed', action='store_true', help=argparse.SUPPRESS)
 
     args = parser.parse_args()
+    if (args.query is None) != (args.target is None):
+        parser.error("-q and -t must be used together")
+    if args.cpu < 1 or args.timeout < 1:
+        parser.error("--cpu and --timeout must be positive")
+    if args.result_dir is not None:
+        return run_individual_stage("msa", sys.argv[1:])
 
     setup_logging()
-
-    input_path = Path(args.input)
-
-    if input_path.is_file():
-        fasta_files = [input_path]
-    elif input_path.is_dir():
-        fasta_files = (
-            list(input_path.glob('*.fasta')) +
-            list(input_path.glob('*.fa')) +
-            list(input_path.glob('*.faa')) +
-            list(input_path.glob('*.csv'))
-        )
-        if not fasta_files:
-            logging.error(f"目录中未找到FASTA/CSV文件: {input_path}")
-            return int(args.strict)
-    else:
-        logging.error(f"输入路径不存在: {input_path}")
-        return int(args.strict)
-
-    logging.info(f"找到 {len(fasta_files)} 个输入文件")
-    logging.info(f"使用 {args.cpu} 个并发任务槽")
 
     start_time = time.time()
     requested = args.protenix or os.environ.get("STRUCTPPI_PROTENIX")
@@ -339,13 +375,31 @@ def main():
         parser.exit(1, f"msa: cannot execute {requested}\n")
     if protenix is None:
         protenix = DEFAULT_PROTENIX
+    options = dict(
+        n_cpu=args.cpu, timeout=args.timeout, split_depth=args.depth,
+        protenix=str(Path(protenix).resolve()), combined_log=args.combined_log,
+    )
     try:
-        run_msa_parallel(
-            fasta_files, args.output, args.cpu, args.timeout, split_depth=args.depth,
-            protenix=str(Path(protenix).resolve()), combined_log=args.combined_log, strict=args.strict,
-        )
-    except RuntimeError as exc:
-        logging.error(str(exc))
+        if args.query is not None:
+            run_query_target_msa(args.query, args.target, args.output, managed=args.managed, **options)
+        else:
+            input_path = args.input
+            if input_path.is_file():
+                fasta_files = [input_path]
+            elif input_path.is_dir():
+                fasta_files = [
+                    path for pattern in ('*.fasta', '*.fa', '*.faa', '*.csv')
+                    for path in input_path.glob(pattern)
+                ]
+                if not fasta_files:
+                    raise ValueError(f"目录中未找到 FASTA/CSV 文件: {input_path}")
+            else:
+                raise FileNotFoundError(f"输入路径不存在: {input_path}")
+            logging.info(f"找到 {len(fasta_files)} 个输入文件")
+            logging.info(f"使用 {args.cpu} 个并发任务槽")
+            run_msa_parallel(fasta_files, args.output, strict=True, **options)
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"msa: {exc}", file=sys.stderr)
         return 1
     elapsed = time.time() - start_time
 

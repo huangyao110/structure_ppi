@@ -1,6 +1,7 @@
 """Run local CUDA structure inference for one query–target protein pair."""
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -14,21 +15,19 @@ from Bio.PDB import MMCIFIO, PDBParser
 from Bio.PDB.PDBExceptions import PDBConstructionException
 
 if __package__:
+    from .environment import MODELS
     from .to_proteinx_input import collect_a3m_mappings
-    from .utils import md5_str
+    from .utils import file_sha256, md5_str
+    from .workflow import PARTIAL_INFERENCE, add_output_arguments, pair_identity, register_pair, run_individual_stage
 else:
+    from environment import MODELS
     from to_proteinx_input import collect_a3m_mappings
-    from utils import md5_str
+    from utils import file_sha256, md5_str
+    from workflow import PARTIAL_INFERENCE, add_output_arguments, pair_identity, register_pair, run_individual_stage
 
 
-MODELS = {
-    "opendde-v2": ("cf-af3", "opendde_v2"),
-    "mol-1": ("cf-af3", "mol1"),
-    "af2": ("cf-af2", "model_1_multimer_v3"),
-    "esmfold2": ("cf-ef2", "ef2"),
-    "boltz-2": ("cf-af3", "boltz2"),
-}
 CONFIDENCE_NAMES = ("fold_confidences.json", "fold_summary_confidences.json")
+PREDICTION_INFO = "prediction.json"
 
 
 def read_chain(path: Path) -> str:
@@ -67,6 +66,11 @@ def find_binary(name: str, checkout: Path | None) -> Path:
     return Path(binary).resolve()
 
 
+def complete_prediction(result: Path) -> bool:
+    files = [result / name for name in ("fold.cif", *CONFIDENCE_NAMES)]
+    return not result.is_symlink() and all(path.is_file() and path.stat().st_size > 0 for path in files)
+
+
 def run_model(
     model: str,
     binary: Path,
@@ -74,10 +78,18 @@ def run_model(
     alignments: list[Path],
     output: Path,
     weights_dir: Path | None,
+    prediction_info: dict,
+    resume: bool,
 ) -> Path:
     target = output / model
     if target.exists() or target.is_symlink():
-        raise FileExistsError(f"Model output already exists: {target}")
+        info_file = target / PREDICTION_INFO
+        if resume and complete_prediction(target) and info_file.is_file():
+            if json.loads(info_file.read_text(encoding="utf-8")) == prediction_info:
+                print(f"Reused {model}: {target}", flush=True)
+                return target
+        raise FileExistsError(f"Model output already exists without a matching completed prediction: {target}. "
+                              "Use a new --result-dir for this model.")
 
     with TemporaryDirectory(prefix=".colabfold-", dir=output) as temp:
         result = Path(temp) / "result"
@@ -110,15 +122,18 @@ def run_model(
             writer = MMCIFIO()
             writer.set_structure(structure)
             writer.save(str(result / "fold.cif"))
-        return result.rename(target)
+        (result / PREDICTION_INFO).write_text(json.dumps(prediction_info, indent=2) + "\n", encoding="utf-8")
+        result.rename(target)
+        print(f"Saved {target}", flush=True)
+        return target
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(prog="main.py infer", description=__doc__)
     parser.add_argument("-q", "--query", type=Path, required=True, help="FASTA containing one protein chain")
     parser.add_argument("-t", "--target", type=Path, required=True, help="FASTA containing one protein chain")
     parser.add_argument("-a3m", "--msa-dir", type=Path, help="Reuse the local 0.a3m cache for both chains")
-    parser.add_argument("-o", "--output", type=Path, required=True, help="Output directory for this protein pair")
+    add_output_arguments(parser, "Write model directories directly into this directory")
     parser.add_argument(
         "--model", choices=(*MODELS, "all"), action="append", required=True,
         help="Choose a model, repeat the flag, or use all",
@@ -128,28 +143,54 @@ def main() -> int:
         help="Directory with the built CUDA executables (or use PATH)",
     )
     parser.add_argument("--weights-dir", type=Path, help="Override the colabfold-cuda weights cache")
+    parser.add_argument("--managed", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--report-partial", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.result_dir is not None:
+        return run_individual_stage("infer", sys.argv[1:])
 
     try:
         chains = (read_chain(args.query), read_chain(args.target))
-        alignments = find_alignments(args.msa_dir, chains) if args.msa_dir is not None else []
-        weights_dir = args.weights_dir.expanduser().resolve() if args.weights_dir is not None else None
+        pair = pair_identity(chains)
         output = args.output.resolve()
+        if args.managed:
+            register_pair(output.parent, chains)
+        if output.is_dir():
+            for record in output.glob(f"*/{PREDICTION_INFO}"):
+                info = json.loads(record.read_text(encoding="utf-8"))
+                previous = info.get("inputs") if isinstance(info, dict) else None
+                if not isinstance(previous, dict):
+                    raise ValueError(f"Invalid input record: {record}")
+                changed = [role for role in pair if pair[role] != previous.get(role)]
+                if changed:
+                    raise ValueError(f"Input changed in {output}: {', '.join(changed)}. Choose a new output directory.")
+        alignments = find_alignments(args.msa_dir, chains) if args.msa_dir is not None else []
+        alignment_digests = [file_sha256(path) for path in alignments]
+        weights_dir = args.weights_dir.expanduser().resolve() if args.weights_dir is not None else None
         output.mkdir(parents=True, exist_ok=True)
     except (OSError, ValueError) as exc:
         parser.exit(1, f"infer: {exc}\n")
 
     models = tuple(MODELS) if "all" in args.model else dict.fromkeys(args.model)
-    failed = False
+    succeeded = 0
     for model in models:
         try:
             binary = find_binary(MODELS[model][0], args.cuda_dir)
-            result = run_model(model, binary, chains, alignments, output, weights_dir)
-            print(f"Saved {result}")
+            info = {
+                "inputs": pair,
+                "alignments": alignment_digests,
+                "checkpoint": MODELS[model][1],
+                "binary": str(binary),
+                "binary_mtime_ns": binary.stat().st_mtime_ns,
+                "weights_dir": str(weights_dir or Path.home() / ".cache/localfold"),
+            }
+            run_model(model, binary, chains, alignments, output, weights_dir, info, args.managed)
+            succeeded += 1
         except (OSError, ValueError, RuntimeError, PDBConstructionException) as exc:
             print(f"infer: {model}: {exc}", file=sys.stderr)
-            failed = True
-    return int(failed)
+    if succeeded == len(models):
+        return 0
+    return PARTIAL_INFERENCE if args.report_partial and succeeded else 1
 
 
 if __name__ == "__main__":

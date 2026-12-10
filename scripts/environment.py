@@ -20,6 +20,13 @@ PROJECT_DIR = Path(__file__).resolve().parents[1]
 CUDA_REPOSITORY = "https://github.com/sokrypton/colabfold-cuda.git"
 CUDA_REVISION = "d136a12e8f5b71f02815318601f29fe069fb5177"
 CUDA_BINARIES = ("cf-af2", "cf-af3", "cf-ef2")
+MODELS = {
+    "opendde-v2": ("cf-af3", "opendde_v2"),
+    "mol-1": ("cf-af3", "mol1"),
+    "af2": ("cf-af2", "model_1_multimer_v3"),
+    "esmfold2": ("cf-ef2", "ef2"),
+    "boltz-2": ("cf-af3", "boltz2"),
+}
 CORE_PACKAGES = ("biopython", "numpy", "pandas", "tqdm", "matplotlib", "seaborn")
 CORE_PROBE = "import Bio, numpy, pandas, tqdm, matplotlib, seaborn"
 ESM_PROBE = (
@@ -45,16 +52,22 @@ def environment_dir() -> Path:
     return (data_dir / "structppi-tools").expanduser().resolve()
 
 
-def read_runtime(root: Path) -> dict[str, str]:
+def read_runtime(root: Path) -> dict:
     try:
         settings = json.loads((root / "runtime.json").read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
-    keys = ("python", "protenix", "cuda_dir", "esm_python")
+    keys = ("python", "protenix", "cuda_dir")
     if not isinstance(settings, dict) or any(
         not isinstance(settings.get(key), str) or not Path(settings[key]).is_absolute() for key in keys
     ):
         raise ValueError(f"Invalid environment configuration: {root / 'runtime.json'}")
+    if "esm_python" in settings and (not isinstance(settings["esm_python"], str) or not Path(settings["esm_python"]).is_absolute()):
+        raise ValueError(f"Invalid ESMFold2 interpreter: {root / 'runtime.json'}")
+    if "models" in settings:
+        models = settings["models"]
+        if not isinstance(models, list) or not models or any(not isinstance(model, str) or model not in MODELS for model in models):
+            raise ValueError(f"Invalid CUDA models: {root / 'runtime.json'}")
     return settings
 
 
@@ -62,10 +75,10 @@ def apply_runtime(command: str) -> None:
     settings = read_runtime(environment_dir())
     if not settings:
         return
-    interpreter = settings["esm_python" if command.startswith("esmfold2-") else "python"]
+    interpreter = settings.get("esm_python") if command.startswith("esmfold2-") else settings["python"]
     os.environ.setdefault("STRUCTPPI_PROTENIX", settings["protenix"])
     os.environ.setdefault("COLABFOLD_CUDA_DIR", settings["cuda_dir"])
-    if Path(sys.executable).absolute() != Path(interpreter):
+    if interpreter and Path(sys.executable).absolute() != Path(interpreter):
         flags = ["-B"] if sys.dont_write_bytecode else []
         os.execv(interpreter, [interpreter, *flags, str(PROJECT_DIR / "main.py"), *sys.argv[1:]])
 
@@ -186,7 +199,7 @@ def gpu_information() -> tuple[bool, str, list[tuple[str, str, str, str, str]]]:
     return bool(supported), "compute capability 7.5 or newer is required", gpus
 
 
-def build_cuda(root: Path, cuda_toolkit: str | None) -> Path:
+def build_cuda(root: Path, cuda_toolkit: str | None, binaries: tuple[str, ...]) -> Path:
     gpus_ok, message, gpus = gpu_information()
     if not gpus_ok:
         raise RuntimeError(f"Cannot build colabfold-cuda: {message}")
@@ -214,30 +227,39 @@ def build_cuda(root: Path, cuda_toolkit: str | None) -> Path:
         install_command(["git", "fetch", "--depth", "1", "origin", CUDA_REVISION], cwd=root)
         install_command(["git", "checkout", "--detach", "FETCH_HEAD"], cwd=root)
     install_command(["git", "submodule", "update", "--init", "--recursive", "--depth", "1"], cwd=root)
-    command = ["bash", "build.sh", "af2", "af3", "ef2"]
+    command = ["bash", "build.sh", *(name.removeprefix("cf-") for name in binaries)]
     if cuda_toolkit:
         command.append(f"--cuda-home={cuda_toolkit}")
     install_command(command, cwd=root)
     return root
 
 
-def choose_cuda(explicit: str | None, settings: dict[str, str], root: Path) -> Path:
+def choose_cuda(explicit: str | None, settings: dict[str, str], root: Path, binaries: tuple[str, ...]) -> Path:
     requested = configured_path(explicit or os.environ.get("COLABFOLD_CUDA_DIR"))
     directories = [requested] if requested else [configured_path(settings.get("cuda_dir")), root / "colabfold-cuda"]
     if not requested:
-        path_binary = executable("cf-af2")
+        path_binary = executable(binaries[0])
         if path_binary:
             directories.append(path_binary.parent)
     for directory in directories:
-        if directory and all(executable(directory / name) and probe([directory / name, "--help"])[0] for name in CUDA_BINARIES):
+        if directory and all(executable(directory / name) and probe([directory / name, "--help"])[0] for name in binaries):
             print(f"[OK] colabfold-cuda: {directory}")
             return directory
     if requested:
-        raise RuntimeError(f"Expected working cf-af2, cf-af3 and cf-ef2 in {requested}")
-    return build_cuda(root / "colabfold-cuda", os.environ.get("CUDA_HOME"))
+        raise RuntimeError(f"Expected working {', '.join(binaries)} in {requested}")
+    return build_cuda(root / "colabfold-cuda", os.environ.get("CUDA_HOME"), binaries)
 
 
-def write_runtime(root: Path, settings: dict[str, str]) -> None:
+def selected_models(requested: list[str] | None) -> tuple[str, ...]:
+    return tuple(MODELS) if not requested or "all" in requested else tuple(dict.fromkeys(requested))
+
+
+def selected_binaries(models: tuple[str, ...]) -> tuple[str, ...]:
+    needed = {MODELS[model][0] for model in models}
+    return tuple(binary for binary in CUDA_BINARIES if binary in needed)
+
+
+def write_runtime(root: Path, settings: dict) -> None:
     with NamedTemporaryFile(dir=root, delete=False, mode="w", encoding="utf-8") as handle:
         temporary = Path(handle.name)
         try:
@@ -258,9 +280,14 @@ def check(args: argparse.Namespace) -> int:
         previous = read_runtime(root)
         python = install_venv(root / "venv", Path(sys.executable), CORE_PACKAGES, CORE_PROBE)
         protenix = choose_protenix(args.protenix, previous, root)
-        cuda_dir = choose_cuda(args.cuda_dir, previous, root)
-        esm_python = choose_esm(args.esm_python, previous, root)
-        settings = {key: str(value) for key, value in dict(python=python, protenix=protenix, cuda_dir=cuda_dir, esm_python=esm_python).items()}
+        models = selected_models(args.model)
+        cuda_dir = choose_cuda(args.cuda_dir, previous, root, selected_binaries(models))
+        settings = dict(python=str(python), protenix=str(protenix), cuda_dir=str(cuda_dir))
+        settings["models"] = list(models)
+        if args.with_esm_python or args.esm_python or args.model is None:
+            settings["esm_python"] = str(choose_esm(args.esm_python, previous, root))
+        elif "esm_python" in previous:
+            settings["esm_python"] = previous["esm_python"]
         write_runtime(root, settings)
     print(f"Saved environment settings to {root / 'runtime.json'}")
     return doctor(args)
@@ -284,6 +311,7 @@ def cuda_driver() -> tuple[bool, str]:
 def doctor(args: argparse.Namespace) -> int:
     root = args.env_dir
     settings = read_runtime(root)
+    models = selected_models(args.model or settings.get("models"))
     failed = []
 
     def report(label: str, ok: bool, detail: str) -> None:
@@ -306,7 +334,7 @@ def doctor(args: argparse.Namespace) -> int:
     check_command("Protenix MSA", [protenix, "msa", "--help"] if protenix else None, "Run check or provide --protenix")
 
     cuda_dir = configured_path(args.cuda_dir or os.environ.get("COLABFOLD_CUDA_DIR") or settings.get("cuda_dir"))
-    for name in CUDA_BINARIES:
+    for name in selected_binaries(models):
         binary = executable(cuda_dir / name if cuda_dir else name)
         check_command(name, [binary, "--help"] if binary else None, "Run check or provide --cuda-dir")
     device_ok, message = cuda_driver()
@@ -328,16 +356,17 @@ def doctor(args: argparse.Namespace) -> int:
     except OSError as exc:
         report("libzstd", False, str(exc))
 
-    esm_python = executable(args.esm_python or settings.get("esm_python"))
-    if not esm_python and not (args.esm_python or settings.get("esm_python")):
-        esm_python = conda_executable("esmfold2", "python") or Path(sys.executable)
-    check_command("Python ESMFold2", [esm_python, "-B", "-c", ESM_PROBE] if esm_python else None,
-                  "Run check or provide --esm-python")
+    if args.with_esm_python or args.esm_python or (args.model is None and ("models" not in settings or "esm_python" in settings)):
+        esm_path = args.esm_python or settings.get("esm_python")
+        esm_python = executable(esm_path) if esm_path else conda_executable("esmfold2", "python") or Path(sys.executable)
+        check_command("Python ESMFold2", [esm_python, "-B", "-c", ESM_PROBE] if esm_python else None,
+                      "Run check --with-esm-python or provide --esm-python")
 
     weights = (args.weights_dir or Path.home() / ".cache/localfold").expanduser().resolve()
     ancestor = next(path for path in (weights, *weights.parents) if path.is_dir())
     print(f"[INFO] Weights cache: {weights}, {shutil.disk_usage(ancestor).free / (1024 ** 3):.1f} GiB free")
-    for model, files in WEIGHT_FILES.items():
+    for model in models:
+        files = WEIGHT_FILES[model]
         cached = all((weights / filename).is_file() and (weights / filename).stat().st_size > 0 for filename in files)
         if cached:
             print(f"[OK] {model}: weight files found")
@@ -357,8 +386,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog=f"main.py {action}", description=__doc__)
     parser.add_argument("--env-dir", type=Path, default=environment_dir(), help="Directory for the managed environment")
     parser.add_argument("--cuda-dir", help="Use an existing built colabfold-cuda checkout")
+    model_default = "all CUDA models and Python ESMFold2" if action == "check" else "models saved by check, or the full environment"
+    parser.add_argument("--model", choices=(*MODELS, "all"), action="append",
+                        help=f"Select CUDA models (repeatable). Default: {model_default}")
     parser.add_argument("--protenix", help="Use an existing Protenix executable")
     parser.add_argument("--esm-python", help="Use an existing Python 3.12 ESMFold2 environment")
+    parser.add_argument("--with-esm-python", action="store_true", help="Include the standalone Python ESMFold2 environment")
     parser.add_argument("--weights-dir", type=Path, help="Check a specific colabfold-cuda weights cache")
     options = parser.parse_args(args)
     options.env_dir = options.env_dir.expanduser().resolve()

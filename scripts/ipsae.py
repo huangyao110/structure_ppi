@@ -57,10 +57,8 @@ pae_file_path =    sys.argv[1]
 pdb_path =         sys.argv[2]
 pae_cutoff =       float(sys.argv[3])
 dist_cutoff =      float(sys.argv[4])
-pae_string =       str(int(pae_cutoff))
-if pae_cutoff<10:  pae_string="0"+pae_string
-dist_string =      str(int(dist_cutoff))
-if dist_cutoff<10: dist_string="0"+dist_string
+pae_string = f"{int(pae_cutoff):02d}" if pae_cutoff.is_integer() else str(pae_cutoff)
+dist_string = f"{int(dist_cutoff):02d}" if dist_cutoff.is_integer() else str(dist_cutoff)
 
 if ".pdb" in pdb_path and pae_file_path.endswith(".json"):
     pdb_stem=pdb_path.replace(".pdb","")

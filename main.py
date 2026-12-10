@@ -19,12 +19,11 @@ SUBCOMMANDS = {
         "script": "scripts/workflow.py",
         "help": "在同一个结果目录依次运行 MSA、推理和评分",
         "example": "python main.py run -q query.fa -t target.fa --model af2 -o results/",
-        "caller_cwd": True,
     },
     "msa": {
         "script": "scripts/msa.py",
         "help": "并行运行 protenix MSA, 从 FASTA/CSV 生成 0.a3m",
-        "example": "python main.py msa -i fasta/ -o msa_out -n 4",
+        "example": "python main.py msa -q query.fa -t target.fa --result-dir results/",
     },
     "rename-msa": {
         "script": "scripts/rename_msa_dirs_by_query_md5.py",
@@ -49,8 +48,7 @@ SUBCOMMANDS = {
     "infer": {
         "script": "scripts/infer_cuda.py",
         "help": "用 colabfold-cuda 对一个蛋白质复合物运行结构推理",
-        "example": "python main.py infer -q query.fa -t target.fa --model af2 -o predictions/",
-        "caller_cwd": True,
+        "example": "python main.py infer -q query.fa -t target.fa --model af2 --result-dir results/",
     },
     "ipsae": {
         "script": "scripts/calc_ipsae.py",
@@ -117,14 +115,8 @@ def run_subcommand(sub_cmd: str, script_args: list[str]) -> int:
     except (OSError, ValueError) as exc:
         print(f"Environment could not be activated: {exc}. Run `python main.py doctor`.", file=sys.stderr)
         return 1
-    if sub_cmd in {"msa", "infer", "score", "ipsae"} and any(
-        arg == "--result-dir" or arg.startswith("--result-dir=") for arg in script_args
-    ):
-        from scripts.workflow import run_individual_stage
-
-        return run_individual_stage("score" if sub_cmd == "ipsae" else sub_cmd, script_args)
     cmd = [sys.executable, str(script_path), *script_args]
-    completed = subprocess.run(cmd, cwd=None if SUBCOMMANDS[sub_cmd].get("caller_cwd") else root)
+    completed = subprocess.run(cmd)
     return completed.returncode
 
 

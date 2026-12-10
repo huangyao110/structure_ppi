@@ -162,7 +162,109 @@ print("Protenix mock stderr", file=sys.stderr)
 '''
 
 
+def test_msa_outputs_alignments_for_both_query_and_target(tmp_path):
+    from scripts.infer_cuda import find_alignments
+
+    (tmp_path / "query.fa").write_text(">query_a\nG\n>shared_query\nA\n")
+    (tmp_path / "target.fa").write_text(">target_b\nV\n>shared_target\nA\n")
+    make_runner(tmp_path / "protenix", FAKE_MSA)
+    result = run_cli(
+        tmp_path, "msa", "-q", "query.fa", "-t", "target.fa",
+        "--protenix", "./protenix", "--result-dir", "paired",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    root = tmp_path / "paired"
+    query_msa, target_msa = find_alignments(root / "msa", ("G", "V"))
+    assert query_msa.read_text().splitlines()[1] == "G"
+    assert target_msa.read_text().splitlines()[1] == "V"
+    log = (root / "msa.log").read_text()
+    assert f"query query_a -> {query_msa}" in log
+    assert f"target target_b -> {target_msa}" in log
+    shared_msa = next(path for path in (root / "msa").rglob("0.a3m") if path.read_text().splitlines()[1] == "A")
+    assert f"query shared_query -> {shared_msa}" in log
+    assert f"target shared_target -> {shared_msa}" in log
+    assert len(list((root / "msa").rglob("0.a3m"))) == 3
+
+
+@pytest.mark.parametrize("stage", ("msa", "infer", "score"))
+def test_stage_help_shows_the_shared_directory_without_creating_it(tmp_path, stage):
+    result = run_cli(tmp_path, stage, "--result-dir", "help-only", "--help")
+    assert result.returncode == 0, result.stderr
+    assert "--result-dir" in result.stdout
+    assert not (tmp_path / "help-only").exists()
+
+
+def test_direct_msa_resolves_relative_paths_and_reports_missing_input(tmp_path):
+    make_inputs(tmp_path)
+    make_runner(tmp_path / "protenix", FAKE_MSA)
+    args = ("msa", "--protenix", "./protenix", "-o", "msa-output")
+    result = run_cli(tmp_path, *args, "-q", "query.fa", "-t", "target.fa")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert len(list((tmp_path / "msa-output").rglob("0.a3m"))) == 1
+
+    missing = run_cli(tmp_path, *args, "-i", "missing.fa")
+    assert missing.returncode != 0
+    assert "missing.fa" in missing.stderr
+
+
+def test_result_directory_rejects_a_changed_pair(tmp_path):
+    make_inputs(tmp_path)
+    make_runner(tmp_path / "protenix", FAKE_MSA)
+    (tmp_path / "alternate.fa").write_text(">other_target\nA\n")
+    msa = ("--protenix", "./protenix")
+    infer = ("--model", "af2", "--cuda-dir", ".")
+    path = ("--result-dir", "pair", "-q", "query.fa")
+    initial = run_cli(tmp_path, "msa", *path, "-t", "target.fa", *msa)
+    assert initial.returncode == 0, initial.stdout + initial.stderr
+
+    for stage, options in (("msa", msa), ("infer", infer), ("run", (*msa, *infer))):
+        changed = run_cli(tmp_path, stage, *path, "-t", "alternate.fa", *options)
+        assert changed.returncode != 0
+        assert "Input changed" in changed.stdout + changed.stderr
+        assert ": target. Use a new --result-dir" in changed.stdout + changed.stderr
+    assert not (tmp_path / "pair/infer").exists()
+    assert len(list((tmp_path / "pair/msa").rglob("0.a3m"))) == 1
+
+
+def test_run_scores_partial_results_and_reuses_completed_predictions(tmp_path):
+    import pandas as pd
+
+    make_inputs(tmp_path)
+    make_runner(tmp_path / "protenix", FAKE_MSA)
+    make_runner(tmp_path / "cf-af2", FAKE_CUDA)
+    binary = tmp_path / "cf-af3"
+    make_runner(binary, "raise SystemExit(17)\n")
+    args = (
+        "run", "-q", "query.fa", "-t", "target.fa", "--protenix", "./protenix",
+        "--cuda-dir", ".", "--model", "af2", "--model", "boltz-2", "--result-dir", "resumable",
+    )
+    first = run_cli(tmp_path, *args)
+    assert first.returncode == 1
+    assert "infer: boltz-2: CUDA runner exit code 17" in first.stdout
+    assert "[infer] PARTIAL" in first.stdout
+    root = tmp_path / "resumable"
+    scores_csv = root / "score/scores.csv"
+    assert list(pd.read_csv(scores_csv, index_col=0).index) == ["af2"]
+    initial_structure = root / "infer/af2/fold.cif"
+    original_mtime = initial_structure.stat().st_mtime_ns
+
+    make_runner(binary, FAKE_CUDA)
+    second = run_cli(tmp_path, *args)
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert "Reused af2" in second.stdout and "Running boltz-2" in second.stdout
+    assert initial_structure.stat().st_mtime_ns == original_mtime
+    assert set(pd.read_csv(scores_csv, index_col=0).index) == {"af2", "boltz-2"}
+
+    changed = run_cli(tmp_path, *args, "--weights-dir", "different-weights")
+    assert changed.returncode == 1
+    assert "without a matching completed prediction" in changed.stdout
+    assert "[score] SKIPPED" in changed.stdout
+    assert initial_structure.stat().st_mtime_ns == original_mtime
+
+
 def test_run_collects_outputs_and_step_logs_in_one_directory(tmp_path):
+    import pandas as pd
+
     make_inputs(tmp_path)
     make_runner(tmp_path / "cf-af2", FAKE_CUDA)
     make_runner(tmp_path / "protenix", FAKE_MSA)
@@ -190,6 +292,14 @@ def test_run_collects_outputs_and_step_logs_in_one_directory(tmp_path):
     assert (root / "score/af2/fold_09_10.txt").is_file()
     assert (root / "score.log").read_text().count("Status: OK") == 2
 
+    rescore = run_cli(tmp_path, "score", "--result-dir", "case results", "--pae-cutoff", "10.5", "--dist-cutoff", "10.2")
+    assert rescore.returncode == 0, rescore.stdout + rescore.stderr
+    report = root / "score/af2/fold_10.5_10.2.txt"
+    assert "10.5  10.2" in report.read_text()
+    assert (root / "score/af2/fold_10_10.txt").is_file()
+    scores = pd.read_csv(root / "score/scores.csv", index_col=0)
+    assert scores.loc["af2", ["pae_cutoff", "dist_cutoff"]].tolist() == [10.5, 10.2]
+
     msa = run_cli(tmp_path, "msa", "-i", "query.fa", "--protenix", "./protenix", "--result-dir", "manual")
     assert msa.returncode == 0, msa.stdout + msa.stderr
     infer = run_cli(
@@ -202,13 +312,14 @@ def test_run_collects_outputs_and_step_logs_in_one_directory(tmp_path):
 
 def test_run_stops_on_failed_msa_and_records_skipped_steps(tmp_path):
     make_inputs(tmp_path)
-    make_runner(tmp_path / "protenix", "raise SystemExit(17)\n")
+    make_runner(tmp_path / "protenix", FAKE_MSA + "raise SystemExit(17)\n")
     run = run_cli(
         tmp_path, "run", "-q", "query.fa", "-t", "target.fa", "--model", "af2",
         "--protenix", "./protenix", "--result-dir", "failed",
     )
     assert run.returncode == 1, run.stdout + run.stderr
     root = tmp_path / "failed"
+    assert not list((root / "msa").rglob("0.a3m"))
     log = (root / "msa.log").read_text()
     assert "Status: FAILED" in log and "code=17" in log
     for stage in ("infer", "score"):

@@ -37,6 +37,11 @@ def sha256_str(s: str) -> str:
     return str_hash(s, "sha256")
 
 
+def file_sha256(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
 def setup_logging(level: int = logging.INFO) -> None:
     """配置日志，支持多进程"""
     logging.basicConfig(
