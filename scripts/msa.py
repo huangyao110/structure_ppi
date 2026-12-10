@@ -2,7 +2,6 @@ import argparse
 import logging
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -16,11 +15,13 @@ from Bio import SeqIO
 if __package__:
     from . import config
     from .msa_cache import a3m_query, find_cached_alignments, update_msa_index
+    from .msa_client import server_settings
     from .utils import build_hash_output_dir, md5_str, read_input_sequences, setup_logging
     from .workflow import add_output_arguments, register_pair, result_directory, run_individual_stage
 else:
     import config
     from msa_cache import a3m_query, find_cached_alignments, update_msa_index
+    from msa_client import server_settings
     from utils import build_hash_output_dir, md5_str, read_input_sequences, setup_logging
     from workflow import add_output_arguments, register_pair, result_directory, run_individual_stage
 
@@ -34,30 +35,24 @@ class MsaJob:
 
 
 def publish_alignment(job: MsaJob) -> Path:
-    alignment = job.staged / config.PROTENIX_A3M_FILENAME
+    alignment = job.staged / config.MSA_SERVER_A3M_FILENAME
     query = a3m_query(alignment)
     if query is None or query.upper() != job.sequence.upper():
         raise ValueError(f"{alignment.name} is missing or its first sequence does not match the input")
 
-    for path in job.staged.iterdir():
-        if path == alignment:
-            continue
-        destination = job.destination / path.name
-        if path.is_dir() and destination.exists():
-            shutil.copytree(path, destination, dirs_exist_ok=True)
-        else:
-            path.replace(destination)
     return alignment.replace(job.destination / config.A3M_FILENAME)
 
 
 def run_msa_subprocess_pool(
-    tasks: list[MsaJob], max_workers: int, timeout: int, protenix: str, combined_log: bool,
+    tasks: list[MsaJob], max_workers: int, timeout: int, msa_server: str | None, combined_log: bool,
 ) -> dict[str, Path]:
     pending = deque(tasks)
     completed = {}
     active = {}
     backend_env = os.environ.copy()
-    backend_env.setdefault(config.MSA_SERVER_ENV, config.MSA_SERVER_URL)
+    backend_env[config.MSA_SERVER_ENV], _ = server_settings(msa_server)
+    logging.info("MSA backend: direct HTTP, %d concurrent jobs", max_workers)
+    client = Path(__file__).resolve().with_name("msa_client.py")
     log_name = config.STAGE_LOG_PATTERN.format(stage="msa")
     try:
         while pending or active:
@@ -67,9 +62,10 @@ def run_msa_subprocess_pool(
                 log_path = job.destination / log_name
                 log = None if combined_log else log_path.open("w", encoding="utf-8")
                 try:
+                    output = job.staged / config.MSA_SERVER_A3M_FILENAME
+                    command = [sys.executable, str(client), str(job.fasta), str(output), str(timeout)]
                     process = subprocess.Popen(
-                        [protenix, "msa", "--input", str(job.fasta), "--out_dir", str(job.staged)],
-                        cwd=job.staged, env=backend_env, stdout=log, stderr=subprocess.STDOUT,
+                        command, cwd=job.staged, env=backend_env, stdout=log, stderr=subprocess.STDOUT,
                     )
                 except OSError as exc:
                     if log is not None:
@@ -118,7 +114,7 @@ def run_msa_subprocess_pool(
 def ensure_alignments(
     records: list[tuple[str, str]], output: Path, n_cpu: int = 1,
     timeout: int = config.MSA_TIMEOUT, split_depth: int = config.MSA_HASH_DEPTH, *,
-    protenix: str | None = None, combined_log: bool = False, strict: bool = True,
+    msa_server: str | None = None, combined_log: bool = False, strict: bool = True,
 ) -> dict[str, Path]:
     headers_by_sequence = {}
     for header, sequence in records:
@@ -133,13 +129,6 @@ def ensure_alignments(
         missing = [sequence for sequence in headers_by_sequence if sequence not in alignments]
         logging.info("MSA cache: %d reused, %d missing", len(alignments), len(missing))
         if missing:
-            requested = protenix or os.environ.get(config.PROTENIX_ENV)
-            executable = shutil.which(requested or "protenix")
-            if not executable and requested is None:
-                executable = shutil.which(config.PROTENIX_FALLBACK.expanduser())
-            if not executable:
-                raise FileNotFoundError(f"Cannot execute {requested or 'protenix'}; run check or provide --protenix")
-
             with TemporaryDirectory(prefix=config.MSA_WORK_PREFIX, dir=output) as temporary:
                 tasks = []
                 for index, sequence in enumerate(missing, 1):
@@ -151,7 +140,7 @@ def ensure_alignments(
                     destination = build_hash_output_dir(output, md5_str(sequence), split_depth)
                     tasks.append(MsaJob(sequence, fasta, staged, destination))
                 alignments.update(run_msa_subprocess_pool(
-                    tasks, min(max(1, n_cpu), len(tasks)), timeout, str(Path(executable).resolve()), combined_log,
+                    tasks, min(max(1, n_cpu), len(tasks)), timeout, msa_server, combined_log,
                 ))
 
         if alignments:
@@ -164,7 +153,8 @@ def ensure_alignments(
 
 def run_msa_parallel(
     fasta_files: list[Path], save_dir: Path, n_cpu: int = 1, timeout: int = config.MSA_TIMEOUT,
-    split_depth: int = config.MSA_HASH_DEPTH, *, protenix: str | None = None, combined_log: bool = False,
+    split_depth: int = config.MSA_HASH_DEPTH, *, msa_server: str | None = None,
+    combined_log: bool = False,
     strict: bool = False,
 ) -> list[Path]:
     records = []
@@ -177,7 +167,7 @@ def run_msa_parallel(
             raise ValueError(f"Invalid FASTA records in {path}")
         records.extend(zip(headers, sequences))
     alignments = ensure_alignments(records, Path(save_dir), n_cpu, timeout, split_depth,
-                                  protenix=protenix, combined_log=combined_log, strict=strict)
+                                  msa_server=msa_server, combined_log=combined_log, strict=strict)
     return [path.parent for path in alignments.values()]
 
 
@@ -211,7 +201,7 @@ def run_query_target_msa(query: Path, target: Path, output: Path, *, managed_roo
 
 
 def main():
-    parser = argparse.ArgumentParser(prog="main.py msa", description='并行MSA处理工具（Protenix）')
+    parser = argparse.ArgumentParser(prog="main.py msa", description='从配置的远程 MSA 服务生成 A3M')
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument('-i', '--input', type=Path, help='输入的 FASTA/CSV 文件或目录')
     inputs.add_argument('-q', '--query', type=Path, help='query FASTA，须与 -t 一同使用')
@@ -223,7 +213,7 @@ def main():
                        help='单个任务超时时间（秒）(默认: %(default)s)')
     parser.add_argument('--depth', type=int, default=config.MSA_HASH_DEPTH,
                        help='统一 hash 分片深度 (默认: %(default)s)')
-    parser.add_argument('--protenix', help='Path to the Protenix executable')
+    parser.add_argument('--msa-server', help='Remote MSA server base URL')
     parser.add_argument('--combined-log', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--strict', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--managed-root', type=Path, help=argparse.SUPPRESS)
@@ -241,7 +231,7 @@ def main():
     start_time = time.monotonic()
     options = dict(
         n_cpu=args.cpu, timeout=args.timeout, split_depth=args.depth,
-        protenix=args.protenix, combined_log=args.combined_log,
+        msa_server=args.msa_server, combined_log=args.combined_log,
     )
     try:
         if args.query is not None:

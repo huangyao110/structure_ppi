@@ -183,7 +183,7 @@ def main() -> int:
     parser.add_argument("--model", choices=(*config.MODELS, "all"), action="append", required=True)
     parser.add_argument("--cuda-dir", type=Path, help="Directory with the built colabfold-cuda executables")
     parser.add_argument("--weights-dir", type=Path, help="Override the colabfold-cuda weights cache")
-    parser.add_argument("--protenix", help="Path to the Protenix executable")
+    parser.add_argument("--msa-server", help="Remote MSA server base URL")
     parser.add_argument("--msa-cpu", type=int, default=config.MSA_WORKERS, help="Concurrent MSA jobs (default: %(default)s)")
     parser.add_argument("--msa-timeout", type=int, default=config.MSA_TIMEOUT, help="MSA timeout per job in seconds (default: %(default)s)")
     parser.add_argument("--pae-cutoff", type=nonnegative_float, default=config.SCORE_PAE_CUTOFF, help="ipSAE PAE cutoff (default: %(default)s)")
@@ -199,8 +199,8 @@ def main() -> int:
         with result_directory(args.result_dir) as root:
             inputs = ["--query", str(query), "--target", str(target)]
             msa = [*inputs, "--cpu", str(args.msa_cpu), "--timeout", str(args.msa_timeout)]
-            if args.protenix is not None:
-                msa.extend(["--protenix", args.protenix])
+            if args.msa_server is not None:
+                msa.extend(["--msa-server", args.msa_server])
             infer = [*inputs, "--report-partial"]
             for model in args.model:
                 infer.extend(["--model", model])

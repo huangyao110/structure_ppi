@@ -7,9 +7,10 @@ from pathlib import Path
 # MSA and environment setup
 MSA_SERVER_URL = "https://protenix-server.com/api/msa"
 MSA_SERVER_ENV = "MMSEQS_SERVICE_HOST_URL"
-PROTENIX_ENV = "STRUCTPPI_PROTENIX"
-PROTENIX_REQUIREMENT = "protenix==2.0.0"
-PROTENIX_FALLBACK = Path("~/miniconda3/envs/protenix/bin/protenix")
+MSA_USERNAME_ENV = "STRUCTPPI_MSA_USERNAME"
+MSA_PASSWORD_ENV = "STRUCTPPI_MSA_PASSWORD"
+MSA_POLL_SECONDS = 60
+MSA_REQUEST_TIMEOUT = 30
 MSA_WORKERS = 4
 MSA_TIMEOUT = 3600
 MSA_HASH_DEPTH = 2
@@ -71,8 +72,8 @@ RESULT_DIRS = {"msa": "msa", "infer": "infer", "score": "score"}
 STAGE_LOG_PATTERN = "{stage}.log"
 INPUTS_FILENAME = "inputs.json"
 LEGACY_MSA_INPUT = "query_target.fasta"
-PROTENIX_A3M_FILENAME = "0.a3m"
-A3M_FILENAME = PROTENIX_A3M_FILENAME
+MSA_SERVER_A3M_FILENAME = "0.a3m"
+A3M_FILENAME = MSA_SERVER_A3M_FILENAME
 MSA_INDEX_FILENAME = "hash_dir_map.tsv"
 MSA_WORK_PREFIX = ".msa-work-"
 PREDICTION_WORK_PREFIX = ".colabfold-"

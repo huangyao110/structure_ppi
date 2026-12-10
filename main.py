@@ -24,7 +24,7 @@ SUBCOMMANDS = {
     },
     "msa": {
         "script": "scripts/msa.py",
-        "help": f"并行运行 Protenix MSA，从 FASTA/CSV 生成 {config.A3M_FILENAME}",
+        "help": f"调用远程 MSA 服务，从 FASTA/CSV 生成 {config.A3M_FILENAME}",
         "example": "python main.py msa -q query.fa -t target.fa --result-dir results/",
     },
     "rename-msa": {

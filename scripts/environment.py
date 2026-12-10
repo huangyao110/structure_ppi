@@ -18,8 +18,10 @@ from tempfile import NamedTemporaryFile
 
 if __package__:
     from . import config
+    from .msa_client import server_settings
 else:
     import config
+    from msa_client import server_settings
 
 
 PROJECT_DIR = Path(__file__).resolve().parents[1]
@@ -47,7 +49,7 @@ def read_runtime(root: Path) -> dict:
         settings = json.loads((root / config.RUNTIME_FILENAME).read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
-    keys = ("python", "protenix", "cuda_dir")
+    keys = ("python", "cuda_dir")
     if not isinstance(settings, dict) or any(
         not isinstance(settings.get(key), str) or not Path(settings[key]).is_absolute() for key in keys
     ):
@@ -66,7 +68,6 @@ def apply_runtime(command: str) -> None:
     if not settings:
         return
     interpreter = settings.get("esm_python") if command.startswith("esmfold2-") else settings["python"]
-    os.environ.setdefault(config.PROTENIX_ENV, settings["protenix"])
     os.environ.setdefault(config.CUDA_DIR_ENV, settings["cuda_dir"])
     if interpreter and Path(sys.executable).absolute() != Path(interpreter):
         flags = ["-B"] if sys.dont_write_bytecode else []
@@ -134,28 +135,6 @@ def install_venv(root: Path, interpreter: Path, packages: tuple[str, ...], impor
         raise RuntimeError(f"Imports in {python} failed: {command_error(detail)}")
     print(f"[OK] {python}")
     return python
-
-
-def choose_protenix(explicit: str | None, settings: dict[str, str], root: Path) -> Path:
-    requested = explicit or os.environ.get(config.PROTENIX_ENV)
-    candidates = [requested] if requested else [
-        settings.get("protenix"), root / "protenix/bin/protenix", "protenix", conda_executable("protenix", "protenix"),
-    ]
-    for candidate in candidates:
-        path = executable(candidate)
-        if path and probe([path, "msa", "--help"])[0]:
-            print(f"[OK] Protenix: {path}")
-            return path
-    if requested:
-        raise RuntimeError(f"Protenix 'msa --help' failed: {requested}")
-    python = executable("python3.11") or executable("python3.12") or Path(sys.executable)
-    root = root / "protenix"
-    install_venv(root, python, (config.PROTENIX_REQUIREMENT,), "from runner.batch_inference import protenix_cli")
-    path = root / "bin/protenix"
-    ok, detail = probe([path, "msa", "--help"])
-    if not ok:
-        raise RuntimeError(f"Protenix MSA CLI failed: {command_error(detail)}")
-    return path
 
 
 def choose_esm(explicit: str | None, settings: dict[str, str], root: Path) -> Path:
@@ -269,10 +248,9 @@ def check(args: argparse.Namespace) -> int:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         previous = read_runtime(root)
         python = install_venv(root / "venv", Path(sys.executable), config.CORE_PACKAGES, CORE_PROBE)
-        protenix = choose_protenix(args.protenix, previous, root)
         models = selected_models(args.model)
         cuda_dir = choose_cuda(args.cuda_dir, previous, root, selected_binaries(models))
-        settings = dict(python=str(python), protenix=str(protenix), cuda_dir=str(cuda_dir))
+        settings = dict(python=str(python), cuda_dir=str(cuda_dir))
         settings["models"] = list(models)
         if args.with_esm_python or args.esm_python or args.model is None:
             settings["esm_python"] = str(choose_esm(args.esm_python, previous, root))
@@ -319,9 +297,11 @@ def doctor(args: argparse.Namespace) -> int:
     print(f"Environment directory: {root}")
     python = Path(settings.get("python", sys.executable))
     check_command("Project Python dependencies", [python, "-B", "-c", CORE_PROBE], "Run check to install a Python environment")
-    protenix_path = args.protenix or os.environ.get(config.PROTENIX_ENV) or settings.get("protenix")
-    protenix = executable(protenix_path) if protenix_path else executable("protenix") or conda_executable("protenix", "protenix")
-    check_command("Protenix MSA", [protenix, "msa", "--help"] if protenix else None, "Run check or provide --protenix")
+    try:
+        server_settings()
+        report("MSA HTTP client", True, "server settings valid; access is checked during MSA generation")
+    except ValueError as exc:
+        report("MSA HTTP client", False, str(exc))
 
     cuda_dir = configured_path(args.cuda_dir or os.environ.get(config.CUDA_DIR_ENV) or settings.get("cuda_dir"))
     for name in selected_binaries(models):
@@ -379,7 +359,6 @@ def main(argv: list[str] | None = None) -> int:
     model_default = "all CUDA models and Python ESMFold2" if action == "check" else "models saved by check, or the full environment"
     parser.add_argument("--model", choices=(*config.MODELS, "all"), action="append",
                         help=f"Select CUDA models (repeatable). Default: {model_default}")
-    parser.add_argument("--protenix", help="Use an existing Protenix executable")
     parser.add_argument("--esm-python", help=f"Use an existing Python {ESMFOLD2_PYTHON} ESMFold2 environment")
     parser.add_argument("--with-esm-python", action="store_true", help="Include the standalone Python ESMFold2 environment")
     parser.add_argument("--weights-dir", type=Path, help="Check a specific colabfold-cuda weights cache")

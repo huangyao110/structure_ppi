@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 
 def resolve_msa_precomputed_dir(msa_root_dir: Path) -> Path:
-    nested_dir = msa_root_dir / Path(config.PROTENIX_A3M_FILENAME).stem
+    nested_dir = msa_root_dir / Path(config.MSA_SERVER_A3M_FILENAME).stem
     if nested_dir.exists() and nested_dir.is_dir():
         return nested_dir
     return msa_root_dir

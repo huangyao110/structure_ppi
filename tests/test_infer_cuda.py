@@ -3,7 +3,13 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 from pathlib import Path
+from threading import Barrier, BrokenBarrierError, Thread
+from types import SimpleNamespace
+from urllib.parse import parse_qs
 
 import pytest
 
@@ -150,20 +156,129 @@ def test_failed_run_leaves_no_result_and_can_be_retried(tmp_path):
     assert "Model output already exists" in existing.stderr
 
 
-FAKE_MSA = '''\
-from pathlib import Path
-import sys
+@pytest.fixture
+def msa_server(monkeypatch):
+    from scripts import config
 
-subcommand, input_flag, source, output_flag, out = sys.argv[1:]
-assert (subcommand, input_flag, output_flag) == ("msa", "--input", "--out_dir")
-assert Path(source).suffix == ".fasta"
-Path(out, "0.a3m").write_text(Path(source).read_text())
-print("Protenix mock stdout")
-print("Protenix mock stderr", file=sys.stderr)
-'''
+    state = SimpleNamespace(submitted=[], requests=[], replacements={}, fail=False, auth=None, barrier=None, pending=False)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            state.requests.append(self.path)
+            if not self.authorized():
+                return
+            body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+            form = parse_qs(body)
+            if self.path != "/api/ticket/msa" or form.get("mode") != ["env"] or "q" not in form:
+                self.send_error(400)
+                return
+            sequence = form["q"][0].splitlines()[1]
+            state.submitted.append(sequence)
+            if state.fail:
+                self.send_error(503)
+                return
+            if state.barrier is not None:
+                try:
+                    state.barrier.wait()
+                except BrokenBarrierError:
+                    self.send_error(503)
+                    return
+            status = "PENDING" if state.pending else "COMPLETE"
+            self.reply(json.dumps({"id": sequence, "status": status}).encode())
+
+        def do_GET(self):
+            state.requests.append(self.path)
+            if not self.authorized():
+                return
+            if self.path.startswith("/api/ticket/"):
+                self.reply(b'{"status": "COMPLETE"}')
+                return
+            if not self.path.startswith("/api/result/download/"):
+                self.send_error(404)
+                return
+            sequence = self.path.rsplit("/", 1)[1]
+            alignment = f">101\n{state.replacements.get(sequence, sequence)}\n".encode()
+            archive = BytesIO()
+            with tarfile.open(fileobj=archive, mode="w:gz") as output:
+                file = tarfile.TarInfo("./0.a3m")
+                file.size = len(alignment)
+                output.addfile(file, BytesIO(alignment))
+            self.reply(archive.getvalue())
+
+        def authorized(self):
+            if state.auth is None or self.headers.get("Authorization") == state.auth:
+                return True
+            self.send_error(401)
+            return False
+
+        def reply(self, content):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
+
+        def log_message(self, *args):
+            pass
+
+    monkeypatch.delenv(config.MSA_USERNAME_ENV, raising=False)
+    monkeypatch.delenv(config.MSA_PASSWORD_ENV, raising=False)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        state.url = f"http://127.0.0.1:{server.server_port}/api"
+        monkeypatch.setenv(config.MSA_SERVER_ENV, state.url)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield state
+        finally:
+            server.shutdown()
+            thread.join()
 
 
-def test_run_uses_project_config_for_backend_and_output_layout(tmp_path, monkeypatch):
+def test_run_generates_a3m_via_http_without_protenix(tmp_path, monkeypatch, msa_server):
+    from scripts import config
+
+    msa_server.auth = "Basic dGVzdDp0ZXN0"
+    monkeypatch.setenv("STRUCTPPI_ENV_DIR", str(tmp_path / "runtime"))
+    make_inputs(tmp_path)
+    make_runner(tmp_path / "cf-af2", FAKE_CUDA)
+    args = ("-q", "query.fa", "-t", "target.fa", "--result-dir", "direct-http")
+    denied = run_cli(tmp_path, "msa", *args)
+    assert denied.returncode == 1
+    assert "HTTP 401" in denied.stdout
+    assert not list((tmp_path / "direct-http/msa").rglob("0.a3m"))
+
+    monkeypatch.setenv(config.MSA_USERNAME_ENV, "test")
+    monkeypatch.setenv(config.MSA_PASSWORD_ENV, "test")
+    result = run_cli(tmp_path, "run", *args, "--model", "af2", "--cuda-dir", ".")
+    assert result.returncode == 0, result.stdout + result.stderr
+    root = tmp_path / "direct-http"
+    assert msa_server.requests == ["/api/ticket/msa", "/api/ticket/msa", "/api/result/download/G"]
+    assert len(list((root / "msa").rglob("0.a3m"))) == 1
+    assert (root / "score/scores.csv").is_file()
+
+
+def test_msa_processes_two_independent_requests_concurrently(tmp_path, msa_server):
+    msa_server.barrier = Barrier(2, timeout=5)
+    (tmp_path / "query.fa").write_text(">query\nG\n")
+    (tmp_path / "target.fa").write_text(">target\nV\n")
+    result = run_cli(tmp_path, "msa", "-q", "query.fa", "-t", "target.fa", "-n", "2", "--result-dir", "pair")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert sorted(msa_server.submitted) == ["G", "V"]
+    assert "2 concurrent jobs" in (tmp_path / "pair/msa.log").read_text()
+
+
+def test_msa_checks_ticket_until_ready(tmp_path, monkeypatch, msa_server):
+    from scripts import config, msa_client
+
+    msa_server.pending = True
+    monkeypatch.setattr(config, "MSA_POLL_SECONDS", 0)
+    output = tmp_path / "0.a3m"
+    msa_client.fetch_alignment("G", output, timeout=5)
+    assert msa_server.requests == ["/api/ticket/msa", "/api/ticket/G", "/api/result/download/G"]
+    assert output.read_text().splitlines()[1] == "G"
+
+
+def test_run_uses_project_config_for_backend_and_output_layout(tmp_path, monkeypatch, msa_server):
     import pandas as pd
 
     checkout = tmp_path / "project"
@@ -171,7 +286,8 @@ def test_run_uses_project_config_for_backend_and_output_layout(tmp_path, monkeyp
     scripts.mkdir(parents=True)
     entrypoint = checkout / "main.py"
     shutil.copyfile(ENTRYPOINT, entrypoint)
-    names = ("__init__", "config", "utils", "environment", "msa", "msa_cache", "workflow", "infer_cuda", "calc_ipsae", "ipsae")
+    names = ("__init__", "config", "utils", "environment", "msa", "msa_cache", "msa_client", "workflow",
+             "infer_cuda", "calc_ipsae", "ipsae")
     for name in names:
         shutil.copyfile(ENTRYPOINT.parent / f"scripts/{name}.py", scripts / f"{name}.py")
     settings = scripts / "config.py"
@@ -184,16 +300,15 @@ A3M_FILENAME = "alignment.a3m"
 SCORES_FILENAME = "summary.csv"
 SCORE_PAE_CUTOFF = 9.5
 WEIGHTS_DIR = Path("configured-weights")
-''')
+'''.replace("https://msa.example.invalid/api", msa_server.url))
     monkeypatch.setenv("STRUCTPPI_ENV_DIR", str(tmp_path / "runtime"))
     monkeypatch.delenv("MMSEQS_SERVICE_HOST_URL", raising=False)
     make_inputs(tmp_path)
-    make_runner(tmp_path / "protenix", FAKE_MSA + 'import os\nassert os.environ["MMSEQS_SERVICE_HOST_URL"] == "https://msa.example.invalid/api"\n')
     make_runner(tmp_path / "cf-af2", FAKE_CUDA + 'assert Path(flags["--weights-dir"]).name == "configured-weights"\n')
 
     result = run_cli(
         tmp_path, "run", "-q", "query.fa", "-t", "target.fa", "--model", "af2",
-        "--cuda-dir", ".", "--protenix", "./protenix", "--result-dir", "configured", entrypoint=entrypoint,
+        "--cuda-dir", ".", "--result-dir", "configured", entrypoint=entrypoint,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     root = tmp_path / "configured"
@@ -205,15 +320,14 @@ WEIGHTS_DIR = Path("configured-weights")
     assert scores.loc["af2", "pae_cutoff"] == 9.5
 
 
-def test_msa_outputs_alignments_for_both_query_and_target(tmp_path):
+def test_msa_outputs_alignments_for_both_query_and_target(tmp_path, msa_server):
     from scripts.infer_cuda import find_alignments
 
     (tmp_path / "query.fa").write_text(">query_a\nG\n>shared_query\nA\n")
     (tmp_path / "target.fa").write_text(">target_b\nV\n>shared_target\nA\n")
-    make_runner(tmp_path / "protenix", FAKE_MSA)
     result = run_cli(
         tmp_path, "msa", "-q", "query.fa", "-t", "target.fa",
-        "--protenix", "./protenix", "--result-dir", "paired",
+        "--result-dir", "paired",
     )
     assert result.returncode == 0, result.stdout + result.stderr
     root = tmp_path / "paired"
@@ -229,7 +343,7 @@ def test_msa_outputs_alignments_for_both_query_and_target(tmp_path):
     assert len(list((root / "msa").rglob("0.a3m"))) == 3
 
 
-def test_msa_and_infer_share_validated_cache_lookup(tmp_path):
+def test_msa_and_infer_share_validated_cache_lookup(tmp_path, msa_server):
     from scripts.infer_cuda import find_alignments
     from scripts.utils import md5_str, read_hash_dir_map, write_hash_dir_map
 
@@ -243,13 +357,9 @@ def test_msa_and_infer_share_validated_cache_lookup(tmp_path):
     stale_index = [(md5_str("G"), "stale"), (md5_str("A"), "stale")]
     write_hash_dir_map(cache / "hash_dir_map.tsv", stale_index)
 
-    only_target = FAKE_MSA.replace(
-        'Path(out, "0.a3m").write_text',
-        'assert Path(source).read_text().splitlines()[1] == "V"\nPath(out, "0.a3m").write_text',
-    )
-    make_runner(tmp_path / "protenix", only_target)
     args = ("msa", "-q", "query.fa", "-t", "target.fa", "--result-dir", "pair")
-    result = run_cli(tmp_path, *args, "--protenix", "./protenix")
+    result = run_cli(tmp_path, *args)
+    assert msa_server.submitted == ["V"]
     assert result.returncode == 0, result.stdout + result.stderr
     assert "MSA cache: 1 reused, 1 missing" in (root / "msa.log").read_text()
     index = read_hash_dir_map(cache)
@@ -258,21 +368,20 @@ def test_msa_and_infer_share_validated_cache_lookup(tmp_path):
 
     write_hash_dir_map(cache / "hash_dir_map.tsv", stale_index)
     assert find_alignments(cache, ("G", "V")) == [cache / "legacy/0.a3m", index[md5_str("V")] / "0.a3m"]
-    reuse = run_cli(tmp_path, *args, "--protenix", "./unavailable")
+    reuse = run_cli(tmp_path, *args, "--msa-server", "http://127.0.0.1:1/api")
     assert reuse.returncode == 0, reuse.stdout + reuse.stderr
     assert "MSA cache: 2 reused, 0 missing" in (root / "msa.log").read_text()
 
 
-def test_msa_publishes_only_valid_outputs_and_identifies_missing_chain(tmp_path):
+def test_msa_publishes_only_valid_outputs_and_identifies_missing_chain(tmp_path, msa_server):
     from scripts.utils import md5_str, read_hash_dir_map
 
     (tmp_path / "query.fa").write_text(">query\nG\n")
     (tmp_path / "target.fa").write_text(">target\nV\n")
-    mismatched = FAKE_MSA.replace("Path(source).read_text()", "'>query\\nG\\n'")
-    make_runner(tmp_path / "protenix", mismatched)
+    msa_server.replacements["V"] = "G"
     result = run_cli(
         tmp_path, "msa", "-q", "query.fa", "-t", "target.fa",
-        "--protenix", "./protenix", "--result-dir", "pair",
+        "--result-dir", "pair",
     )
     assert result.returncode == 1
     assert "No valid A3M for target target" in result.stdout
@@ -290,10 +399,9 @@ def test_stage_help_shows_the_shared_directory_without_creating_it(tmp_path, sta
     assert not (tmp_path / "help-only").exists()
 
 
-def test_direct_msa_resolves_relative_paths_and_reports_missing_input(tmp_path):
+def test_direct_msa_resolves_relative_paths_and_reports_missing_input(tmp_path, msa_server):
     make_inputs(tmp_path)
-    make_runner(tmp_path / "protenix", FAKE_MSA)
-    args = ("msa", "--protenix", "./protenix", "-o", "msa-output")
+    args = ("msa", "-o", "msa-output")
     result = run_cli(tmp_path, *args, "-q", "query.fa", "-t", "target.fa")
     assert result.returncode == 0, result.stdout + result.stderr
     assert len(list((tmp_path / "msa-output").rglob("0.a3m"))) == 1
@@ -303,11 +411,10 @@ def test_direct_msa_resolves_relative_paths_and_reports_missing_input(tmp_path):
     assert "missing.fa" in missing.stderr
 
 
-def test_result_directory_rejects_a_changed_pair(tmp_path):
+def test_result_directory_rejects_a_changed_pair(tmp_path, msa_server):
     make_inputs(tmp_path)
-    make_runner(tmp_path / "protenix", FAKE_MSA)
     (tmp_path / "alternate.fa").write_text(">other_target\nA\n")
-    msa = ("--protenix", "./protenix")
+    msa = ("--msa-server", msa_server.url)
     infer = ("--model", "af2", "--cuda-dir", ".")
     path = ("--result-dir", "pair", "-q", "query.fa")
     initial = run_cli(tmp_path, "msa", *path, "-t", "target.fa", *msa)
@@ -322,16 +429,15 @@ def test_result_directory_rejects_a_changed_pair(tmp_path):
     assert len(list((tmp_path / "pair/msa").rglob("0.a3m"))) == 1
 
 
-def test_run_scores_partial_results_and_reuses_completed_predictions(tmp_path):
+def test_run_scores_partial_results_and_reuses_completed_predictions(tmp_path, msa_server):
     import pandas as pd
 
     make_inputs(tmp_path)
-    make_runner(tmp_path / "protenix", FAKE_MSA)
     make_runner(tmp_path / "cf-af2", FAKE_CUDA)
     binary = tmp_path / "cf-af3"
     make_runner(binary, "raise SystemExit(17)\n")
     args = (
-        "run", "-q", "query.fa", "-t", "target.fa", "--protenix", "./protenix",
+        "run", "-q", "query.fa", "-t", "target.fa",
         "--cuda-dir", ".", "--model", "af2", "--model", "boltz-2", "--result-dir", "resumable",
     )
     first = run_cli(tmp_path, *args)
@@ -358,15 +464,14 @@ def test_run_scores_partial_results_and_reuses_completed_predictions(tmp_path):
     assert initial_structure.stat().st_mtime_ns == original_mtime
 
 
-def test_run_collects_outputs_and_step_logs_in_one_directory(tmp_path):
+def test_run_collects_outputs_and_step_logs_in_one_directory(tmp_path, msa_server):
     import pandas as pd
 
     make_inputs(tmp_path)
     make_runner(tmp_path / "cf-af2", FAKE_CUDA)
-    make_runner(tmp_path / "protenix", FAKE_MSA)
     run = run_cli(
         tmp_path, "run", "-q", "query.fa", "-t", "target.fa", "--model", "af2",
-        "--cuda-dir", ".", "--protenix", "./protenix", "-o", "case results",
+        "--cuda-dir", ".", "-o", "case results",
     )
     assert run.returncode == 0, run.stdout + run.stderr
     root = tmp_path / "case results"
@@ -376,7 +481,7 @@ def test_run_collects_outputs_and_step_logs_in_one_directory(tmp_path):
         for section in ("Options in effect:", "Start time:", "End time:", "Status: OK", "Exit code: 0"):
             assert section in log
     msa_log = (root / "msa.log").read_text()
-    assert "Protenix mock stdout" in msa_log and "Protenix mock stderr" in msa_log
+    assert "MSA backend: direct HTTP" in msa_log and "[DONE]" in msa_log
     assert len(list((root / "msa").rglob("0.a3m"))) == 1
     assert (root / "infer/af2/fold.cif").is_file()
     assert not (root / "infer/af2/fold_10_10.txt").exists()
@@ -396,7 +501,7 @@ def test_run_collects_outputs_and_step_logs_in_one_directory(tmp_path):
     scores = pd.read_csv(root / "score/scores.csv", index_col=0)
     assert scores.loc["af2", ["pae_cutoff", "dist_cutoff"]].tolist() == [10.5, 10.2]
 
-    msa = run_cli(tmp_path, "msa", "-i", "query.fa", "--protenix", "./protenix", "--result-dir", "manual")
+    msa = run_cli(tmp_path, "msa", "-i", "query.fa", "--result-dir", "manual")
     assert msa.returncode == 0, msa.stdout + msa.stderr
     infer = run_cli(
         tmp_path, "infer", "-q", "query.fa", "-t", "target.fa", "--model", "af2",
@@ -406,18 +511,18 @@ def test_run_collects_outputs_and_step_logs_in_one_directory(tmp_path):
     assert (tmp_path / "manual/infer/af2/fold.cif").is_file()
 
 
-def test_run_stops_on_failed_msa_and_records_skipped_steps(tmp_path):
+def test_run_stops_on_failed_msa_and_records_skipped_steps(tmp_path, msa_server):
     make_inputs(tmp_path)
-    make_runner(tmp_path / "protenix", FAKE_MSA + "raise SystemExit(17)\n")
+    msa_server.fail = True
     run = run_cli(
         tmp_path, "run", "-q", "query.fa", "-t", "target.fa", "--model", "af2",
-        "--protenix", "./protenix", "--result-dir", "failed",
+        "--result-dir", "failed",
     )
     assert run.returncode == 1, run.stdout + run.stderr
     root = tmp_path / "failed"
     assert not list((root / "msa").rglob("0.a3m"))
     log = (root / "msa.log").read_text()
-    assert "Status: FAILED" in log and "code=17" in log
+    assert "Status: FAILED" in log and "HTTP 503" in log
     for stage in ("infer", "score"):
         assert "Status: SKIPPED" in (root / f"{stage}.log").read_text()
         assert not (root / stage).exists()

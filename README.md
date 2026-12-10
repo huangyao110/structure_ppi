@@ -2,7 +2,7 @@
 
 双链蛋白质复合物的结构推理与界面评分工具。输入两份单链 FASTA，依次生成多序列比对（MSA）、用本地 CUDA 模型预测复合物结构，再汇总各模型的界面置信度。每一步的输出和日志归入同一个结果目录。
 
-[快速开始](#快速开始) · [环境安装](#环境安装) · [分步运行](#分步运行) · [模型与参数](#模型与参数) · [结果与日志](#结果与日志) · [界面评分](#界面评分) · [常见问题](#常见问题)
+[快速开始](#快速开始) · [环境安装](#环境安装) · [MSA 服务与认证](#msa-服务与认证) · [分步运行](#分步运行) · [模型与参数](#模型与参数) · [结果与日志](#结果与日志) · [界面评分](#界面评分) · [常见问题](#常见问题)
 
 ## 快速开始
 
@@ -13,6 +13,8 @@ python main.py check --model af2
 ```
 
 准备 `query.fa` 和 `target.fa`，每份 FASTA 各含一条蛋白质链。序列使用标准氨基酸字母，未知残基用 `X` 表示。序列可以换行，应省去比对间隙。一个结果目录对应一对输入链。
+
+首次生成 A3M 时，项目会直连远程 MSA 服务。所用服务需要认证时，请在运行前配置授权账号。[MSA 服务与认证](#msa-服务与认证)
 
 ```bash
 python main.py run -q query.fa -t target.fa --model af2 --result-dir results/pair-ab
@@ -32,20 +34,18 @@ python main.py run -q query.fa -t target.fa --model af2 --result-dir results/pai
 
 | 命令 | 作用 |
 | --- | --- |
-| `python main.py check --model af2` | 创建隔离的项目 Python 环境，复用或安装 Protenix，编译或复用 `cf-af2`，并自动执行诊断。 |
+| `python main.py check --model af2` | 创建项目 Python 环境，编译或复用 `cf-af2`，并自动检查本地依赖和 MSA 服务配置。 |
 | `python main.py doctor --model af2` | 单独检查 AF2 所需的本地依赖、GPU 和权重缓存。省略 `--model` 时读取 `check` 保存的模型选择。本地必需项失败时返回非零退出码。 |
 
 两条命令都支持重复传入 `--model`。`--model all` 选择全部 CUDA 模型。要同时配置独立的 `esmfold2-embed` 和 `esmfold2-fold`，可加 `--with-esm-python` 或提供 `--esm-python`。直接运行 `check` 会安装整套环境。
 
-默认安装目录为 `~/.local/share/structppi-tools`。设置了 `XDG_DATA_HOME` 时，安装目录为其下的 `structppi-tools/`。`check` 保存运行环境配置，之后 `run` 和分步命令会自动使用已配置的解释器和后端。驱动和 CUDA Toolkit 由系统提供，推理权重由各模型后端首次使用时按需获取。[Protenix 安装说明](https://github.com/bytedance/Protenix/blob/main/docs/training_inference_instructions.md#installation) · [Biohub ESM 安装说明](https://github.com/Biohub/esm#installation-of-esm-package)
+默认安装目录为 `~/.local/share/structppi-tools`。设置了 `XDG_DATA_HOME` 时，安装目录为其下的 `structppi-tools/`。`check` 保存运行环境配置，之后 `run` 和分步命令会自动使用已配置的解释器和后端。MSA 使用项目自带的 HTTP 客户端。驱动和 CUDA Toolkit 由系统提供，推理权重由各模型后端首次使用时按需获取。[Biohub ESM 安装说明](https://github.com/Biohub/esm#installation-of-esm-package)
 
 复用现有安装时，可按需传入下列参数。
 
 ```bash
 python main.py check --model af2 \
-  --cuda-dir /opt/colabfold-cuda \
-  --protenix /path/to/protenix/bin/protenix \
-  --esm-python /path/to/esmfold2/bin/python
+  --cuda-dir /opt/colabfold-cuda
 ```
 
 使用自定义安装目录时，为该次安装和后续命令设置同一个环境变量。
@@ -55,7 +55,29 @@ export STRUCTPPI_ENV_DIR="$HOME/structure-ppi-runtime"
 python main.py check --model af2
 ```
 
-`check` 和 `doctor` 也接受 `--env-dir`。`doctor --weights-dir /path/to/weights` 可以检查指定的权重缓存，默认检查 `~/.cache/localfold`。运行推理时，通过 `run` 或 `infer` 的 `--weights-dir` 使用同一缓存。`doctor` 的本地探测涵盖工具启动和依赖加载，远程 MSA 服务和特定输入的显存峰值在实际运行时验证。
+`check` 和 `doctor` 也接受 `--env-dir`。`doctor --weights-dir /path/to/weights` 可以检查指定的权重缓存，默认检查 `~/.cache/localfold`。运行推理时，通过 `run` 或 `infer` 的 `--weights-dir` 使用同一缓存。`doctor` 会校验 MSA 服务地址和认证变量的配置，服务可达性和账号权限在生成 MSA 时验证。
+
+### MSA 服务与认证
+
+`msa` 和 `run` 使用项目自带的 HTTP 客户端，向远端服务提交搜索、等待完成并下载 A3M。所用服务须支持 Protenix MSA 协议，并在结果包中提供 `0.a3m`。`check` 会安装项目环境，旧版用于生成 MSA 的 `--protenix` 选项已移除。 [客户端实现](scripts/msa_client.py)
+
+默认地址由 `scripts/config.py` 中的 `MSA_SERVER_URL` 提供。可以在 `msa` 或 `run` 命令中传入 `--msa-server`，也可以用 `MMSEQS_SERVICE_HOST_URL` 为当前终端设置地址。优先级为命令行参数、环境变量、配置文件。
+
+服务要求 HTTP Basic 认证时，请使用 HTTPS 地址。在 Bash 中输入服务方提供的账号和密码，再在同一个终端运行项目。`read -s` 会隐藏密码输入。
+
+```bash
+read -r -p 'MSA username ' STRUCTPPI_MSA_USERNAME
+read -r -s -p 'MSA password ' STRUCTPPI_MSA_PASSWORD
+printf '\n'
+export STRUCTPPI_MSA_USERNAME STRUCTPPI_MSA_PASSWORD
+```
+
+可以在单独的 MSA 步骤中验证服务，并让同一对输入中缺失的两条链同时发起搜索。将示例地址换成你已获准使用的服务地址。若使用配置中的地址，命令里可以省略 `--msa-server`。
+
+```bash
+python main.py msa -q query.fa -t target.fa -n 2 \
+  --msa-server https://msa.example.org/api/msa --result-dir results/pair-ab
+```
 
 ### 项目配置
 
@@ -63,7 +85,8 @@ python main.py check --model af2
 
 | 配置 | 用途 |
 | --- | --- |
-| `MSA_SERVER_URL` | 生成 MSA 时传给 Protenix 的服务地址。已有 `MMSEQS_SERVICE_HOST_URL` 环境变量优先。当前 Protenix 模式只接受其官方端点，其他地址须由后端支持。 |
+| `MSA_SERVER_URL` | 客户端直连的 MSA 服务地址。`--msa-server` 优先，其次是 `MMSEQS_SERVICE_HOST_URL`，最后是配置文件。 |
+| `MSA_USERNAME_ENV`、`MSA_PASSWORD_ENV` | 需要 HTTP Basic 认证时，由运行环境提供 `STRUCTPPI_MSA_USERNAME` 和 `STRUCTPPI_MSA_PASSWORD`。 |
 | `MODELS`、`CUDA_REVISION`、`WEIGHTS_DIR` | 模型版本、权重来源、CUDA 可执行文件、检查点和缓存位置。`check` 从源码编译时使用配置的 CUDA 修订，推理由 CUDA 后端按所选检查点加载权重。 |
 | `RESULT_DIRS`、`STAGE_LOG_PATTERN`、`STRUCTURE_STEM`、`SCORES_FILENAME` | 结果目录内各阶段的相对路径、顶层日志、结构文件和评分汇总的名称。使用自定义布局时，分步命令应使用同一份配置。 |
 | `MSA_WORKERS`、`MSA_TIMEOUT`、`MSA_HASH_DEPTH`、`SCORE_PAE_CUTOFF`、`SCORE_DISTANCE_CUTOFF` | MSA 与评分的默认参数。 |
@@ -83,13 +106,15 @@ python main.py score --result-dir results/pair-ab
 
 ### 1. 生成或复用 MSA
 
-`msa` 和 `run` 都会先检查结果目录的 `msa/`。A3M 的首条序列匹配时直接复用，只有缺失的序列才交给 Protenix。两份文件中的相同序列共享一个 A3M。新 A3M 通过校验后写入缓存，`msa.log` 会列出复用数量以及 query 和 target 对应的路径。若其中一条生成失败，下次用同一目录重试时会保留已成功的结果。
+`msa` 和 `run` 都会先检查结果目录的 `msa/`。A3M 的首条序列匹配时直接复用，只有缺失的序列才提交给配置的远程服务。两份文件中的相同序列共享一个 A3M。新 A3M 通过校验后写入缓存，`msa.log` 会列出复用数量以及 query 和 target 对应的路径。若其中一条生成失败，下次用同一目录重试时会保留已成功的结果。
 
 两份 FASTA 各含一条序列时，`msa --result-dir` 和 `infer --result-dir` 会在 `inputs.json` 中记录并校验两条链的序列标识。路径和 FASTA 标题可以变更。更换任一条链时，请使用新的结果目录。多序列 MSA 和 `msa -i` 可用于准备共用的 MSA 缓存。
 
 `msa -i` 也支持 FASTA、带序列列的 CSV 或包含这些文件的目录。生成的 A3M 按序列哈希保存，`hash_dir_map.tsv` 记录哈希到相对目录的映射。索引缺失或过期时，`msa` 和 `infer` 都可以按 `0.a3m` 的首条序列查找已有比对。
 
-默认后端是 Protenix，其 MSA 命令会将查询序列提交到配置的远程 MMseqs2 服务。已有的 `0.a3m` 可在推理时通过 `-a3m` 或 `--msa-dir` 复用。两条链各自的 A3M 首条序列须与对应 FASTA 查询一致。[Protenix MSA 说明](https://github.com/bytedance/Protenix/blob/main/docs/training_inference_instructions.md)
+远程搜索由服务端执行。`msa -n`（`--cpu`）和 `run --msa-cpu` 设置客户端同时处理的任务数，默认是 4。实际并发数也受缺失的唯一序列数和服务端调度约束。`msa --timeout` 和 `run --msa-timeout` 限制单个任务从提交到下载的耗时，默认 3600 秒。
+
+已有的 `0.a3m` 可在推理时通过 `-a3m` 或 `--msa-dir` 复用。两条链各自的 A3M 首条序列须与对应 FASTA 查询一致。
 
 ```bash
 python main.py infer -q query.fa -t target.fa --model af2 \
@@ -148,7 +173,7 @@ python main.py run -q query.fa -t target.fa \
 | `--model` | 模型名，可重复传入，或使用 `all`。 |
 | `--cuda-dir` | 覆盖已配置的 colabfold-cuda 二进制目录。 |
 | `--weights-dir` | 指定权重缓存目录。 |
-| `--protenix` | 覆盖已配置的 Protenix 可执行文件。 |
+| `--msa-server` | 指定兼容的远程 MSA 服务地址。 |
 | `--msa-cpu` / `--msa-timeout` | MSA 并发任务数及单个任务超时秒数，默认 4 和 3600。 |
 | `--pae-cutoff` / `--dist-cutoff` | ipSAE 报告的 PAE 和距离选项，默认均为 10 Å。 |
 
@@ -206,7 +231,8 @@ CSV 也保留后端提供的原始置信度摘要。对于旧的多链输入，C
 | 问题 | 排查方法 |
 | --- | --- |
 | `doctor` 找不到 CUDA 后端 | 运行 `check --model <模型名>` 编译后端，或用 `--cuda-dir` 指向包含该模型所需二进制文件的目录。 |
-| MSA 服务报错或缺少 `0.a3m` | 查看顶层 `msa.log`。远程服务报错时可以待服务恢复后重试，也可以用已有 A3M 直接运行 `infer`。 |
+| MSA 服务返回 HTTP 401 或 403 | 核对 `--msa-server` 和当前终端的授权账号。`doctor` 通过表示本地配置有效，远程访问权限在实际生成时验证。 |
+| MSA 超时或缺少 `0.a3m` | 查看顶层 `msa.log`，确认服务任务状态和结果格式。重试同一结果目录会复用已校验成功的 A3M。 |
 | CUDA 后端报告显存不足 | 查看 `infer.log` 和 `doctor` 的可用显存。显存占用随模型、链长度和比对规模变化。选择单个模型可单独定位失败。 |
 | `score` 被标记为 `SKIPPED` | 查看前一阶段的日志。解决失败原因后，用相同命令和目录继续。 |
 | `Model output already exists` | 为变更设置后的预测选择新结果目录。旧版生成的预测可以用 `score --result-dir` 直接打分。 |
@@ -214,4 +240,4 @@ CSV 也保留后端提供的原始置信度摘要。对于旧的多链输入，C
 
 ### 运行测试
 
-安装 pytest 后，在仓库根目录运行 `python -m pytest -q tests`。自动化测试用模拟的 Protenix 和 CUDA 后端验证流程、日志、失败处理和评分输出，可在没有 GPU 的环境中运行。
+安装 pytest 后，在仓库根目录运行 `python -m pytest -q tests`。自动化测试用本地模拟的 MSA HTTP 服务和 CUDA 后端验证流程、日志、失败处理和评分输出，可在没有 GPU 的环境中运行。
