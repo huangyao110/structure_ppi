@@ -1,5 +1,6 @@
 import argparse
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -191,7 +192,7 @@ def test_create_provisions_a_compatible_toolkit_and_reuses_it(tmp_path, monkeypa
 
     def install_command(command, **kwargs):
         run_commands.append((command, kwargs))
-        if command[-1] == "cuda-toolkit":
+        if command[-1] == "nvidia/label/cuda-12.6.3::cuda-toolkit==12.6.3":
             nvcc.parent.mkdir(parents=True)
             nvcc.touch(mode=0o755)
             (cuda_prefix / "conda-meta").mkdir()
@@ -215,6 +216,7 @@ def test_create_provisions_a_compatible_toolkit_and_reuses_it(tmp_path, monkeypa
     monkeypatch.setattr(environment, "driver_cuda_version", lambda: (12, 6))
     monkeypatch.setattr(environment, "locate_conda", lambda: Path("/opt/conda/bin/conda"))
     monkeypatch.setattr(environment, "install_command", install_command)
+    monkeypatch.setattr(environment, "run_conda_install", install_command)
     monkeypatch.setattr(environment, "probe", probe)
     monkeypatch.setattr(environment, "install_venv", lambda *args: Path(sys.executable))
     monkeypatch.setattr(environment, "find_cuda_backend", lambda *args: None)
@@ -223,7 +225,7 @@ def test_create_provisions_a_compatible_toolkit_and_reuses_it(tmp_path, monkeypa
     assert environment.main(["creat", "--env-dir", str(root), "--model", "af2"]) == 0
     install = run_commands[0][0]
     assert install == [Path("/opt/conda/bin/conda"), "create", "--yes", "--prefix", cuda_prefix, "--override-channels",
-                       "-c", "nvidia/label/cuda-12.6.3", "-c", "conda-forge", "cuda-toolkit"]
+                       "-c", "nvidia/label/cuda-12.6.3", "-c", "conda-forge", "nvidia/label/cuda-12.6.3::cuda-toolkit==12.6.3"]
     command, kwargs = run_commands[-1]
     library = str(cuda_prefix / "targets/x86_64-linux/lib")
     assert command == ["bash", "build.sh", "af2", f"--cuda-home={cuda_prefix}", f"--rpath={library}"]
@@ -263,3 +265,43 @@ def test_create_can_prepare_the_python_interpreter_for_esmfold2(tmp_path, monkey
     monkeypatch.setattr(environment, "install_venv", install_venv)
     assert environment.choose_esm(None, {}, tmp_path) == tmp_path / "esmfold2/bin/python"
     assert operations == [(prefix, ("conda-forge",), "python=3.12")]
+
+
+def test_conda_install_retains_http_errors_from_stderr(capsys):
+    command = [sys.executable, "-c", 'import sys; sys.stderr.write("CondaHTTPError: HTTP 503\\n"); sys.exit(1)']
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        environment.run_conda_install(command)
+    assert error.value.output == "CondaHTTPError: HTTP 503\n"
+    assert "CondaHTTPError: HTTP 503" in capsys.readouterr().out
+
+
+def test_cuda_toolkit_retries_http_503_on_nvidia_main_without_changing_version(tmp_path, monkeypatch):
+    commands = []
+
+    def install(prefix, channels, package):
+        commands.append((prefix, channels, package))
+        if len(commands) == 1:
+            raise subprocess.CalledProcessError(1, "conda", output="CondaHTTPError: HTTP 503 SERVICE UNAVAILABLE")
+
+    monkeypatch.setattr(environment, "install_conda_prefix", install)
+    environment.install_cuda_release(tmp_path, "12.8.1")
+    assert commands == [
+        (tmp_path, ("nvidia/label/cuda-12.8.1", "conda-forge"), "nvidia/label/cuda-12.8.1::cuda-toolkit==12.8.1"),
+        (tmp_path, ("nvidia", "conda-forge"), "nvidia::cuda-toolkit==12.8.1"),
+    ]
+
+
+@pytest.mark.parametrize("output", ["CondaHTTPError: HTTP 403", "PackagesNotFoundError"])
+def test_cuda_toolkit_preserves_permanent_conda_errors(tmp_path, monkeypatch, output):
+    attempts = []
+    failure = subprocess.CalledProcessError(1, "conda", output=output)
+
+    def install(*args):
+        attempts.append(args)
+        raise failure
+
+    monkeypatch.setattr(environment, "install_conda_prefix", install)
+    with pytest.raises(subprocess.CalledProcessError) as reported:
+        environment.install_cuda_release(tmp_path, "12.8.1")
+    assert reported.value is failure
+    assert len(attempts) == 1

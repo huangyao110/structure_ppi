@@ -12,6 +12,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from collections import deque
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -133,13 +134,26 @@ def locate_conda() -> Path:
     raise RuntimeError("Conda is needed to create this dependency in user space. Install Miniconda or load Conda and rerun create.")
 
 
+def run_conda_install(command: list[str | Path]) -> None:
+    print(f"+ {shlex.join(map(str, command))}", flush=True)
+    output = deque(maxlen=80)
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, errors="replace") as process:
+        for line in process.stdout:
+            print(line, end="", flush=True)
+            output.append(line)
+        code = process.wait()
+    if code:
+        raise subprocess.CalledProcessError(code, command, output="".join(output))
+
+
 def install_conda_prefix(prefix: Path, channels: tuple[str, ...], package: str) -> None:
     conda = locate_conda()
     action = "install" if (prefix / "conda-meta" / "history").is_file() else "create"
     prefix.parent.mkdir(parents=True, exist_ok=True)
     channel_args = [arg for channel in channels for arg in ("-c", channel)]
     print(f"[INFO] Preparing {package} in {prefix}", flush=True)
-    install_command([conda, action, "--yes", "--prefix", prefix, "--override-channels", *channel_args, package])
+    run_conda_install([conda, action, "--yes", "--prefix", prefix, "--override-channels", *channel_args, package])
 
 
 def install_venv(root: Path, interpreter: Path, packages: tuple[str, ...], import_code: str) -> Path:
@@ -262,6 +276,29 @@ def driver_cuda_version() -> tuple[int, int]:
     return version.value // 1000, version.value % 1000 // 10
 
 
+def install_cuda_release(prefix: Path, release: str) -> None:
+    label = f"nvidia/label/cuda-{release}"
+    package = f"cuda-toolkit=={release}"
+    temporary_http_failure = r"\bHTTP\s+(500|502|503|504)\b"
+    try:
+        install_conda_prefix(prefix, (label, config.CONDA_FORGE_CHANNEL), f"{label}::{package}")
+    except subprocess.CalledProcessError as exc:
+        status = re.search(temporary_http_failure, exc.output or "")
+        if status is None:
+            raise
+        print(f"[WARN] Conda returned HTTP {status[1]}; trying Toolkit {release} from NVIDIA's main channel", flush=True)
+        try:
+            install_conda_prefix(prefix, ("nvidia", config.CONDA_FORGE_CHANNEL), f"nvidia::{package}")
+        except subprocess.CalledProcessError as retry_error:
+            retry_status = re.search(temporary_http_failure, retry_error.output or "")
+            if retry_status is None:
+                raise
+            raise RuntimeError(
+                f"Conda downloads failed with HTTP {status[1]} and HTTP {retry_status[1]} while preparing CUDA Toolkit {release}. "
+                "Rerun create when the channels are reachable, or point CUDA_HOME to an existing Toolkit."
+            ) from retry_error
+
+
 def provision_cuda_toolkit(root: Path, minimum: tuple[int, int]) -> Path:
     supported = driver_cuda_version()
     for release in config.CUDA_TOOLKIT_CONDA_RELEASES:
@@ -269,7 +306,7 @@ def provision_cuda_toolkit(root: Path, minimum: tuple[int, int]) -> Path:
         if minimum <= (major, minor) <= supported:
             prefix = root / config.MANAGED_CUDA_TOOLKITS_DIR / release
             print(f"[INFO] NVIDIA driver supports CUDA {supported[0]}.{supported[1]}; selecting Toolkit {release}", flush=True)
-            install_conda_prefix(prefix, (f"nvidia/label/cuda-{release}", config.CONDA_FORGE_CHANNEL), "cuda-toolkit")
+            install_cuda_release(prefix, release)
             return find_nvcc(minimum, [prefix / "bin/nvcc"])
     raise RuntimeError(
         f"The driver advertises CUDA {supported[0]}.{supported[1]}. Automatic setup requires a compatible Toolkit "
