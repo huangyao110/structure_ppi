@@ -62,7 +62,7 @@ out.with_name(out.stem + "_confidences.json").write_text(json.dumps({
     plddt_key: plddt, "pae": [[0, 3], [4, 0]],
     "token_chain_ids": ["A", "B"], "token_res_ids": [1, 1],
 }))
-summary = {"iptm": 0.8, "runner": runner, "checkpoint": flags["--model"]}
+summary = {"iptm": 0.8, "runner": runner, "checkpoint": flags["--model"], "arguments": flags}
 if summary["runner"] == "cf-af3":
     summary["chain_pair_iptm"] = [[0, 0.8], [0.8, 0]]
 out.with_name(out.stem + "_summary_confidences.json").write_text(json.dumps(summary))
@@ -124,6 +124,7 @@ with (cache / "runs").open("a") as handle:
 
 def test_cuda_models_share_an_ipsae_compatible_output(tmp_path):
     import pandas as pd
+    from scripts import config
 
     make_inputs(tmp_path)
     make_runner(tmp_path / "cf-af2", FAKE_CUDA)
@@ -150,6 +151,11 @@ def test_cuda_models_share_an_ipsae_compatible_output(tmp_path):
     for model, (binary, checkpoint) in expected.items():
         summary = json.loads((output / model / "fold_summary_confidences.json").read_text())
         assert (summary["runner"], summary["checkpoint"]) == (binary, checkpoint)
+        manifest = json.loads((output / model / "prediction.json").read_text())
+        assert manifest["parameters"] == config.MODELS[model].inference_defaults
+        for key, value in manifest["parameters"].items():
+            flag = "seeds" if binary == "cf-af3" and key == "seed" else key
+            assert summary["arguments"][f"--{flag}"] == str(value)
 
     old_scores = output / "af2" / "fold_10_10.txt"
     old_scores.write_text("\nType ipSAE pDockQ\nmax 0.99 0.99\n")
@@ -440,6 +446,7 @@ A3M_FILENAME = "alignment.a3m"
 SCORES_FILENAME = "summary.csv"
 SCORE_PAE_CUTOFF = 9.5
 WEIGHTS_DIR = Path("configured-weights")
+MODELS["af2"].inference_defaults.update(seed=19, recycles=2)
 '''.replace("https://msa.example.invalid/api", msa_server.url))
     monkeypatch.setenv("STRUCTPPI_ENV_DIR", str(tmp_path / "runtime"))
     monkeypatch.delenv("MMSEQS_SERVICE_HOST_URL", raising=False)
@@ -456,7 +463,12 @@ WEIGHTS_DIR = Path("configured-weights")
     assert (root / "step-msa.log").is_file()
     assert len(list((root / "alignments/cache").rglob("alignment.a3m"))) == 1
     assert (root / "models/af2/structure.cif").is_file()
+    actual = json.loads((root / "models/af2/structure_summary_confidences.json").read_text())["arguments"]
+    assert (actual["--seed"], actual["--recycles"]) == ("19", "2")
+    log = (root / "step-infer.log").read_text()
+    assert '"seed": 19' in log and '"recycles": 2' in log
     scores = pd.read_csv(root / "metrics/summary.csv", index_col=0)
+    assert scores.loc["af2", "seed"] == 19
     assert scores.loc["af2", "pae_cutoff"] == 9.5
 
 
@@ -605,6 +617,52 @@ def test_run_scores_partial_results_and_reuses_completed_predictions(tmp_path, m
     assert "without a matching completed prediction" in changed.stdout
     assert "[score] SKIPPED" in changed.stdout
     assert initial_structure.stat().st_mtime_ns == original_mtime
+
+
+def test_seed_replicates_share_msa_and_resume_independently(tmp_path, msa_server):
+    import pandas as pd
+
+    make_inputs(tmp_path)
+    make_runner(tmp_path / "cf-af2", FAKE_CUDA)
+    make_runner(tmp_path / "cf-af3", FAKE_CUDA)
+    args = ("-q", "query.fa", "-t", "target.fa", "--model", "af2", "--model", "mol-1",
+            "--cuda-dir", ".", "--result-dir", "seeds")
+    run = run_cli(tmp_path, "run", *args, "--seed", "1", "2", "--seed", "1")
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert msa_server.submitted == ["G"]
+    root = tmp_path / "seeds"
+    scores = pd.read_csv(root / "score/scores.csv", index_col=0)
+    assert set(zip(scores.model, scores.seed)) == {("af2", 1), ("af2", 2), ("mol-1", 1), ("mol-1", 2)}
+    log = (root / "infer.log").read_text()
+    for label, row in scores.iterrows():
+        output = root / "infer" / label
+        prediction = json.loads((output / "prediction.json").read_text())
+        actual = json.loads((output / "fold_summary_confidences.json").read_text())["arguments"]
+        assert label == f"{row.model}_seed-{row.seed}"
+        assert actual["--seeds" if row.model == "mol-1" else "--seed"] == str(row.seed)
+        assert prediction["parameters"]["seed"] == row.seed
+        assert f"Inference parameters for {label} ({prediction['checkpoint']}): {json.dumps(prediction['parameters'])}" in log
+        assert log.count(f"Running {label} with ") == 1
+
+    extend = run_cli(tmp_path, "infer", *args, "--seed", "2", "3")
+    assert extend.returncode == 0, extend.stdout + extend.stderr
+    assert "Reused af2_seed-2" in extend.stdout and "Running mol-1_seed-3" in extend.stdout
+    assert len(list((root / "infer").glob("*/fold.cif"))) == 6
+
+    manifest = root / "infer/af2_seed-2/prediction.json"
+    changed = json.loads(manifest.read_text())
+    changed["parameters"]["recycles"] += 1
+    manifest.write_text(json.dumps(changed))
+    conflict = run_cli(tmp_path, "infer", *args, "--seed", "2")
+    assert conflict.returncode == 1 and "without a matching completed prediction" in conflict.stdout
+
+
+@pytest.mark.parametrize(("command", "seed"), [("run", "-1"), ("infer", "4294967296")])
+def test_invalid_seed_is_rejected_before_stages(tmp_path, command, seed):
+    result = run_cli(tmp_path, command, "-q", "q.fa", "-t", "t.fa", "--model", "af2",
+                     "--result-dir", "unused", "--seed", seed)
+    assert result.returncode == 2 and "seed must be between" in result.stderr
+    assert not (tmp_path / "unused").exists()
 
 
 def test_run_collects_outputs_and_step_logs_in_one_directory(tmp_path, msa_server):

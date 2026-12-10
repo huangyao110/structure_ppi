@@ -104,6 +104,7 @@ structppi msa -i query.fa target.fa -n 2 \
 | `MSA_SERVER_URL`、`MSA_FALLBACK_URL` | 默认主服务及备用服务。显式指定地址时只使用该地址。 |
 | `MSA_USERNAME_ENV`、`MSA_PASSWORD_ENV` | 需要 HTTP Basic 认证时，由运行环境提供 `STRUCTPPI_MSA_USERNAME` 和 `STRUCTPPI_MSA_PASSWORD`。 |
 | `MODELS`、`CUDA_REVISION`、`WEIGHTS_DIR` | 模型版本、权重来源、CUDA 可执行文件、检查点和缓存位置。`create` 从源码编译时使用配置的 CUDA 修订，推理由 CUDA 后端按所选检查点加载权重。 |
+| `MODELS[模型名].inference_defaults` | 每个 CUDA 模型的默认推理参数。命令行 `--seed` 可覆盖其中的随机种子。 |
 | `RESULT_DIRS`、`STAGE_LOG_PATTERN`、`STRUCTURE_STEM`、`SCORES_FILENAME` | 结果目录内各阶段的相对路径、顶层日志、结构文件和评分汇总的名称。使用自定义布局时，分步命令应使用同一份配置。 |
 | `MSA_WORKERS`、`MSA_TIMEOUT`、`MSA_HASH_DEPTH`、`SCORE_PAE_CUTOFF`、`SCORE_DISTANCE_CUTOFF` | MSA 与评分的默认参数。 |
 
@@ -147,7 +148,7 @@ structppi infer -q query.fa -t target.fa --model af2 \
 structppi score --result-dir results/sequence-only
 ```
 
-`infer` 会尝试所选的每个模型。使用 `--result-dir` 重跑时，输入序列、A3M、后端和权重目录匹配的已完成预测会被复用。缺失和先前失败的模型会重新推理。终端会指出失败的模型。`run` 会继续汇总已有成功预测，并返回非零退出码。已有结果的设置与本次命令不匹配时，请使用新的结果目录。
+`infer` 会尝试每个模型和种子组合。使用 `--result-dir` 重跑时，输入序列、A3M、后端、权重目录及推理参数均匹配的预测会被复用。失败和缺失的组合会重新推理。部分组合失败时，`run` 会汇总成功的预测并返回非零退出码。旧版 `prediction.json` 缺少推理参数的结果仍可评分。要在同一目录补做有参数记录的预测，可显式指定 `--seed`。
 
 ### 3. 计算或重算评分
 
@@ -173,6 +174,27 @@ structppi ipsae -i /path/to/predictions -o results/scores.csv
 | `opendde-v2` | OpenDDE-v2 | `cf-af3` |
 | `mol-1` | Mol-1 | `cf-af3` |
 | `esmfold2` | ESMFold2，ESM-C 6B | `cf-ef2` |
+
+### 推理默认值和随机种子
+
+下表列出项目显式传给 CUDA 后端的参数。其他选项沿用所用后端和检查点的设置。默认值可在各模型的 `inference_defaults` 中查看和修改。[config.py](scripts/config.py)
+
+| 模型 | 默认 seed | 其他显式参数 |
+| --- | ---: | --- |
+| AF2 | 0 | 3 次 recycle，最多 512 个 MSA 聚类中心、1024 条额外序列 |
+| Boltz-2、OpenDDE-v2、Mol-1 | 42 | 3 次 recycle，每个种子 1 个扩散样本，200 个扩散步 |
+| ESMFold2（CUDA） | 0 | 主干运行 4 遍，扩散调度设为 200 步 |
+
+用多个种子重复同一对链的预测时，在 `run` 或 `infer` 后加 `--seed` 和种子列表。下面的命令共用一份 MSA，运行三次 Boltz-2 推理。
+
+```bash
+structppi run -q query.fa -t target.fa --model boltz-2 \
+  --seed 11 22 33 --result-dir results/replicates
+```
+
+三份结构分别位于 `infer/boltz-2_seed-11/`、`infer/boltz-2_seed-22/`、`infer/boltz-2_seed-33/`。在相同命令中追加种子即可补跑。省略 `--seed` 时使用模型默认值，输出到 `infer/<模型名>/`。AF2 的种子控制 MSA 抽样，尤其在比对较浅时，不同种子可能产生相同结构。
+
+使用 `--result-dir` 时，顶层的 `infer.log` 按预测记录检查点和生效的模型参数。每个成功预测的子目录也有一份 `prediction.json`，其中的 `parameters` 可供脚本读取。`score/scores.csv` 的 `model` 和 `seed` 列可用于比较多次推理。
 
 重复传入 `--model` 可以比较多个模型，`--model all` 运行表中的五个模型。CUDA 后端采用上游发布的权重和数值精度，分数会随模型、权重版本和输入而变化。AF2 参数采用 CC BY 4.0 许可，其余模型权重使用各自上游的条款。[colabfold-cuda 权重说明](https://github.com/sokrypton/colabfold-cuda#weights-and-their-terms) · [AlphaFold 参数许可](https://github.com/google-deepmind/alphafold#model-parameters)
 
@@ -225,7 +247,7 @@ results/pair-ab/
 
 - `fold.cif` 是预测结构。AF2 和 ESMFold2 也会保留原始 `fold.pdb`。
 - `fold_confidences.json` 包含 PAE 矩阵及模型支持的置信度信息。`fold_summary_confidences.json` 包含模型提供的 pTM、ipTM 等摘要。
-- `scores.csv` 每个模型一行。各模型的评分子目录包含逐链对结果、逐残基报告和 PyMOL 脚本。
+- `scores.csv` 每个预测一行。对应的评分子目录包含逐链对结果、逐残基报告和 PyMOL 脚本。
 - 三个日志都位于结果目录顶层，记录生效参数、起止时间、耗时、标准输出、标准错误和退出码。上游没有生成可用结果时，依赖它的步骤标记为 `SKIPPED`。同目录再次执行会追加日志。[PLINK 日志示例](https://www.cog-genomics.org/plink/2.0/general_usage)
 
 ## 界面评分

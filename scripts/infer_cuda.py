@@ -18,12 +18,12 @@ if __package__:
     from . import config
     from .msa_cache import find_cached_alignments
     from .utils import file_sha256
-    from .workflow import PARTIAL_INFERENCE, add_output_arguments, pair_identity, register_pair, run_individual_stage
+    from .workflow import PARTIAL_INFERENCE, add_output_arguments, add_seed_argument, pair_identity, register_pair, run_individual_stage
 else:
     import config
     from msa_cache import find_cached_alignments
     from utils import file_sha256
-    from workflow import PARTIAL_INFERENCE, add_output_arguments, pair_identity, register_pair, run_individual_stage
+    from workflow import PARTIAL_INFERENCE, add_output_arguments, add_seed_argument, pair_identity, register_pair, run_individual_stage
 
 
 CONFIDENCE_NAMES = (config.CONFIDENCE_FILENAME, config.CONFIDENCE_SUMMARY_FILENAME)
@@ -69,35 +69,43 @@ def run_model(
     binary: Path,
     chains: tuple[str, str],
     alignments: list[Path],
-    output: Path,
+    target: Path,
     weights_dir: Path,
     prediction_info: dict,
     resume: bool,
 ) -> Path:
-    target = output / model
+    spec = config.MODELS[model]
     if target.exists() or target.is_symlink():
         info_file = target / config.PREDICTION_FILENAME
         if resume and complete_prediction(target) and info_file.is_file():
-            if json.loads(info_file.read_text(encoding="utf-8")) == prediction_info:
-                print(f"Reused {model}: {target}", flush=True)
+            previous = json.loads(info_file.read_text(encoding="utf-8"))
+            if previous == prediction_info:
+                print(f"Reused {target.name}: {target}", flush=True)
                 return target
+            if "parameters" not in previous:
+                raise FileExistsError(f"Legacy prediction has no recorded parameters: {target}. "
+                                      "Use --seed N for a separate prediction or choose a new --result-dir.")
         raise FileExistsError(f"Model output already exists without a matching completed prediction: {target}. "
                               "Use a new --result-dir for this model.")
 
-    with TemporaryDirectory(prefix=config.PREDICTION_WORK_PREFIX, dir=output) as temp:
+    with TemporaryDirectory(prefix=config.PREDICTION_WORK_PREFIX, dir=target.parent) as temp:
         result = Path(temp) / "result"
         result.mkdir()
-        spec = config.MODELS[model]
         structure_name = f"{config.STRUCTURE_STEM}.{spec.output_format}"
+        options = prediction_info["parameters"].copy()
+        if spec.binary == "cf-af3":
+            # Select the fold's seed without changing the featuriser's separate conformer seed.
+            options["seeds"] = options.pop("seed")
         command = [
             str(binary), f"--model={spec.checkpoint}", f"--weights-dir={weights_dir}",
+            *(f"--{key}={value}" for key, value in options.items()),
             f"--sequence={':'.join(chains)}", f"--out=result/{structure_name}",
         ]
         if alignments:
             for name, alignment in zip(("A.a3m", "B.a3m"), alignments):
                 shutil.copyfile(alignment, Path(temp) / name)
             command.append("--a3m=A.a3m,B.a3m")
-        print(f"Running {model} with {binary.name} ({spec.version})", flush=True)
+        print(f"Running {target.name} with {binary} ({spec.version})", flush=True)
         print(f"Configured weights source: {spec.source}", flush=True)
         completed = subprocess.run(command, cwd=temp)
         if completed.returncode != 0:
@@ -129,6 +137,7 @@ def main() -> int:
         "--model", choices=(*config.MODELS, "all"), action="append", required=True,
         help="Choose a model, repeat the flag, or use all",
     )
+    add_seed_argument(parser)
     parser.add_argument(
         "--cuda-dir", type=Path, default=os.environ.get(config.CUDA_DIR_ENV),
         help="Directory with the built CUDA executables (or use PATH)",
@@ -163,12 +172,23 @@ def main() -> int:
         parser.exit(1, f"infer: {exc}\n")
 
     models = tuple(config.MODELS) if "all" in args.model else dict.fromkeys(args.model)
+    seeds = dict.fromkeys(args.seed) if args.seed else (None,)
+    jobs = [(model, seed) for model in models for seed in seeds]
     succeeded = 0
-    for model in models:
+    for model, seed in jobs:
+        spec = config.MODELS[model]
+        parameters = spec.inference_defaults.copy()
+        name = model
+        if seed is not None:
+            parameters["seed"] = seed
+            name = config.SEEDED_PREDICTION_PATTERN.format(model=model, seed=seed)
+        print(f"Inference parameters for {name} ({spec.checkpoint}): {json.dumps(parameters)}", flush=True)
+        print(f"Weights directory: {weights_dir}", flush=True)
         try:
-            spec = config.MODELS[model]
             binary = find_binary(spec.binary, args.cuda_dir)
             info = {
+                "model": model,
+                "parameters": parameters,
                 "inputs": pair,
                 "alignments": alignment_digests,
                 "checkpoint": spec.checkpoint,
@@ -176,11 +196,11 @@ def main() -> int:
                 "binary_mtime_ns": binary.stat().st_mtime_ns,
                 "weights_dir": str(weights_dir),
             }
-            run_model(model, binary, chains, alignments, output, weights_dir, info, args.managed_root is not None)
+            run_model(model, binary, chains, alignments, output / name, weights_dir, info, args.managed_root is not None)
             succeeded += 1
         except (OSError, ValueError, RuntimeError, PDBConstructionException) as exc:
-            print(f"infer: {model}: {exc}", file=sys.stderr)
-    if succeeded == len(models):
+            print(f"infer: {name}: {exc}", file=sys.stderr)
+    if succeeded == len(jobs):
         return 0
     return PARTIAL_INFERENCE if args.report_partial and succeeded else 1
 

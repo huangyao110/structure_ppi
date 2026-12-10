@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 PROJECT_URL = "https://github.com/huangyao110/structure_ppi"
 UPDATE_BRANCH = "main"
 
@@ -51,36 +51,43 @@ class Model:
     checkpoint: str
     output_format: str
     weight_files: tuple[str, ...]
+    inference_defaults: dict[str, int]
 
 
 AF3_BUNDLE = "https://huggingface.co/sokrypton/af3-any-model/tree"
+AF3_INFERENCE_DEFAULTS = {"seed": 42, "recycles": 3, "steps": 200, "samples": 1}
 MODELS = {
     "opendde-v2": Model(
         "OpenDDE 2.0.0 (Aureka)",
         f"{AF3_BUNDLE}/73fab36883c193147799069fe40ce9d3b7eb0b10/opendde",
         "cf-af3", "opendde_v2", "cif", ("af3am-opendde_v2/opendde_v2.int8.bin.zst",),
+        {**AF3_INFERENCE_DEFAULTS},
     ),
     "mol-1": Model(
         "Mol-1 (Molence Bio)",
         f"{AF3_BUNDLE}/1b41e3337b861081c321420c3f4a40ff9e2a6044/mol1",
         "cf-af3", "mol1", "cif", ("af3am-mol1/mol1.int8.bin.zst",),
+        {**AF3_INFERENCE_DEFAULTS},
     ),
     "af2": Model(
         "AlphaFold-Multimer v3 (Google DeepMind)",
         "https://huggingface.co/sokrypton/localfold/tree/b61b5a3ed56470025daeac7986f884bb5451d2fd/af2-multimer-int5",
         "cf-af2", "model_1_multimer_v3", "pdb",
         tuple(f"model-multimer/weights-{index:02d}.int5.bin" for index in range(8)) + ("model-multimer/manifest.json",),
+        {"seed": 0, "recycles": 3, "max-msa": 512, "max-extra": 1024},
     ),
     "esmfold2": Model(
         "ESMFold2 with ESM-C 6B (Biohub)",
         f"{AF3_BUNDLE}/6527d516857d9006063536809505951e2c30df9f/esmfold2",
         "cf-ef2", "ef2", "pdb",
         ("af3am-esmfold2/esmfold2.bin.zst", "af3am-esmfold2/esmfold2.lm.npz", "af3am-esmc/esmc.bin.zst"),
+        {"seed": 0, "passes": 4, "steps": 200},
     ),
     "boltz-2": Model(
         "Boltz-2",
         f"{AF3_BUNDLE}/ba282d31e471ec044458e8653dcbbe22150ff346/boltz2",
         "cf-af3", "boltz2", "cif", ("af3am-boltz2/boltz2.int8.bin.zst",),
+        {**AF3_INFERENCE_DEFAULTS},
     ),
 }
 
@@ -97,6 +104,7 @@ MSA_INDEX_FILENAME = "hash_dir_map.tsv"
 MSA_WORK_PREFIX = ".msa-work-"
 PREDICTION_WORK_PREFIX = ".colabfold-"
 PREDICTION_FILENAME = "prediction.json"
+SEEDED_PREDICTION_PATTERN = "{model}_seed-{seed}"
 STRUCTURE_STEM = "fold"
 STRUCTURE_CIF = f"{STRUCTURE_STEM}.cif"
 CONFIDENCE_FILENAME = f"{STRUCTURE_STEM}_confidences.json"

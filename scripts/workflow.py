@@ -39,6 +39,18 @@ def add_output_arguments(parser: argparse.ArgumentParser, output_help: str) -> N
     outputs.add_argument("-o", "--output", type=Path, help=output_help)
 
 
+def seed_value(value: str) -> int:
+    seed = int(value)
+    if not 0 <= seed < 2**32:
+        raise argparse.ArgumentTypeError("seed must be between 0 and 4294967295")
+    return seed
+
+
+def add_seed_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--seed", action="extend", nargs="+", type=seed_value, metavar="N",
+                        help="One or more random seeds per model (repeatable). Default: each model's configured seed")
+
+
 def pair_identity(chains: tuple[str, str]) -> dict[str, str]:
     return {role: hashlib.sha256(sequence.encode("ascii")).hexdigest()
             for role, sequence in zip(("query", "target"), chains)}
@@ -181,6 +193,7 @@ def main() -> int:
     parser.add_argument("-t", "--target", type=Path, required=True)
     parser.add_argument("-o", "--output", "--result-dir", dest="result_dir", type=Path, required=True)
     parser.add_argument("--model", choices=(*config.MODELS, "all"), action="append", required=True)
+    add_seed_argument(parser)
     parser.add_argument("--cuda-dir", type=Path, help="Directory with the built colabfold-cuda executables")
     parser.add_argument("--weights-dir", type=Path, help="Override the colabfold-cuda weights cache")
     parser.add_argument("--msa-server", help="Use only this MSA server (default: ColabFold, then DeepFold plmMSA)")
@@ -204,6 +217,8 @@ def main() -> int:
             infer = [*inputs, "--report-partial"]
             for model in args.model:
                 infer.extend(["--model", model])
+            if args.seed is not None:
+                infer.extend(["--seed", *map(str, args.seed)])
             for flag, path in (("--cuda-dir", args.cuda_dir), ("--weights-dir", args.weights_dir)):
                 if path is not None:
                     infer.extend([flag, str(path.expanduser().resolve())])

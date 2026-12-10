@@ -157,7 +157,14 @@ def calc_ipsae(
     for result in results:
         for key, files in result.items():
             if "json" in files:
-                json_res[key] = read_json(files["json"])
+                summary = read_json(files["json"])
+                manifest = input_root / key / config.PREDICTION_FILENAME
+                if files["json"].name == config.CONFIDENCE_SUMMARY_FILENAME and manifest.is_file():
+                    prediction = read_json(manifest)
+                    if "parameters" in prediction:
+                        summary["model"] = prediction["model"]
+                        summary["seed"] = prediction["parameters"]["seed"]
+                json_res[key] = summary
 
     data = pd.DataFrame(json_res).T if json_res else pd.DataFrame()
     scores_by_sample = {}
