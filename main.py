@@ -29,7 +29,7 @@ SUBCOMMANDS = {
     "msa": {
         "script": "scripts/msa.py",
         "help": f"调用远程 MSA 服务，从 FASTA/CSV 生成 {config.A3M_FILENAME}",
-        "example": "python main.py msa -q query.fa -t target.fa --result-dir results/",
+        "example": "python main.py msa -i query.fa target.fa --result-dir results/",
     },
     "rename-msa": {
         "script": "scripts/rename_msa_dirs_by_query_md5.py",

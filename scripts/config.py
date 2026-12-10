@@ -5,7 +5,10 @@ from pathlib import Path
 
 
 # MSA and environment setup
-MSA_SERVER_URL = "https://protenix-server.com/api/msa"
+COLABFOLD_MSA_URL = "https://api.colabfold.com"
+DEEPFOLD_MSA_URL = "https://plmmsa.deepfold.org/v2/colabfold/plmmsa"
+MSA_SERVER_URL = COLABFOLD_MSA_URL
+MSA_FALLBACK_URL = DEEPFOLD_MSA_URL
 MSA_SERVER_ENV = "MMSEQS_SERVICE_HOST_URL"
 MSA_USERNAME_ENV = "STRUCTPPI_MSA_USERNAME"
 MSA_PASSWORD_ENV = "STRUCTPPI_MSA_PASSWORD"
@@ -83,6 +86,7 @@ STAGE_LOG_PATTERN = "{stage}.log"
 INPUTS_FILENAME = "inputs.json"
 LEGACY_MSA_INPUT = "query_target.fasta"
 MSA_SERVER_A3M_FILENAME = "0.a3m"
+MSA_DATABASE_FILES = ("uniref.a3m", "bfd.mgnify30.metaeuk30.smag30.a3m")
 A3M_FILENAME = MSA_SERVER_A3M_FILENAME
 MSA_INDEX_FILENAME = "hash_dir_map.tsv"
 MSA_WORK_PREFIX = ".msa-work-"

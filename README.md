@@ -19,7 +19,7 @@ structppi doctor --model af2
 
 准备 `query.fa` 和 `target.fa`，每份 FASTA 各含一条蛋白质链。序列使用标准氨基酸字母，未知残基用 `X` 表示。序列可以换行，应省去比对间隙。一个结果目录对应一对输入链。
 
-首次生成 A3M 时，项目会直连远程 MSA 服务。所用服务需要认证时，请在运行前配置授权账号。[MSA 服务与认证](#msa-服务与认证)
+首次生成 A3M 时，项目会把缺少比对的序列提交到 ColabFold 公共服务。某条序列超时或失败时，项目会自动把这条序列提交到 DeepFold plmMSA。两项公共服务均支持匿名使用。[MSA 服务与认证](#msa-服务与认证)
 
 ```bash
 structppi run -q query.fa -t target.fa --model af2 --result-dir results/pair-ab
@@ -44,7 +44,7 @@ Linux 预编译包支持 x86_64 和 aarch64，要求 glibc 2.28 或更高、NVID
 | 验证指定模型 | `structppi doctor --model af2` |
 | 验证多个模型 | `structppi doctor --model af2 --model boltz-2`，也可用 `--model all` |
 | 指定权重和样例结果的存放位置 | `structppi doctor --model af2 --weights-dir /data/weights --result-dir results/doctor` |
-| 连同远程 MSA 服务一起验证 | 配好服务地址和认证后，运行 `structppi doctor --model af2 --live-msa` |
+| 连同远程 MSA 服务一起验证 | 运行 `structppi doctor --model af2 --live-msa`，使用与 `run` 相同的服务顺序 |
 | 仅检查本地依赖和缓存 | `structppi doctor --quick`，适合暂时无法联网或 GPU 正忙时排查依赖 |
 
 默认权重目录是 `~/.cache/localfold`。如果为 `doctor` 指定了 `--weights-dir`，之后的 `run` 和 `infer` 也使用相同参数。生成真实 MSA 的地址和账号可用 `--live-msa` 单独验证。默认样例可以在权重已缓存时离线运行。
@@ -57,11 +57,11 @@ Linux 预编译包支持 x86_64 和 aarch64，要求 glibc 2.28 或更高、NVID
 
 ### MSA 服务与认证
 
-`msa` 和 `run` 使用项目自带的 HTTP 客户端，向远端服务提交搜索、等待完成并下载 A3M。所用服务须支持 Protenix MSA 协议，并在结果包中提供 `0.a3m`。[客户端实现](scripts/msa_client.py)
+`msa` 和 `run` 默认先请求 `https://api.colabfold.com`。提交、轮询、下载或 A3M 校验失败时，自动改用 `https://plmmsa.deepfold.org/v2/colabfold/plmmsa` 重试该序列。任一服务成功后即可继续，两者均失败时命令返回非零。可在 `msa.log` 查看服务地址、失败原因、重试和最终来源。[ColabFold](https://github.com/sokrypton/ColabFold#faq) · [DeepFold plmMSA](https://github.com/DeepFoldProtein/plmMSA#drop-in-msa-server-for-folding-engines)
 
-默认地址由 `scripts/config.py` 中的 `MSA_SERVER_URL` 提供。可以在 `msa` 或 `run` 命令中传入 `--msa-server`，也可以用 `MMSEQS_SERVICE_HOST_URL` 为当前终端设置地址。优先级为命令行参数、环境变量、配置文件。
+如果希望序列只发给指定的服务，在 `msa` 或 `run` 命令中传入 `--msa-server`，或设置环境变量 `MMSEQS_SERVICE_HOST_URL`。命令行参数优先。客户端读取 gzip 压缩或未压缩的 tar，将 UniRef 和可用的环境库比对合并为缓存中的 `0.a3m`，并支持直接提供 `0.a3m` 的兼容服务。[客户端实现](scripts/msa_client.py)
 
-服务要求 HTTP Basic 认证时，请使用 HTTPS 地址。在 Bash 中输入服务方提供的账号和密码，再在同一个终端运行项目。`read -s` 会隐藏密码输入。
+自定义服务要求 HTTP Basic 认证时，请使用 HTTPS 地址。在 Bash 中输入该服务提供的账号和密码，再在同一个终端运行项目。两个内置公共服务始终使用匿名请求。`read -s` 会隐藏密码输入。
 
 ```bash
 read -r -p 'MSA username ' STRUCTPPI_MSA_USERNAME
@@ -70,10 +70,10 @@ printf '\n'
 export STRUCTPPI_MSA_USERNAME STRUCTPPI_MSA_PASSWORD
 ```
 
-可以在单独的 MSA 步骤中验证服务，并让同一对输入中缺失的两条链同时发起搜索。将示例地址换成你已获准使用的服务地址。若使用配置中的地址，命令里可以省略 `--msa-server`。
+下面的例子只使用指定的服务。将示例地址换成自己的服务地址。要启用默认的自动切换，省略 `--msa-server` 并取消 `MMSEQS_SERVICE_HOST_URL` 设置。
 
 ```bash
-structppi msa -q query.fa -t target.fa -n 2 \
+structppi msa -i query.fa target.fa -n 2 \
   --msa-server https://msa.example.org/api/msa --result-dir results/pair-ab
 ```
 
@@ -83,7 +83,7 @@ structppi msa -q query.fa -t target.fa -n 2 \
 
 | 配置 | 用途 |
 | --- | --- |
-| `MSA_SERVER_URL` | 客户端直连的 MSA 服务地址。`--msa-server` 优先，其次是 `MMSEQS_SERVICE_HOST_URL`，最后是配置文件。 |
+| `MSA_SERVER_URL`、`MSA_FALLBACK_URL` | 默认主服务及备用服务。显式指定地址时只使用该地址。 |
 | `MSA_USERNAME_ENV`、`MSA_PASSWORD_ENV` | 需要 HTTP Basic 认证时，由运行环境提供 `STRUCTPPI_MSA_USERNAME` 和 `STRUCTPPI_MSA_PASSWORD`。 |
 | `MODELS`、`CUDA_REVISION`、`WEIGHTS_DIR` | 模型版本、权重来源、CUDA 可执行文件、检查点和缓存位置。`create` 从源码编译时使用配置的 CUDA 修订，推理由 CUDA 后端按所选检查点加载权重。 |
 | `RESULT_DIRS`、`STAGE_LOG_PATTERN`、`STRUCTURE_STEM`、`SCORES_FILENAME` | 结果目录内各阶段的相对路径、顶层日志、结构文件和评分汇总的名称。使用自定义布局时，分步命令应使用同一份配置。 |
@@ -94,7 +94,7 @@ structppi msa -q query.fa -t target.fa -n 2 \
 三个步骤使用同一个 `--result-dir`。以下示例假定 `inputs/` 包含 `query.fa` 和 `target.fa`。
 
 ```bash
-structppi msa -q inputs/query.fa -t inputs/target.fa --result-dir results/pair-ab
+structppi msa -i inputs/query.fa inputs/target.fa --result-dir results/pair-ab
 
 structppi infer -q inputs/query.fa -t inputs/target.fa \
   --model af2 --result-dir results/pair-ab
@@ -104,13 +104,13 @@ structppi score --result-dir results/pair-ab
 
 ### 1. 生成或复用 MSA
 
-`msa` 和 `run` 都会先检查结果目录的 `msa/`。A3M 的首条序列匹配时直接复用，只有缺失的序列才提交给配置的远程服务。两份文件中的相同序列共享一个 A3M。新 A3M 通过校验后写入缓存，`msa.log` 会列出复用数量以及 query 和 target 对应的路径。若其中一条生成失败，下次用同一目录重试时会保留已成功的结果。
+`msa` 只需一个输入选项 `-i`。可以传一个文件（`-i proteins.fa`）、多个文件（`-i query.fa target.fa`），也可以传目录（`-i inputs/`）。文件和目录可混用。目录读取其一级目录下的 `.fa`、`.faa`、`.fasta` 和 `.csv` 文件，CSV 的序列列名为 `sequence` 或 `seq`。
 
-两份 FASTA 各含一条序列时，`msa --result-dir` 和 `infer --result-dir` 会在 `inputs.json` 中记录并校验两条链的序列标识。路径和 FASTA 标题可以变更。更换任一条链时，请使用新的结果目录。多序列 MSA 和 `msa -i` 可用于准备共用的 MSA 缓存。
+所有输入按序列内容去重。`msa` 和 `run` 会先检查结果目录的 `msa/`，只向服务提交缓存中缺少的序列。每条成功返回的 A3M 都会校验并保存，重试时可以复用。`msa.log` 记录复用数量和序列对应的 A3M 路径。
 
-`msa -i` 也支持 FASTA、带序列列的 CSV 或包含这些文件的目录。生成的 A3M 按序列哈希保存，`hash_dir_map.tsv` 记录哈希到相对目录的映射。索引缺失或过期时，`msa` 和 `infer` 都可以按 `0.a3m` 的首条序列查找已有比对。
+`msa -i` 生成的缓存可供不同链对共用。`infer` 和 `run` 使用 `-q/-t` 指定要预测的两条链，并在结果目录的 `inputs.json` 中记录和校验这对输入。更换链对时，请为推理使用新的结果目录。`hash_dir_map.tsv` 记录每条序列的哈希和对应的 A3M 目录。索引缺失或过期时仍可按 `0.a3m` 的首条序列查找。
 
-远程搜索由服务端执行。`msa -n`（`--cpu`）和 `run --msa-cpu` 设置客户端同时处理的任务数，默认是 4。实际并发数也受缺失的唯一序列数和服务端调度约束。`msa --timeout` 和 `run --msa-timeout` 限制单个任务从提交到下载的耗时，默认 3600 秒。
+公共 ColabFold 要求从单一 IP 串行提交，因此使用默认服务时，每次运行逐条处理序列。同一出口 IP 下请依次运行各批任务。指定其他服务时，`msa -n`（`--cpu`）和 `run --msa-cpu` 设置最大并发数，默认 4。`msa --timeout` 和 `run --msa-timeout` 对每条序列的每个服务分别计时，默认各 3600 秒。主服务超时后，备用服务获得完整的超时时间。[ColabFold 公共服务使用说明](https://github.com/sokrypton/ColabFold#faq)
 
 已有的 `0.a3m` 可在推理时通过 `-a3m` 或 `--msa-dir` 复用。两条链各自的 A3M 首条序列须与对应 FASTA 查询一致。
 
@@ -171,8 +171,8 @@ structppi run -q query.fa -t target.fa \
 | `--model` | 模型名，可重复传入，或使用 `all`。 |
 | `--cuda-dir` | 覆盖已配置的 colabfold-cuda 二进制目录。 |
 | `--weights-dir` | 指定权重缓存目录。 |
-| `--msa-server` | 指定兼容的远程 MSA 服务地址。 |
-| `--msa-cpu` / `--msa-timeout` | MSA 并发任务数及单个任务超时秒数，默认 4 和 3600。 |
+| `--msa-server` | 将请求限定到一个指定的兼容服务。省略时使用配置或默认服务顺序。 |
+| `--msa-cpu` / `--msa-timeout` | 最大并发数和单条序列在每个服务上的超时秒数。默认公共服务串行，每个服务默认 3600 秒。 |
 | `--pae-cutoff` / `--dist-cutoff` | ipSAE 报告的 PAE 和距离选项，默认均为 10 Å。 |
 
 用 `structppi <命令> --help` 查看完整参数。项目还提供 `rename-msa`、`to-infer`、`to-infer-pairs` 和 `to-proteinx` 等输入处理命令，以及使用单独 Python 环境的 `esmfold2-embed` 和 `esmfold2-fold` 两阶段入口。
@@ -231,7 +231,7 @@ CSV 也保留后端提供的原始置信度摘要。对于旧的多链输入，C
 | `doctor` 找不到 CUDA 后端 | 激活安装项目的 Conda 环境，在仓库中运行 `python -m pip install .`，或用 `--cuda-dir` 指向包含该模型所需二进制文件的目录。 |
 | `create` 无法自动准备 Toolkit | 检查 Conda、驱动版本以及安装日志。可用 `CUDA_HOME` 指定已安装的 Toolkit，或通过 `--cuda-dir` 复用编译结果。 |
 | 安装 Toolkit 时 Conda 返回 HTTP 503 | `create` 会尝试从 NVIDIA 主频道安装同一版本。若两个频道都暂时不可用，待恢复后用原来的参数重跑 `create`。 |
-| MSA 服务返回 HTTP 401 或 403 | 核对 `--msa-server` 和当前终端的授权账号。`doctor` 通过表示本地配置有效，远程访问权限在实际生成时验证。 |
+| MSA 服务返回 HTTP 401 或 403 | 查看 `msa.log` 中服务端返回的原因。若提示新任务已关闭，可复用缓存或通过 `--msa-server` 指定可接单的兼容服务。若提示需要认证，核对该服务的授权账号。 |
 | MSA 超时或缺少 `0.a3m` | 查看顶层 `msa.log`，确认服务任务状态和结果格式。重试同一结果目录会复用已校验成功的 A3M。 |
 | CUDA 后端报告显存不足 | 查看 `infer.log` 和 `doctor` 的可用显存。显存占用随模型、链长度和比对规模变化。选择单个模型可单独定位失败。 |
 | `score` 被标记为 `SKIPPED` | 查看前一阶段的日志。解决失败原因后，用相同命令和目录继续。 |

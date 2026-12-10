@@ -20,10 +20,10 @@ from tempfile import NamedTemporaryFile, mkdtemp
 
 if __package__:
     from . import config
-    from .msa_client import server_settings
+    from .msa_client import server_urls
 else:
     import config
-    from msa_client import server_settings
+    from msa_client import server_urls
 
 
 PROJECT_DIR = Path(__file__).resolve().parents[1]
@@ -526,8 +526,7 @@ def doctor(args: argparse.Namespace, settings: dict | None = None) -> int:
     print(f"Python: {python}\nModels: {', '.join(models)}", flush=True)
     check_command("Project Python dependencies", [python, "-B", "-c", CORE_PROBE], "")
     try:
-        server_settings()
-        report("MSA HTTP client", True, "server settings valid; access is checked during MSA generation")
+        report("MSA HTTP client", True, " -> ".join(server_urls()) + " (use doctor --live-msa to test)")
     except ValueError as exc:
         report("MSA HTTP client", False, str(exc))
 

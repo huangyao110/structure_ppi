@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
@@ -192,11 +193,10 @@ def test_failed_run_leaves_no_result_and_can_be_retried(tmp_path):
     assert "Model output already exists" in existing.stderr
 
 
-@pytest.fixture
-def msa_server(monkeypatch):
-    from scripts import config
-
-    state = SimpleNamespace(submitted=[], requests=[], replacements={}, fail=False, auth=None, barrier=None, pending=False)
+@contextmanager
+def serve_msa():
+    state = SimpleNamespace(submitted=[], requests=[], replacements={}, fail=False, auth=None, barrier=None, pending=False,
+                            submission_error=None, stall=False)
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -207,6 +207,9 @@ def msa_server(monkeypatch):
             form = parse_qs(body)
             if self.path != "/api/ticket/msa" or form.get("mode") != ["env"] or "q" not in form:
                 self.send_error(400)
+                return
+            if state.submission_error:
+                self.reply(json.dumps({"msg": state.submission_error}).encode(), status=403)
                 return
             sequence = form["q"][0].splitlines()[1]
             state.submitted.append(sequence)
@@ -219,7 +222,7 @@ def msa_server(monkeypatch):
                 except BrokenBarrierError:
                     self.send_error(503)
                     return
-            status = "PENDING" if state.pending else "COMPLETE"
+            status = "PENDING" if state.pending or state.stall else "COMPLETE"
             self.reply(json.dumps({"id": sequence, "status": status}).encode())
 
         def do_GET(self):
@@ -227,7 +230,7 @@ def msa_server(monkeypatch):
             if not self.authorized():
                 return
             if self.path.startswith("/api/ticket/"):
-                self.reply(b'{"status": "COMPLETE"}')
+                self.reply(b'{"status": "PENDING"}' if state.stall else b'{"status": "COMPLETE"}')
                 return
             if not self.path.startswith("/api/result/download/"):
                 self.send_error(404)
@@ -247,8 +250,8 @@ def msa_server(monkeypatch):
             self.send_error(401)
             return False
 
-        def reply(self, content):
-            self.send_response(200)
+        def reply(self, content, status=200):
+            self.send_response(status)
             self.send_header("Content-Length", str(len(content)))
             self.end_headers()
             self.wfile.write(content)
@@ -256,11 +259,8 @@ def msa_server(monkeypatch):
         def log_message(self, *args):
             pass
 
-    monkeypatch.delenv(config.MSA_USERNAME_ENV, raising=False)
-    monkeypatch.delenv(config.MSA_PASSWORD_ENV, raising=False)
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         state.url = f"http://127.0.0.1:{server.server_port}/api"
-        monkeypatch.setenv(config.MSA_SERVER_ENV, state.url)
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -268,6 +268,77 @@ def msa_server(monkeypatch):
         finally:
             server.shutdown()
             thread.join()
+
+
+@pytest.fixture
+def msa_server(monkeypatch):
+    from scripts import config
+
+    monkeypatch.delenv(config.MSA_USERNAME_ENV, raising=False)
+    monkeypatch.delenv(config.MSA_PASSWORD_ENV, raising=False)
+    with serve_msa() as server:
+        monkeypatch.setenv(config.MSA_SERVER_ENV, server.url)
+        yield server
+
+
+@pytest.mark.parametrize("compression", ["w:gz", "w"])
+def test_unpack_colabfold_databases(tmp_path, compression):
+    from scripts import config, msa_client
+
+    archive = BytesIO()
+    with tarfile.open(fileobj=archive, mode=compression) as tar:
+        for name, data in [
+            (config.MSA_DATABASE_FILES[1], b">101\nAG\n>shared\n-G\n>env\nAkG\n\x00"),
+            (config.MSA_DATABASE_FILES[0], b">101\nAG\n>shared\n-G\n>uni\nAA\n\x00"),
+        ]:
+            member = tarfile.TarInfo(name)
+            member.size = len(data)
+            tar.addfile(member, BytesIO(data))
+    archive.seek(0)
+    result = tmp_path / "result.a3m"
+    msa_client.unpack_alignment(archive, result, "AG")
+    assert result.read_bytes() == b">101\nAG\n>shared\n-G\n>uni\nAA\n>env\nAkG\n"
+
+
+@pytest.mark.parametrize("failure", ["http", "timeout", "invalid", "both_fail", "success"])
+def test_default_msa_failover_per_sequence(tmp_path, monkeypatch, msa_server, failure):
+    from scripts import config, msa
+
+    monkeypatch.delenv(config.MSA_SERVER_ENV)
+    monkeypatch.setattr(config, "MSA_SERVER_URL", msa_server.url)
+    msa_server.fail = failure in ("http", "both_fail")
+    msa_server.stall = failure == "timeout"
+    if failure == "invalid":
+        msa_server.replacements["G"] = "V"
+    with serve_msa() as backup:
+        monkeypatch.setattr(config, "MSA_FALLBACK_URL", backup.url)
+        backup.fail = failure == "both_fail"
+        cache = tmp_path / "msa"
+        options = dict(n_cpu=1, timeout=2 if failure == "timeout" else 10)
+        if backup.fail:
+            with pytest.raises(RuntimeError, match="MSA failed"):
+                msa.ensure_alignments([("query", "G")], cache, **options)
+            assert not list(cache.rglob("0.a3m"))
+        else:
+            found = msa.ensure_alignments([("query", "G")], cache, **options)
+            assert found["G"].read_text().splitlines()[1] == "G"
+            assert msa.ensure_alignments([("query", "G")], cache, **options) == found
+        assert msa_server.submitted == ["G"]
+        assert backup.submitted == ([] if failure == "success" else ["G"])
+
+
+def test_msa_public_services_ignore_private_credentials(monkeypatch):
+    from scripts import config, msa_client
+
+    monkeypatch.delenv(config.MSA_SERVER_ENV, raising=False)
+    monkeypatch.setenv(config.MSA_USERNAME_ENV, "test")
+    monkeypatch.setenv(config.MSA_PASSWORD_ENV, "test")
+    assert msa_client.server_urls() == (config.COLABFOLD_MSA_URL, config.DEEPFOLD_MSA_URL)
+    assert all(msa_client.server_settings(url)[1] is None for url in msa_client.server_urls())
+    private = "https://msa.example.org/api"
+    monkeypatch.setenv(config.MSA_SERVER_ENV, private)
+    assert msa_client.server_urls() == (private,)
+    assert msa_client.server_urls(config.DEEPFOLD_MSA_URL) == (config.DEEPFOLD_MSA_URL,)
 
 
 def test_run_generates_a3m_via_http_without_protenix(tmp_path, monkeypatch, msa_server):
@@ -293,14 +364,47 @@ def test_run_generates_a3m_via_http_without_protenix(tmp_path, monkeypatch, msa_
     assert (root / "score/scores.csv").is_file()
 
 
+def test_msa_reports_closed_submissions_in_stage_log(tmp_path, msa_server):
+    make_inputs(tmp_path)
+    msa_server.submission_error = "New MSA submissions are closed."
+    result = run_cli(tmp_path, "msa", "-i", "query.fa", "--result-dir", "live")
+    assert result.returncode == 1
+    expected = "HTTP 403: New MSA submissions are closed."
+    assert expected in result.stdout
+    log = (tmp_path / "live/msa.log").read_text()
+    assert expected in log and "configure authorized credentials" not in log
+    assert msa_server.requests == ["/api/ticket/msa"]
+    assert not list((tmp_path / "live/msa").rglob("0.a3m"))
+
+
 def test_msa_processes_two_independent_requests_concurrently(tmp_path, msa_server):
     msa_server.barrier = Barrier(2, timeout=5)
     (tmp_path / "query.fa").write_text(">query\nG\n")
     (tmp_path / "target.fa").write_text(">target\nV\n")
-    result = run_cli(tmp_path, "msa", "-q", "query.fa", "-t", "target.fa", "-n", "2", "--result-dir", "pair")
+    result = run_cli(tmp_path, "msa", "-i", "query.fa", "target.fa", "-n", "2", "--result-dir", "pair")
     assert result.returncode == 0, result.stdout + result.stderr
     assert sorted(msa_server.submitted) == ["G", "V"]
     assert "2 concurrent jobs" in (tmp_path / "pair/msa.log").read_text()
+
+
+def test_msa_combines_files_and_directories_into_one_reusable_cache(tmp_path, msa_server):
+    (tmp_path / "query.fa").write_text(">first\nG\n>second\nV\n")
+    folder = tmp_path / "inputs"
+    folder.mkdir()
+    (folder / "target.csv").write_text("id,sequence\nshared,g\nthird,A\nfourth,C\n")
+    args = ("msa", "-i", "query.fa", "inputs", "--result-dir", "result")
+    result = run_cli(tmp_path, *args)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert sorted(msa_server.submitted) == ["A", "C", "G", "V"]
+    cache = tmp_path / "result/msa"
+    assert len(list(cache.rglob("0.a3m"))) == 4
+    log = (tmp_path / "result/msa.log").read_text()
+    shared = next(p for p in cache.rglob("0.a3m") if p.read_text().splitlines()[1] == "G")
+    assert f"query.fa first -> {shared}" in log
+    assert f"inputs/target.csv shared -> {shared}" in log
+    retry = run_cli(tmp_path, "msa", "-i", "inputs", "-i", "query.fa", "--result-dir", "result",
+                    "--msa-server", "http://127.0.0.1:1/api")
+    assert retry.returncode == 0, retry.stdout + retry.stderr
 
 
 def test_msa_checks_ticket_until_ready(tmp_path, monkeypatch, msa_server):
@@ -432,6 +536,9 @@ def test_stage_help_shows_the_shared_directory_without_creating_it(tmp_path, sta
     result = run_cli(tmp_path, stage, "--result-dir", "help-only", "--help")
     assert result.returncode == 0, result.stderr
     assert "--result-dir" in result.stdout
+    if stage == "msa":
+        assert "--input" in result.stdout
+        assert "--query" not in result.stdout and "--target" not in result.stdout
     assert not (tmp_path / "help-only").exists()
 
 
