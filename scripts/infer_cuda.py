@@ -3,40 +3,40 @@
 import argparse
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from Bio import SeqIO
 from Bio.PDB import MMCIFIO, PDBParser
 from Bio.PDB.PDBExceptions import PDBConstructionException
 
 if __package__:
     from . import config
     from .msa_cache import find_cached_alignments
-    from .utils import file_sha256
-    from .workflow import PARTIAL_INFERENCE, add_output_arguments, add_seed_argument, pair_identity, register_pair, run_individual_stage
+    from .utils import file_sha256, protein_records
+    from .run_report import predictions, task_event
+    from .workflow import (PARTIAL_INFERENCE, add_output_arguments, add_seed_argument, add_trim_arguments,
+                           pair_identity, register_pair, run_individual_stage, trim_options)
 else:
     import config
     from msa_cache import find_cached_alignments
-    from utils import file_sha256
-    from workflow import PARTIAL_INFERENCE, add_output_arguments, add_seed_argument, pair_identity, register_pair, run_individual_stage
+    from utils import file_sha256, protein_records
+    from run_report import predictions, task_event
+    from workflow import (PARTIAL_INFERENCE, add_output_arguments, add_seed_argument, add_trim_arguments,
+                          pair_identity, register_pair, run_individual_stage, trim_options)
 
 
 CONFIDENCE_NAMES = (config.CONFIDENCE_FILENAME, config.CONFIDENCE_SUMMARY_FILENAME)
 
 
 def read_chain(path: Path) -> str:
-    try:
-        sequence = str(SeqIO.read(path, "fasta").seq).upper()
-    except ValueError as exc:
-        raise ValueError(f"{path} must contain exactly one FASTA sequence ({exc})") from exc
-    if not re.fullmatch(r"[ACDEFGHIKLMNPQRSTVWYX]+", sequence):
-        raise ValueError(f"{path} must contain an ungapped protein sequence (standard residues or X)")
-    return sequence
+    records = protein_records(path)
+    if len(records) != 1:
+        raise ValueError(f"{path} must contain exactly one FASTA sequence")
+    return records[0][1]
 
 
 def find_alignments(msa_dir: Path, chains: tuple[str, str]) -> list[Path]:
@@ -138,6 +138,7 @@ def main() -> int:
         help="Choose a model, repeat the flag, or use all",
     )
     add_seed_argument(parser)
+    add_trim_arguments(parser)
     parser.add_argument(
         "--cuda-dir", type=Path, default=os.environ.get(config.CUDA_DIR_ENV),
         help="Directory with the built CUDA executables (or use PATH)",
@@ -145,9 +146,13 @@ def main() -> int:
     parser.add_argument("--weights-dir", type=Path, help="Override the colabfold-cuda weights cache")
     parser.add_argument("--managed-root", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--report-partial", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--report-events", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    trim = trim_options(args)
     if args.result_dir is not None:
-        return run_individual_stage("infer", sys.argv[1:])
+        return run_individual_stage("infer", sys.argv[1:], trim)
+    if trim is not None and args.managed_root is None:
+        parser.error("Use --result-dir with --trim-disorder so the original inputs and residue mapping are recorded")
 
     try:
         chains = (read_chain(args.query), read_chain(args.target))
@@ -155,6 +160,23 @@ def main() -> int:
         output = args.output.resolve()
         if args.managed_root is not None:
             register_pair(args.managed_root, chains)
+        trim_record = None
+        if trim is not None:
+            crop = args.managed_root / config.RESULT_DIRS["trim"]
+            manifest_path = crop / config.TRIM_MANIFEST
+            manifest = json.loads(manifest_path.read_text())
+            if manifest["request"]["inputs"] != pair:
+                raise ValueError("Trim result belongs to a different input pair")
+            regions = manifest["chains"]
+            trim_record = {
+                "method": manifest["request"]["method"], "manifest_sha256": file_sha256(manifest_path),
+                "original_residues": {role: [regions[role]["start"], regions[role]["end"]] for role in pair},
+            }
+            chains = (read_chain(crop / "query/trimmed.fa"), read_chain(crop / "target/trimmed.fa"))
+            alignments = [crop / role / config.A3M_FILENAME for role in pair]
+            print(f"Trimmed inputs (1-based original residue ranges): {trim_record['original_residues']}", flush=True)
+        else:
+            alignments = find_alignments(args.msa_dir, chains) if args.msa_dir is not None else []
         if output.is_dir():
             for record in output.glob(f"*/{config.PREDICTION_FILENAME}"):
                 info = json.loads(record.read_text(encoding="utf-8"))
@@ -164,24 +186,21 @@ def main() -> int:
                 changed = [role for role in pair if pair[role] != previous.get(role)]
                 if changed:
                     raise ValueError(f"Input changed in {output}: {', '.join(changed)}. Choose a new output directory.")
-        alignments = find_alignments(args.msa_dir, chains) if args.msa_dir is not None else []
+                if info.get("trim") != trim_record:
+                    raise ValueError(f"Prediction uses a different trimming configuration: {record}. Use a new result directory.")
         alignment_digests = [file_sha256(path) for path in alignments]
         weights_dir = (args.weights_dir or config.WEIGHTS_DIR).expanduser().resolve()
         output.mkdir(parents=True, exist_ok=True)
     except (OSError, ValueError) as exc:
         parser.exit(1, f"infer: {exc}\n")
 
-    models = tuple(config.MODELS) if "all" in args.model else dict.fromkeys(args.model)
-    seeds = dict.fromkeys(args.seed) if args.seed else (None,)
-    jobs = [(model, seed) for model in models for seed in seeds]
+    jobs = list(predictions(args.model, args.seed))
     succeeded = 0
-    for model, seed in jobs:
+    for name, model, seed in jobs:
         spec = config.MODELS[model]
-        parameters = spec.inference_defaults.copy()
-        name = model
-        if seed is not None:
-            parameters["seed"] = seed
-            name = config.SEEDED_PREDICTION_PATTERN.format(model=model, seed=seed)
+        parameters = {**spec.inference_defaults, "seed": seed}
+        started = time.monotonic()
+        task_event(args.report_events, name, "running")
         print(f"Inference parameters for {name} ({spec.checkpoint}): {json.dumps(parameters)}", flush=True)
         print(f"Weights directory: {weights_dir}", flush=True)
         try:
@@ -196,9 +215,16 @@ def main() -> int:
                 "binary_mtime_ns": binary.stat().st_mtime_ns,
                 "weights_dir": str(weights_dir),
             }
-            run_model(model, binary, chains, alignments, output / name, weights_dir, info, args.managed_root is not None)
+            if trim_record is not None:
+                info["trim"] = trim_record
+            target = output / name
+            existed = target.exists()
+            run_model(model, binary, chains, alignments, target, weights_dir, info, args.managed_root is not None)
+            task_event(args.report_events, name, "ready", inference="reused" if existed else "computed",
+                       infer_seconds=round(time.monotonic() - started, 3))
             succeeded += 1
         except (OSError, ValueError, RuntimeError, PDBConstructionException) as exc:
+            task_event(args.report_events, name, "failed", reason=str(exc), infer_seconds=round(time.monotonic() - started, 3))
             print(f"infer: {name}: {exc}", file=sys.stderr)
     if succeeded == len(jobs):
         return 0

@@ -2,7 +2,7 @@
 
 给定两条蛋白质序列，`structppi` 可以生成或复用多序列比对（MSA），在本地 GPU 上预测复合物结构，并计算链间界面评分。一次运行使用一个结果目录，同一对链可以用多个模型和随机种子重复预测。
 
-[快速开始](#快速开始) · [升级](#更新已安装的包) · [模型与随机种子](#模型与参数) · [结果与日志](#结果与日志) · [分步运行](#分步运行) · [界面评分](#界面评分) · [常见问题](#常见问题)
+[快速开始](#快速开始) · [升级](#更新已安装的包) · [模型与随机种子](#模型与参数) · [结果与日志](#结果与日志) · [分步运行](#分步运行) · [可选的无序末端裁剪](#可选的无序末端裁剪) · [界面评分](#界面评分) · [常见问题](#常见问题)
 
 ## 快速开始
 
@@ -45,7 +45,17 @@ structppi doctor --model af2
 structppi run -q query.fa -t target.fa --model af2 --result-dir results/pair-ab
 ```
 
-`run` 依次执行 **MSA → 推理 → 评分**。缺少比对的序列会发送给 ColabFold，失败或超时的序列由 DeepFold plmMSA 重试。运行完成后，打开 `results/pair-ab/infer/af2/fold.cif` 查看结构，打开 `results/pair-ab/score/scores.csv` 查看评分。[MSA 服务与认证](#msa-服务与认证)
+`run` 依次执行 **MSA → 推理 → 评分**。缺少比对的序列会发送给 ColabFold，失败或超时的序列由 DeepFold plmMSA 重试。运行后先打开结果目录顶层的 `summary.tsv`。其中的 `af2.structure` 可直接定位代表结构，`tasks.tsv` 记录每个模型和种子的进度、错误及缓存复用情况。[MSA 服务与认证](#msa-服务与认证)
+
+### 先预览任务数量
+
+`run --dry-run` 读取 FASTA，按记录数计算 query × target 组合数，按序列内容统计唯一链数，再计算所选模型和种子的预测次数。预览只读取输入文件，可以省略结果目录。
+
+```bash
+structppi run -q queries.fa -t targets.fa --model af2 --model boltz-2 --seed 1 2 3 --dry-run
+```
+
+两份 FASTA 若分别有 2 和 3 条记录，预览会显示 6 个候选、36 次预测。实际执行的 `run` 每次接收一对链，支持一次运行多个模型和种子。
 
 ### 更新已安装的包
 
@@ -100,6 +110,8 @@ structppi run -q query.fa -t target.fa \
 ```text
 results/pair-ab/
 ├── inputs.json
+├── summary.tsv
+├── tasks.tsv
 ├── msa.log
 ├── infer.log
 ├── score.log
@@ -119,10 +131,16 @@ results/pair-ab/
 
 | 想查看什么 | 打开哪个文件 |
 | --- | --- |
+| 本次计划完成了几项，代表结构在哪里 | `summary.tsv` 按输入对汇总，包含计划数、完成数、失败数、失败原因，以及各模型的 ipSAE 中位数、范围、有效种子数和结构相对路径。 |
+| 哪个模型或种子失败，重跑时有没有使用缓存 | `tasks.tsv` 每个模型和种子一行，给出阶段、状态、原因、推理耗时、评分阈值和结构路径。`inference` 列取值为 `computed` 或 `reused`。 |
 | 两条链的 MSA 是否复用、由哪个服务生成 | `msa.log` |
 | 某次推理实际用的检查点、种子及参数 | `infer.log`。用脚本读取时，查看对应 `prediction.json` 的 `checkpoint` 和 `parameters` 字段。 |
 | 预测结构、逐残基或逐原子的置信度 | `fold.cif` 和 `fold_confidences.json`。后者包含 PAE 和模型提供的 pLDDT。 |
 | 不同模型和种子的界面评分 | `score/scores.csv` 每份预测一行。对应的评分子目录保存链对报告、逐残基报告和 PyMOL 脚本。 |
+
+**代表结构如何选择。** 每个模型单独汇总成功评分的种子，选择 ipSAE 最接近该模型中位数的结构。多个种子并列时取较小的种子编号。例如 `af2.n` 为有效种子数，`af2.seed` 和 `af2.structure` 指向代表预测。没有有效评分时，对应结构栏留空。
+
+两张顶层表反映最近一次 `run` 明确请求的模型和种子，运行时逐阶段刷新。要追加重复并查看完整摘要，在原命令中写上已有和新增的种子。结构、参数和比对匹配的任务会复用。单独运行 `score --result-dir` 会按新的阈值更新该计划的摘要，`score/scores.csv` 仍列出目录中所有可评分的历史预测。
 
 三个日志均在结果目录顶层，按 PLINK 风格记录生效选项、起止时间、耗时、状态和退出码。同目录重跑时追加日志。遇到 `SKIPPED`，先查前一步的日志。如果只是一部分预测失败，`run` 会为成功的预测打分，并返回非零退出码。解决报错后，以相同命令和目录重跑即可。[PLINK 日志说明](https://www.cog-genomics.org/plink/2.0/general_usage)
 
@@ -149,6 +167,53 @@ structppi infer -q inputs/query.fa -t inputs/target.fa --model af2 \
 两条链都需要在缓存中有对应的 `0.a3m`。项目会校验 A3M 的首条序列，索引缺失或过期时仍可按内容查找。要直接用两条查询序列推理，可单独指定输出目录，例如 `structppi infer -q query.fa -t target.fa --model af2 -o results/sequence-only/infer`。
 
 **调整评分阈值。** 在已有结果目录运行 `structppi score --result-dir results/pair-ab --pae-cutoff 8 --dist-cutoff 10` 即可重新打分。两项阈值的默认值均为 10 Å。`scores.csv` 汇总本次评分，详细报告按阈值分别保存。已有 Boltz 或兼容布局的预测可用 `structppi ipsae -i /path/to/predictions -o results/scores.csv` 评分。
+
+### 可选的无序末端裁剪
+
+默认使用两条全长序列运行 `msa → infer → score`。要研究去掉预测无序末端后的复合物，在 `run` 或 `infer --result-dir` 中显式加入 `--trim-disorder`。只有选用此功能时才需要安装 DISOPRED3 和 NCBI BLAST+。
+
+```bash
+structppi run -q query.fa -t target.fa --model af2 \
+  --trim-disorder --disopred-dir /path/to/disopred --result-dir results/pair-ab-trimmed
+```
+
+这个流程依次执行 **MSA → trim → 推理 → 评分**。缓存的 A3M 提供每个位置的进化信息。流程从比对中提取与查询残基对应的列，用 `psiblast -in_msa` 计算位置特异性评分矩阵（PSSM），再调用 DISOPRED3 的三个分类器和组合模型。默认取前 1024 条不同的有效对齐行（含查询）构建 profile，结构推理使用按保留区间裁剪的完整 A3M。这样可以省去本地 UniRef 数据库和第二次同源搜索。上游示例推荐 UniRef90，使用其他来源的比对可能改变预测边界。[DISOPRED3](https://github.com/psipred/disopred) · [上游 BLAST+ 流程](https://github.com/psipred/disopred/blob/d4eb64cd16500d09c3743e16b637feac1be8f8e3/BLAST%2B/run_disopred_plus.pl) · [NCBI 对外部 MSA 的说明](https://www.ncbi.nlm.nih.gov/books/NBK569852/)
+
+裁剪使用 DISOPRED3 逐残基给出的无序标记 `*`，从 N 端和 C 端移除连续的无序区。这里预测的是固有无序。内部无序区保留，以维持链的连续性。无序区也可能参与结合，可以把全长预测和裁剪预测放在两个结果目录中比较。缓存只有查询序列、整条链都被判为无序或预测器失败时，这次裁剪会报错并停止后续推理。
+
+| 输出 | 内容 |
+| --- | --- |
+| `trim.log` | 两条链分别使用的 profile 行数、保留区间及运行状态。 |
+| `trim/query/`、`trim/target/` | `disorder.diso` 给出全长序列每个残基的预测。`trimmed.fa` 和 `0.a3m` 是实际用于推理的链和比对。 |
+| `trim/trim.json` | 原始序列与 A3M 的摘要，各链的原始长度及从 1 开始、两端均包含的 `start`、`end`。裁剪后第 `i` 个残基对应原序列第 `start + i - 1` 个。 |
+| `infer/<模型目录>/prediction.json` | `trim.original_residues` 记录这份结构对应的原始区间。评分针对实际送入推理的残基。 |
+
+已有 MSA 时，可以先单独检查两条链的裁剪结果。下例复用全长预测的缓存。随后运行 `infer` 时传入相同参数和 `--trim-disorder`，即可使用已校验的裁剪结果。
+
+```bash
+export DISOPRED_HOME=/path/to/disopred
+structppi trim -q query.fa -t target.fa --msa-dir results/pair-ab/msa \
+  --result-dir results/pair-ab-trimmed
+structppi infer -q query.fa -t target.fa --model af2 --trim-disorder \
+  --msa-dir results/pair-ab/msa --result-dir results/pair-ab-trimmed
+```
+
+<details>
+<summary>安装可选依赖</summary>
+
+在激活的 Conda 环境中安装 BLAST+，并按上游许可获取 DISOPRED3 和它的近邻参考库 `dso_lib`。项目通过外部可执行文件调用 DISOPRED3。[上游安装说明和使用条款](https://github.com/psipred/disopred#readme)
+
+```bash
+conda install -c conda-forge -c bioconda blast
+git clone https://github.com/psipred/disopred.git
+export DISOPRED_HOME="$PWD/disopred"
+curl -fL https://bioinf.cs.ucl.ac.uk/downloads/DISOPRED/dso_lib.tar.gz -o dso_lib.tar.gz
+tar -xzf dso_lib.tar.gz -C "$DISOPRED_HOME"
+```
+
+若自带的 Linux 二进制与本机不兼容，可在刚克隆的 DISOPRED 目录按上游说明编译 `src/`。安装目录应包含 `bin/` 和 `data/`。近邻参考库位于其他目录时，设置 `DSO_LIB_PATH` 指向含 `.dso` 文件的目录。此适配器支持 14 至 9999 个残基的输入链。
+
+</details>
 
 ### MSA 服务与认证
 

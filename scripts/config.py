@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-__version__ = "0.3.0"
+__version__ = "0.5.0"
 PROJECT_URL = "https://github.com/huangyao110/structure_ppi"
 UPDATE_BRANCH = "main"
 
@@ -93,7 +93,11 @@ MODELS = {
 
 
 # Paths relative to --result-dir and filenames shared by writers and readers
-RESULT_DIRS = {"msa": "msa", "infer": "infer", "score": "score"}
+RESULT_DIRS = {"msa": "msa", "trim": "trim", "infer": "infer", "score": "score"}
+DISOPRED_HOME_ENV = "DISOPRED_HOME"
+DISOPRED_FPR = 5
+DISOPRED_PROFILE_ROWS = 1024
+TRIM_MANIFEST = "trim.json"
 STAGE_LOG_PATTERN = "{stage}.log"
 INPUTS_FILENAME = "inputs.json"
 LEGACY_MSA_INPUT = "query_target.fasta"
@@ -109,6 +113,8 @@ STRUCTURE_STEM = "fold"
 STRUCTURE_CIF = f"{STRUCTURE_STEM}.cif"
 CONFIDENCE_FILENAME = f"{STRUCTURE_STEM}_confidences.json"
 CONFIDENCE_SUMMARY_FILENAME = f"{STRUCTURE_STEM}_summary_confidences.json"
+SUMMARY_FILENAME = "summary.tsv"
+TASKS_FILENAME = "tasks.tsv"
 SCORES_FILENAME = "scores.csv"
 LEGACY_SCORES_FILENAME = "boltz_results_with_ipsae.csv"
 SCORE_REPORT_PATTERN = "{structure}_{pae}_{distance}"

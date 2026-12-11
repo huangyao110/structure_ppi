@@ -6,8 +6,6 @@ import re
 from pathlib import Path
 from typing import Dict, Iterable, List, Tuple
 
-import pandas as pd
-
 if __package__:
     from . import config
 else:
@@ -54,6 +52,20 @@ def setup_logging(level: int = logging.INFO) -> None:
         format="%(asctime)s - %(processName)s - %(levelname)s - %(message)s",
         force=True,
     )
+
+
+def protein_records(path: Path) -> list[tuple[str, str]]:
+    from Bio import SeqIO
+
+    records = []
+    for record in SeqIO.parse(path, "fasta"):
+        sequence = str(record.seq).upper()
+        if not re.fullmatch(r"[ACDEFGHIKLMNPQRSTVWYX]+", sequence):
+            raise ValueError(f"{path}: record {record.id!r} must contain an ungapped protein sequence (standard residues or X)")
+        records.append((record.id, sequence))
+    if not records:
+        raise ValueError(f"{path} does not contain any FASTA records")
+    return records
 
 
 def read_fasta(path: Path) -> Tuple[List[str], List[str]]:
@@ -165,6 +177,8 @@ def read_hash_dir_map(a3m_root: Path) -> Dict[str, Path]:
 
 
 def csv2fasta(csv_f, fasta_f):
+    import pandas as pd
+
     cf = pd.read_csv(csv_f, index_col=None)
     for _, row in cf.iterrows():
         with open(fasta_f, "a") as f:

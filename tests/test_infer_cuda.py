@@ -1,3 +1,4 @@
+import csv
 import json
 import os
 import shutil
@@ -74,6 +75,22 @@ def run_cli(workdir, *args, entrypoint=ENTRYPOINT):
         [sys.executable, "-B", str(entrypoint), *args], cwd=workdir,
         capture_output=True, text=True, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
     )
+
+
+def read_table(path):
+    with path.open(encoding="utf-8", newline="") as handle:
+        return list(csv.DictReader(handle, delimiter="\t"))
+
+
+def test_dry_run_counts_all_records_without_running_stages(tmp_path, msa_server):
+    (tmp_path / "q.fa").write_text(">q1\nA\n>q2\nV\n")
+    (tmp_path / "t.fa").write_text(">t1\nV\n>t2\nC\n>t3\nG\n")
+    args = ("run", "-q", "q.fa", "-t", "t.fa", "--model", "af2", "--model", "boltz-2",
+            "--seed", "1", "2", "3", "1", "--result-dir", "preview")
+    preview = run_cli(tmp_path, *args, "--dry-run")
+    assert preview.returncode == 0, preview.stderr
+    assert "6 pairs, 4 unique sequences, 2 model(s), 3 seed(s) per model, 36 predictions" in preview.stdout
+    assert not (tmp_path / "preview").exists() and not msa_server.submitted
 
 
 def make_inputs(path):
@@ -432,7 +449,7 @@ def test_run_uses_project_config_for_backend_and_output_layout(tmp_path, monkeyp
     scripts.mkdir(parents=True)
     entrypoint = checkout / "main.py"
     shutil.copyfile(ENTRYPOINT, entrypoint)
-    names = ("__init__", "config", "utils", "environment", "msa", "msa_cache", "msa_client", "workflow",
+    names = ("__init__", "config", "utils", "environment", "msa", "msa_cache", "msa_client", "workflow", "run_report",
              "infer_cuda", "calc_ipsae", "ipsae")
     for name in names:
         shutil.copyfile(ENTRYPOINT.parent / f"scripts/{name}.py", scripts / f"{name}.py")
@@ -602,6 +619,12 @@ def test_run_scores_partial_results_and_reuses_completed_predictions(tmp_path, m
     root = tmp_path / "resumable"
     scores_csv = root / "score/scores.csv"
     assert list(pd.read_csv(scores_csv, index_col=0).index) == ["af2"]
+    summary, = read_table(root / "summary.tsv")
+    assert (summary["planned"], summary["completed"], summary["failed"]) == ("2", "1", "1")
+    assert (summary["af2.structure"], summary["boltz-2.n"]) == ("infer/af2/fold.cif", "0")
+    tasks = {row["model"]: row for row in read_table(root / "tasks.tsv")}
+    assert tasks["af2"]["status"] == "ok" and tasks["boltz-2"]["stage"] == "infer"
+    assert "exit code 17" in tasks["boltz-2"]["reason"]
     initial_structure = root / "infer/af2/fold.cif"
     original_mtime = initial_structure.stat().st_mtime_ns
 
@@ -611,11 +634,14 @@ def test_run_scores_partial_results_and_reuses_completed_predictions(tmp_path, m
     assert "Reused af2" in second.stdout and "Running boltz-2" in second.stdout
     assert initial_structure.stat().st_mtime_ns == original_mtime
     assert set(pd.read_csv(scores_csv, index_col=0).index) == {"af2", "boltz-2"}
+    assert [row["inference"] for row in read_table(root / "tasks.tsv")] == ["reused", "computed"]
+    assert read_table(root / "summary.tsv")[0]["completed"] == "2"
 
     changed = run_cli(tmp_path, *args, "--weights-dir", "different-weights")
     assert changed.returncode == 1
     assert "without a matching completed prediction" in changed.stdout
     assert "[score] SKIPPED" in changed.stdout
+    assert read_table(root / "summary.tsv")[0]["completed"] == "0"
     assert initial_structure.stat().st_mtime_ns == original_mtime
 
 
@@ -644,10 +670,30 @@ def test_seed_replicates_share_msa_and_resume_independently(tmp_path, msa_server
         assert f"Inference parameters for {label} ({prediction['checkpoint']}): {json.dumps(prediction['parameters'])}" in log
         assert log.count(f"Running {label} with ") == 1
 
+    repeat = run_cli(tmp_path, "run", *args, "--seed", "1", "2")
+    assert repeat.returncode == 0 and "Running " not in repeat.stdout
+    assert msa_server.submitted == ["G"]
+    assert all(row["inference"] == "reused" for row in read_table(root / "tasks.tsv"))
+
     extend = run_cli(tmp_path, "infer", *args, "--seed", "2", "3")
     assert extend.returncode == 0, extend.stdout + extend.stderr
     assert "Reused af2_seed-2" in extend.stdout and "Running mol-1_seed-3" in extend.stdout
     assert len(list((root / "infer").glob("*/fold.cif"))) == 6
+
+    # A damaged historical record must not hide successful scores from the same run.
+    bad = root / "infer/af2_seed-1/fold_summary_confidences.json"
+    original = bad.read_bytes()
+    bad.write_text("{")
+    partial = run_cli(tmp_path, "score", "--result-dir", str(root))
+    assert partial.returncode == 1
+    report, = read_table(root / "summary.tsv")
+    assert (report["planned"], report["completed"], report["failed"]) == ("4", "3", "1")
+    assert (report["af2.n"], report["af2.seed"], report["mol-1.seed"]) == ("1", "2", "1")
+    assert "af2_seed-1 (score)" in report["errors"]
+    bad.write_bytes(original)
+    repaired = run_cli(tmp_path, "score", "--result-dir", str(root))
+    assert repaired.returncode == 0
+    assert read_table(root / "summary.tsv")[0]["completed"] == "4"
 
     manifest = root / "infer/af2_seed-2/prediction.json"
     changed = json.loads(manifest.read_text())
@@ -672,7 +718,7 @@ def test_run_collects_outputs_and_step_logs_in_one_directory(tmp_path, msa_serve
     make_runner(tmp_path / "cf-af2", FAKE_CUDA)
     run = run_cli(
         tmp_path, "run", "-q", "query.fa", "-t", "target.fa", "--model", "af2",
-        "--cuda-dir", ".", "-o", "case results",
+        "--cuda-dir", ".", "--disopred-dir", "unused-and-missing", "-o", "case results",
     )
     assert run.returncode == 0, run.stdout + run.stderr
     root = tmp_path / "case results"
@@ -701,6 +747,8 @@ def test_run_collects_outputs_and_step_logs_in_one_directory(tmp_path, msa_serve
     assert (root / "score/af2/fold_10_10.txt").is_file()
     scores = pd.read_csv(root / "score/scores.csv", index_col=0)
     assert scores.loc["af2", ["pae_cutoff", "dist_cutoff"]].tolist() == [10.5, 10.2]
+    task, = read_table(root / "tasks.tsv")
+    assert task["status"] == "ok" and float(task["pae_cutoff"]) == 10.5
 
     msa = run_cli(tmp_path, "msa", "-i", "query.fa", "--result-dir", "manual")
     assert msa.returncode == 0, msa.stdout + msa.stderr
@@ -724,6 +772,76 @@ def test_run_stops_on_failed_msa_and_records_skipped_steps(tmp_path, msa_server)
     assert not list((root / "msa").rglob("0.a3m"))
     log = (root / "msa.log").read_text()
     assert "Status: FAILED" in log and "HTTP 503" in log
+    task, = read_table(root / "tasks.tsv")
+    assert task["status"] == "failed" and task["stage"] == "msa" and task["reason"]
+    assert not read_table(root / "summary.tsv")[0]["af2.structure"]
     for stage in ("infer", "score"):
         assert "Status: SKIPPED" in (root / f"{stage}.log").read_text()
         assert not (root / stage).exists()
+
+
+def test_run_trims_both_chains_before_inference(tmp_path, monkeypatch):
+    from scripts.trim_disorder import DATA_FILES
+
+    root = tmp_path / "results"
+    disopred = tmp_path / "tools"
+    bins = disopred / "bin"
+    bins.mkdir(parents=True)
+    data = disopred / "data"
+    data.mkdir()
+    (disopred / "dso_lib").mkdir()
+    (disopred / "dso_lib/fixture.dso").touch()
+    for name in DATA_FILES:
+        (data / name).write_text("fixture")
+    monkeypatch.setenv("PATH", str(bins) + os.pathsep + os.environ["PATH"])
+    monkeypatch.delenv("DSO_LIB_PATH", raising=False)
+    monkeypatch.setenv("STRUCTPPI_ENV_DIR", str(tmp_path / "runtime"))
+    make_runner(bins / "psiblast", """import sys
+from pathlib import Path
+args = sys.argv
+assert Path(args[args.index("-in_msa")+1]).read_text().count(">") == 2
+assert args[args.index("-subject")+1] == "master.fa"
+Path("profile.chk").write_text('seq-data iupacaa "' + Path("master.fa").read_text().splitlines()[1] + '"')
+""")
+    read_master = 'from pathlib import Path\ns = Path("master.fa").read_text().splitlines()[1]\n'
+    make_runner(bins / "chkparse", read_master + 'assert "ncbistdaa" in Path("profile.chk").read_text()\nprint(len(s), s, sep="\\n")')
+    make_runner(bins / "disopred2", 'from pathlib import Path\nPath("chain.diso").touch()')
+    for name in ("diso_neu_net", "diso_neighb"):
+        make_runner(bins / name, 'print("fixture")')
+    make_runner(bins / "combine", read_master + 'for i, aa in enumerate(s, 1): print(i, aa, "." if aa == "G" else "*", 0.5)')
+    make_runner(tmp_path / "cf-af2", FAKE_CUDA + '''
+assert Path("A.a3m").read_text().splitlines()[-1] == "A"
+assert Path("B.a3m").read_text().splitlines()[-1] == "C"
+''')
+    for role, chain, hit in (("query", "AAAAAAAGAAAAAAA", "A"), ("target", "CCCCCCGCCCCCCCC", "C")):
+        path = root / "msa" / role / "0.a3m"
+        path.parent.mkdir(parents=True)
+        (tmp_path / f"{role}.fa").write_text(f">{role}\n{chain}\n")
+        path.write_text(f">{role}\n{chain}\n>hit\n{chain.replace('G', hit)}\n")
+    inputs = ("-q", "query.fa", "-t", "target.fa", "--model", "af2", "--cuda-dir", ".", "--result-dir", "results")
+    args = (*inputs, "--trim-disorder", "--disopred-dir", str(disopred))
+    run = run_cli(tmp_path, "run", *args)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "Status: OK" in (root / "trim.log").read_text()
+    assert (root / "score/scores.csv").is_file()
+    manifest = json.loads((root / "infer/af2/prediction.json").read_text())
+    assert manifest["trim"]["original_residues"] == {"query": [8, 8], "target": [7, 7]}
+    assert json.loads((root / "inputs.json").read_text()) == manifest["inputs"]
+    resumed = run_cli(tmp_path, "infer", *args)
+    assert resumed.returncode == 0 and "Reused af2" in resumed.stdout
+    assert "Reused DISOPRED3" in (root / "trim.log").read_text()
+    full = run_cli(tmp_path, "infer", *inputs, "--disopred-dir", str(tmp_path / "absent"))
+    assert full.returncode and "different trimming" in full.stdout
+    mapping = root / "trim/trim.json"
+    original_mapping = mapping.read_text()
+    edited = json.loads(original_mapping)
+    edited["chains"]["target"]["start"] = 1
+    mapping.write_text(json.dumps(edited))
+    stale = run_cli(tmp_path, "infer", *args)
+    assert stale.returncode and "Changed original residue range for target" in stale.stdout
+    mapping.write_text(original_mapping)
+    (root / "trim/query/trimmed.fa").write_text(">query\nA\n")
+    refused = run_cli(tmp_path, "run", *args)
+    assert refused.returncode and "Changed trim output" in refused.stdout
+    for stage in ("infer", "score"):
+        assert "Status: SKIPPED" in (root / f"{stage}.log").read_text()

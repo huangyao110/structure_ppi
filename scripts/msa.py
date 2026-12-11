@@ -1,7 +1,6 @@
 import argparse
 import logging
 import os
-import re
 import subprocess
 import sys
 import time
@@ -11,19 +10,17 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
-from Bio import SeqIO
-
 if __package__:
     from . import config
     from .msa_cache import a3m_query, find_cached_alignments, update_msa_index
     from .msa_client import server_urls
-    from .utils import build_hash_output_dir, md5_str, read_input_sequences, setup_logging
+    from .utils import build_hash_output_dir, md5_str, protein_records, read_input_sequences, setup_logging
     from .workflow import add_output_arguments, register_pair, result_directory, run_individual_stage
 else:
     import config
     from msa_cache import a3m_query, find_cached_alignments, update_msa_index
     from msa_client import server_urls
-    from utils import build_hash_output_dir, md5_str, read_input_sequences, setup_logging
+    from utils import build_hash_output_dir, md5_str, protein_records, read_input_sequences, setup_logging
     from workflow import add_output_arguments, register_pair, result_directory, run_individual_stage
 
 
@@ -205,19 +202,8 @@ def input_files(paths: list[Path]) -> list[Path]:
 
 
 def run_query_target_msa(query: Path, target: Path, output: Path, *, managed_root: Path | None = None, **options) -> None:
-    by_role = {}
-    for role, path in (("query", query), ("target", target)):
-        records = []
-        for record in SeqIO.parse(path, "fasta"):
-            sequence = str(record.seq).upper()
-            if not re.fullmatch(r"[ACDEFGHIKLMNPQRSTVWYX]+", sequence):
-                raise ValueError(f"{role} {path}: record {record.id!r} must be an ungapped protein sequence")
-            records.append((record.id, sequence))
-        if not records:
-            raise ValueError(f"{role} {path} does not contain any FASTA records")
-        by_role[role] = records
-
-    queries, targets = by_role["query"], by_role["target"]
+    queries, targets = protein_records(query), protein_records(target)
+    by_role = {"query": queries, "target": targets}
     if managed_root is not None and len(queries) == len(targets) == 1:
         register_pair(managed_root, (queries[0][1], targets[0][1]))
     alignments = ensure_alignments(queries + targets, output, strict=False, **options)

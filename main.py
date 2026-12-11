@@ -36,6 +36,11 @@ SUBCOMMANDS = {
         "help": f"调用远程 MSA 服务，从 FASTA/CSV 生成 {config.A3M_FILENAME}",
         "example": "python main.py msa -i query.fa target.fa --result-dir results/",
     },
+    "trim": {
+        "script": "scripts/trim_disorder.py",
+        "help": "用缓存的 A3M 和 DISOPRED3 预测无序残基，裁剪两条链的末端",
+        "example": "python main.py trim -q query.fa -t target.fa --result-dir results/",
+    },
     "rename-msa": {
         "script": "scripts/rename_msa_dirs_by_query_md5.py",
         "help": f"按 query 序列 MD5 重命名 MSA 目录，写出 {config.MSA_INDEX_FILENAME}",
