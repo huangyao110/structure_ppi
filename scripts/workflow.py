@@ -71,16 +71,23 @@ def trim_options(args: argparse.Namespace) -> list[str] | None:
 
 
 def pair_identity(chains: tuple[str, str]) -> dict[str, str]:
-    return {role: hashlib.sha256(sequence.encode("ascii")).hexdigest()
-            for role, sequence in zip(("query", "target"), chains)}
+    return complex_identity(chains)
+
+
+def complex_identity(chains: tuple[str, ...]) -> dict[str, str]:
+    roles = ("query", "target") if len(chains) == 2 else tuple(f"chain_{i}" for i in range(1, len(chains) + 1))
+    return {role: hashlib.sha256(seq.encode("ascii")).hexdigest() for role, seq in zip(roles, chains)}
 
 
 def register_pair(root: Path, chains: tuple[str, str]) -> None:
+    register_inputs(root, pair_identity(chains))
+
+
+def register_inputs(root: Path, current: dict[str, str]) -> None:
     manifest = managed_path(root, config.INPUTS_FILENAME)
-    current = pair_identity(chains)
     if manifest.exists():
         previous = json.loads(manifest.read_text(encoding="utf-8"))
-        if not isinstance(previous, dict) or current.keys() != previous.keys():
+        if not isinstance(previous, dict):
             raise ValueError(f"Invalid input record: {manifest}")
     else:
         legacy_fasta = managed_path(root, Path(config.RESULT_DIRS["msa"]) / config.LEGACY_MSA_INPUT)
@@ -97,6 +104,8 @@ def register_pair(root: Path, chains: tuple[str, str]) -> None:
         else:
             previous = current
 
+    if current.keys() != previous.keys():
+        raise ValueError(f"Input chain set changed in {root}. Use a new --result-dir.")
     changed = [role for role in current if current[role] != previous[role]]
     if changed:
         raise ValueError(f"Input changed in {root}: {', '.join(changed)}. Use a new --result-dir.")
@@ -134,8 +143,9 @@ def stage_arguments(stage: str, root: Path, args: list[str]) -> list[str]:
     if stage == "msa":
         return [*args, "--output", str(output), "--combined-log", "--managed-root", str(root)]
     if stage in ("trim", "infer"):
-        msa = managed_path(root, config.RESULT_DIRS["msa"])
-        return ["--msa-dir", str(msa), *args, "--output", str(output), "--managed-root", str(root)]
+        has_msa = any(option.partition("=")[0] in ("--msa-dir", "-a3m") for option in args)
+        msa = [] if has_msa else ["--msa-dir", str(managed_path(root, config.RESULT_DIRS["msa"]))]
+        return [*msa, *args, "--output", str(output), "--managed-root", str(root)]
     return [
         "--input", str(managed_path(root, config.RESULT_DIRS["infer"])), *args,
         "--output", str(managed_path(root, output / config.SCORES_FILENAME)), "--details-dir", str(output), "--strict",
@@ -144,7 +154,13 @@ def stage_arguments(stage: str, root: Path, args: list[str]) -> list[str]:
 
 def run_stage(stage: str, root: Path, args: list[str], skip_reason: str | None = None,
               report: RunReport | None = None) -> int:
-    log_path = managed_path(root, config.STAGE_LOG_PATTERN.format(stage=stage))
+    code, _ = run_logged_stage(stage, root, args, skip_reason=skip_reason, report=report)
+    return code
+
+
+def run_logged_stage(stage: str, root: Path, args: list[str], *, log_root: Path | None = None,
+                     skip_reason: str | None = None, report: RunReport | None = None) -> tuple[int, str]:
+    log_path = managed_path(log_root or root, config.STAGE_LOG_PATTERN.format(stage=stage))
     print(f"[{stage}] Logging to {log_path}", flush=True)
     with log_path.open("a", encoding="utf-8", buffering=1) as log:
         if log.tell():
@@ -206,12 +222,12 @@ def run_stage(stage: str, root: Path, args: list[str], skip_reason: str | None =
                 f"End time: {datetime.now().astimezone():%Y-%m-%d %H:%M:%S %z}",
                 file=log,
             )
+    if code and not reason:
+        reason = f"{stage} exited with code {code} ({log_path.name})"
     if report and skip_reason is None:
-        if code and not reason:
-            reason = f"{stage} exited with code {code} ({log_path.name})"
         report.finish(stage, code, reason, scored_rows)
     print(f"[{stage}] {status}", flush=True)
-    return code
+    return code, reason
 
 
 def run_inference(root: Path, args: list[str], trim: list[str] | None, skip_reason: str | None = None,

@@ -2,7 +2,7 @@
 
 给定两条蛋白质序列，`structppi` 可以生成或复用多序列比对（MSA），在本地 GPU 上预测复合物结构，并计算链间界面评分。一次运行使用一个结果目录，同一对链可以用多个模型和随机种子重复预测。
 
-[快速开始](#快速开始) · [升级](#更新已安装的包) · [模型与随机种子](#模型与参数) · [结果与日志](#结果与日志) · [分步运行](#分步运行) · [可选的无序末端裁剪](#可选的无序末端裁剪) · [界面评分](#界面评分) · [常见问题](#常见问题)
+[快速开始](#快速开始) · [升级](#更新已安装的包) · [模型与随机种子](#模型与参数) · [结果与日志](#结果与日志) · [分步运行](#分步运行) · [DockQ 基准比较](#dockq-基准比较) · [可选的无序末端裁剪](#可选的无序末端裁剪) · [界面评分](#界面评分) · [常见问题](#常见问题)
 
 ## 快速开始
 
@@ -59,12 +59,19 @@ structppi run -q queries.fa -t targets.fa --model af2 --model boltz-2 --seed 1 2
 
 ### 更新已安装的包
 
-从 **0.2.0** 起，可在安装 structppi 的环境中直接更新到 GitHub `main` 的最新提交。**0.3.0** 加入了多随机种子推理和模型参数日志。
+在安装 structppi 的 Conda 环境中运行 `structppi update`，会把当前环境里的软件包升级到 GitHub `main` 的最新提交。升级后用 `structppi --version` 查看安装版本。
 
 ```bash
 conda activate structppi
 structppi update
 structppi --version
+```
+
+**从 0.5.0 升级并使用基准比较。** 先执行上面的 `structppi update`。看到 0.7.0 或更高版本后，在推荐的 Python 3.12 环境中运行以下命令安装基准比较依赖。后续用同一条命令即可一起更新软件包和这些依赖。
+
+```bash
+structppi update --with-bench
+structppi bench --help
 ```
 
 如果旧版提示「未知子命令: update」，先通过 pip 完成首次升级。此后即可使用 `structppi update`。
@@ -73,7 +80,7 @@ structppi --version
 python -m pip install --upgrade "git+https://github.com/huangyao110/structure_ppi.git@main"
 ```
 
-直接运行仓库中 `python main.py` 的用户，可在仓库目录执行 `git pull --ff-only origin main` 更新源码。
+`python main.py update` 也会升级当前 Python 环境中的软件包，随后可直接用 `structppi` 运行新版。若继续通过本地源码 `python main.py` 运行，请在克隆目录执行 `git pull --ff-only origin main` 同步源码。
 
 ## 模型与参数
 
@@ -242,6 +249,40 @@ structppi msa -i query.fa target.fa --msa-server https://msa.example.org/api/msa
 ```
 
 </details>
+
+## DockQ 基准比较
+
+`bench` 批量预测目录中的复合物，并用已知结构检验预测结果。每个参考文件是一个复合物，程序自动读取第一个坐标模型中的全部蛋白链，保留链的顺序和拷贝数。每个模型、每个种子对这份复合物预测一次。推理只使用序列和 MSA。随后 DockQ 将整份预测与参考结构对齐，为参考中有接触的每个链界面分别评分，并给出整个复合物的 GlobalDockQ。[DockQ](https://github.com/wallnerlab/DockQ)
+
+在仓库目录安装基准比较依赖。推荐使用前文的 Python 3.12 环境。
+
+```bash
+python -m pip install '.[bench]'
+
+# 批量预测目录中的所有参考复合物，默认使用 AF2
+structppi bench -i cifs/ -o results/bench
+
+# 同一目录可混放 .pdb、.cif 和 .mmcif。每个参考结构都运行两个模型、两个种子
+structppi bench -i cifs/ -o results/bench-set \
+  --model af2 --model boltz-2 --seed 11 22
+
+# 单个多链文件也可直接运行。4INS 的 A、B、C、D 链一起预测
+structppi bench -i 4INS.pdb --model boltz-2 -o results/bench-4ins
+```
+
+目录模式读取一级目录内的结构文件，扩展名忽略大小写。每个文件可以有不同的链名和链数。同一条序列在整批数据中共用一份 MSA。序列优先取自 mmCIF 聚合物记录或 PDB 的 `SEQRES`，缺少记录时使用有坐标的残基。若要评估生物学组装，请直接提供该组装的坐标文件。只想单独预测某个子复合物时，可加 `--chains A B`。仅含一条蛋白链的文件会在结果表中标出原因。[4INS 参考结构](https://www.rcsb.org/structure/4INS)
+
+程序按模型和种子组织推理任务。支持 `--batch` 的 CUDA 后端一次加载权重，连续折叠多个复合物，默认每批最多 16 个，可用 `--batch-size N` 调整。当前的 AF2 后端自动逐份执行。原生批次退出失败时，程序会逐份重试并记录各自的结果。[ColabFold-CUDA 批量推理说明](https://github.com/sokrypton/colabfold-cuda/blob/d136a12e8f5b71f02815318601f29fe069fb5177/af3/README.md#many-folds)
+
+| 结果目录中的文件 | 用途 |
+| --- | --- |
+| `bench.tsv` | 每个复合物、模型、种子一行。`DockQ` 是该复合物所有参考界面的平均分（0–1），`n_interfaces` 是参与评分的界面数。`prediction` 给出整份预测的路径，`inference` 显示原生批处理、逐份运行或缓存复用。 |
+| `bench_interfaces.tsv` | 每个参考界面一行，含原文件链名、匹配的模型链名、该界面的 DockQ、原生接触恢复比例 `fnat`、界面 `iRMSD` 和配体链 `LRMSD`（Å）。同一份预测的各界面使用同一个整复合物链映射。 |
+| `bench_summary.tsv` | 按模型和种子报告成功数及平均 DockQ。`n_common` 和 `mean_DockQ_common` 仅使用所有模型和种子都成功评分的参考文件，便于直接比较。 |
+| `msa/`、`cases/<参考文件名>/` | 整批共享的 A3M，以及每个复合物的输入序列、用于评分的 `native.cif` 和模型预测。多链序列保存在 `chains.fa`，双链输入沿用 `query.fa` 和 `target.fa`。 |
+| `bench.log`、`msa.log`、`infer.log`、`dockq.log` | 总进度以及各执行阶段的参数和输出。失败条目的 `stage` 与 `reason` 可在 `bench.tsv` 查看，其他参考会继续运行。 |
+
+已有比对可用 `--msa-dir /path/to/msa` 导入，缺少的序列按常规 MSA 流程补齐。重跑同一命令会复用匹配的 MSA 和推理结果，并用本次参考重新评分。若已有独立安装的 DockQ 2，可用 `--dockq-bin /path/to/DockQ` 指定。Python 3.13 及以上运行主项目时，请在单独的 Python 3.12 环境安装 `DockQ==2.1.3`，并通过该参数指定可执行文件。[DockQ 安装依赖](https://pypi.org/project/dockq/2.1.3/)
 
 ## 界面评分
 

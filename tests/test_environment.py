@@ -11,13 +11,16 @@ from scripts import environment
 from main import run_subcommand
 
 
-@pytest.mark.parametrize("installed, extra, expected_options", [
-    (["old", "latest", "latest"], False, [["--upgrade"]]),
-    (["old", "old", "latest"], False, [["--upgrade"], ["--force-reinstall", "--no-deps"]]),
-    (["latest"], False, []),
-    (["latest", "latest", "latest"], True, [["--upgrade"]]),
+@pytest.mark.parametrize("installed, flags, package, expected_options", [
+    (["old", "latest", "latest"], [], "structppi", [["--upgrade"]]),
+    (["old", "old", "latest"], [], "structppi", [["--upgrade"], ["--force-reinstall", "--no-deps"]]),
+    (["latest"], [], "structppi", []),
+    (["latest", "latest", "latest"], ["--with-esm-python"], "structppi[esm-python]", [["--upgrade"]]),
+    (["latest", "latest", "latest"], ["--with-bench"], "structppi[bench]", [["--upgrade"]]),
+    (["old", "latest", "latest"], ["--with-esm-python", "--with-bench"],
+     "structppi[bench,esm-python]", [["--upgrade"]]),
 ])
-def test_update_installs_remote_commit_in_current_python(monkeypatch, installed, extra, expected_options):
+def test_update_installs_remote_commit_in_current_python(monkeypatch, installed, flags, package, expected_options):
     commit = "a" * 40
     states = iter(installed)
     repo = f"{environment.config.PROJECT_URL}.git"
@@ -39,8 +42,7 @@ def test_update_installs_remote_commit_in_current_python(monkeypatch, installed,
     monkeypatch.setattr(environment.metadata, "version", lambda name: "0.2.0")
     monkeypatch.setattr(environment, "install_command", calls.append)
     monkeypatch.setattr(environment, "apply_runtime", lambda cmd: pytest.fail("update switched environments"))
-    assert run_subcommand("update", ["--with-esm-python"] if extra else []) == 0
-    package = "structppi[esm-python]" if extra else "structppi"
+    assert run_subcommand("update", flags) == 0
     assert calls == [
         [sys.executable, "-m", "pip", "install", *options, f"{package} @ git+{repo}@{commit}"]
         for options in expected_options

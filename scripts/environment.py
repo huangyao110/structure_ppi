@@ -157,18 +157,23 @@ def installed_commit() -> str | None:
     return json.loads(record or "{}").get("vcs_info", {}).get("commit_id")
 
 
-def update_package(with_esm_python: bool) -> None:
+def update_package(with_esm_python: bool, with_bench: bool = False) -> None:
     repo = f"{config.PROJECT_URL}.git"
     ref = f"refs/heads/{config.UPDATE_BRANCH}"
     result = subprocess.check_output(["git", "ls-remote", "--exit-code", repo, ref], text=True, timeout=60)
     commit, branch = result.split()
     if branch != ref or not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError(f"Unexpected Git revision for {ref}")
-    if installed_commit() == commit and not with_esm_python:
+    extras = []
+    if with_bench:
+        extras.append("bench")
+    if with_esm_python:
+        extras.append("esm-python")
+    if installed_commit() == commit and not extras:
         print(f"structppi is up to date ({commit[:12]})")
         return
 
-    package = "structppi[esm-python]" if with_esm_python else "structppi"
+    package = f"structppi[{','.join(extras)}]" if extras else "structppi"
     source = f"{package} @ git+{repo}@{commit}"
     pip = [sys.executable, "-m", "pip", "install"]
     install_command([*pip, "--upgrade", source])
@@ -178,6 +183,8 @@ def update_package(with_esm_python: bool) -> None:
     if installed_commit() != commit:
         raise RuntimeError(f"Could not verify the installed commit. Expected {commit}")
     print(f"Updated structppi to {metadata.version('structppi')} ({commit[:12]})")
+    if with_bench and sys.version_info >= (3, 13):
+        print("在 Python 3.13 及以上版本中，运行 bench 时请用 --dockq-bin 指定独立环境中的 DockQ 2。")
 
 
 def locate_conda() -> Path:
@@ -625,9 +632,10 @@ def main(argv: list[str] | None = None) -> int:
         parser = argparse.ArgumentParser(prog=f"{Path(sys.argv[0]).name} update",
                                          description="从 GitHub main 分支更新当前 Python 环境中的 structppi")
         parser.add_argument("--with-esm-python", action="store_true", help="同时安装独立 Python ESMFold2 的可选依赖")
+        parser.add_argument("--with-bench", action="store_true", help="安装 bench 可选依赖，Python 3.11/3.12 包含 DockQ")
         options = parser.parse_args(args)
         try:
-            update_package(options.with_esm_python)
+            update_package(options.with_esm_python, with_bench=options.with_bench)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             parser.exit(1, f"update: {exc}\n")
         return 0

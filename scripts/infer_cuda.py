@@ -64,65 +64,93 @@ def complete_prediction(result: Path) -> bool:
     return not result.is_symlink() and all(path.is_file() and path.stat().st_size > 0 for path in files)
 
 
-def run_model(
-    model: str,
-    binary: Path,
-    chains: tuple[str, str],
-    alignments: list[Path],
-    target: Path,
-    weights_dir: Path,
-    prediction_info: dict,
-    resume: bool,
-) -> Path:
+def prediction_metadata(model, binary, inputs, alignment_digests, weights_dir, seed):
     spec = config.MODELS[model]
+    return {
+        "model": model, "parameters": {**spec.inference_defaults, "seed": seed}, "inputs": inputs,
+        "alignments": alignment_digests, "checkpoint": spec.checkpoint, "binary": str(binary),
+        "binary_mtime_ns": binary.stat().st_mtime_ns, "weights_dir": str(weights_dir),
+    }
+
+
+def reuse_prediction(target: Path, prediction_info: dict, resume: bool) -> bool:
     if target.exists() or target.is_symlink():
         info_file = target / config.PREDICTION_FILENAME
         if resume and complete_prediction(target) and info_file.is_file():
             previous = json.loads(info_file.read_text(encoding="utf-8"))
             if previous == prediction_info:
                 print(f"Reused {target.name}: {target}", flush=True)
-                return target
+                return True
             if "parameters" not in previous:
                 raise FileExistsError(f"Legacy prediction has no recorded parameters: {target}. "
                                       "Use --seed N for a separate prediction or choose a new --result-dir.")
         raise FileExistsError(f"Model output already exists without a matching completed prediction: {target}. "
                               "Use a new --result-dir for this model.")
+    return False
+
+
+def model_command(model, binary, weights_dir, parameters):
+    spec = config.MODELS[model]
+    options = parameters.copy()
+    if spec.binary == "cf-af3":
+        # The fold's seed is separate from the featuriser's conformer seed.
+        options["seeds"] = options.pop("seed")
+    return [str(binary), f"--model={spec.checkpoint}", f"--weights-dir={weights_dir}",
+            *(f"--{key}={value}" for key, value in options.items())]
+
+
+def publish_prediction(result: Path, target: Path, prediction_info: dict) -> None:
+    spec = config.MODELS[prediction_info["model"]]
+    structure_name = f"{config.STRUCTURE_STEM}.{spec.output_format}"
+    for filename in (structure_name, *CONFIDENCE_NAMES):
+        path = result / filename
+        if not path.is_file() or path.stat().st_size == 0:
+            raise RuntimeError(f"CUDA runner did not write {filename}")
+    if spec.output_format == "pdb":
+        structure = PDBParser(PERMISSIVE=False, QUIET=True).get_structure(config.STRUCTURE_STEM, result / structure_name)
+        if not any(structure.get_atoms()):
+            raise RuntimeError("CUDA runner wrote a PDB without atoms")
+        writer = MMCIFIO()
+        writer.set_structure(structure)
+        writer.save(str(result / config.STRUCTURE_CIF))
+    (result / config.PREDICTION_FILENAME).write_text(json.dumps(prediction_info, indent=2) + "\n", encoding="utf-8")
+    result.rename(target)
+
+
+def run_model(
+    model: str,
+    binary: Path,
+    chains: tuple[str, ...],
+    alignments: list[Path],
+    target: Path,
+    weights_dir: Path,
+    prediction_info: dict,
+    resume: bool,
+    log=None,
+) -> Path:
+    spec = config.MODELS[model]
+    if reuse_prediction(target, prediction_info, resume):
+        return target
 
     with TemporaryDirectory(prefix=config.PREDICTION_WORK_PREFIX, dir=target.parent) as temp:
         result = Path(temp) / "result"
         result.mkdir()
         structure_name = f"{config.STRUCTURE_STEM}.{spec.output_format}"
-        options = prediction_info["parameters"].copy()
-        if spec.binary == "cf-af3":
-            # Select the fold's seed without changing the featuriser's separate conformer seed.
-            options["seeds"] = options.pop("seed")
-        command = [
-            str(binary), f"--model={spec.checkpoint}", f"--weights-dir={weights_dir}",
-            *(f"--{key}={value}" for key, value in options.items()),
-            f"--sequence={':'.join(chains)}", f"--out=result/{structure_name}",
-        ]
+        command = model_command(model, binary, weights_dir, prediction_info["parameters"])
+        command.extend([f"--sequence={':'.join(chains)}", f"--out=result/{structure_name}"])
         if alignments:
-            for name, alignment in zip(("A.a3m", "B.a3m"), alignments):
+            if len(alignments) != len(chains):
+                raise ValueError("Expected one alignment for each chain")
+            names = ["A.a3m", "B.a3m"] if len(chains) == 2 else [f"chain{i}.a3m" for i in range(1, len(chains) + 1)]
+            for name, alignment in zip(names, alignments):
                 shutil.copyfile(alignment, Path(temp) / name)
-            command.append("--a3m=A.a3m,B.a3m")
+            command.append("--a3m=" + ",".join(names))
         print(f"Running {target.name} with {binary} ({spec.version})", flush=True)
         print(f"Configured weights source: {spec.source}", flush=True)
-        completed = subprocess.run(command, cwd=temp)
+        completed = subprocess.run(command, cwd=temp, stdout=log, stderr=subprocess.STDOUT if log else None)
         if completed.returncode != 0:
             raise RuntimeError(f"CUDA runner exit code {completed.returncode}")
-        for filename in (structure_name, *CONFIDENCE_NAMES):
-            path = result / filename
-            if not path.is_file() or path.stat().st_size == 0:
-                raise RuntimeError(f"CUDA runner did not write {filename}")
-        if spec.output_format == "pdb":
-            structure = PDBParser(PERMISSIVE=False, QUIET=True).get_structure(config.STRUCTURE_STEM, result / structure_name)
-            if not any(structure.get_atoms()):
-                raise RuntimeError("CUDA runner wrote a PDB without atoms")
-            writer = MMCIFIO()
-            writer.set_structure(structure)
-            writer.save(str(result / config.STRUCTURE_CIF))
-        (result / config.PREDICTION_FILENAME).write_text(json.dumps(prediction_info, indent=2) + "\n", encoding="utf-8")
-        result.rename(target)
+        publish_prediction(result, target, prediction_info)
         print(f"Saved {target}", flush=True)
         return target
 
@@ -205,16 +233,7 @@ def main() -> int:
         print(f"Weights directory: {weights_dir}", flush=True)
         try:
             binary = find_binary(spec.binary, args.cuda_dir)
-            info = {
-                "model": model,
-                "parameters": parameters,
-                "inputs": pair,
-                "alignments": alignment_digests,
-                "checkpoint": spec.checkpoint,
-                "binary": str(binary),
-                "binary_mtime_ns": binary.stat().st_mtime_ns,
-                "weights_dir": str(weights_dir),
-            }
+            info = prediction_metadata(model, binary, pair, alignment_digests, weights_dir, seed)
             if trim_record is not None:
                 info["trim"] = trim_record
             target = output / name

@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-__version__ = "0.5.0"
+__version__ = "0.7.0"
 PROJECT_URL = "https://github.com/huangyao110/structure_ppi"
 UPDATE_BRANCH = "main"
 
@@ -94,6 +94,16 @@ MODELS = {
 
 # Paths relative to --result-dir and filenames shared by writers and readers
 RESULT_DIRS = {"msa": "msa", "trim": "trim", "infer": "infer", "score": "score"}
+BENCH_DEFAULT_MODEL = "af2"
+BENCH_BATCH_SIZE = 16
+BENCH_STRUCTURE_SUFFIXES = (".cif", ".mmcif", ".pdb")
+BENCH_CASES_DIR = "cases"
+BENCH_NATIVE_FILENAME = "native.cif"
+BENCH_FASTA_FILENAME = "sequences.fa"
+BENCH_CHAINS_FASTA = "chains.fa"
+BENCH_RESULTS_FILENAME = "bench.tsv"
+BENCH_SUMMARY_FILENAME = "bench_summary.tsv"
+BENCH_INTERFACES_FILENAME = "bench_interfaces.tsv"
 DISOPRED_HOME_ENV = "DISOPRED_HOME"
 DISOPRED_FPR = 5
 DISOPRED_PROFILE_ROWS = 1024

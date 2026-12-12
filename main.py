@@ -31,6 +31,11 @@ SUBCOMMANDS = {
         "help": "在同一个结果目录依次运行 MSA、推理和评分",
         "example": "python main.py run -q query.fa -t target.fa --model af2 -o results/",
     },
+    "bench": {
+        "script": "scripts/bench.py",
+        "help": "从每个 PDB/mmCIF 自动读取蛋白质复合物，批量预测结构并计算 DockQ",
+        "example": "python main.py bench -i references/ --model af2 -o results/bench",
+    },
     "msa": {
         "script": "scripts/msa.py",
         "help": f"调用远程 MSA 服务，从 FASTA/CSV 生成 {config.A3M_FILENAME}",
