@@ -91,8 +91,10 @@ class RunReport:
 
     def inference_event(self, payload):
         event = json.loads(payload)
-        self.rows[event.pop("job")].update(event)
+        row = self.rows[event.pop("job")]
+        row.update(event)
         write_table(self.root / config.TASKS_FILENAME, FIELDS, self.rows.values())
+        return row
 
     def finish(self, stage, code, reason, scores=None):
         for row in self.rows.values():

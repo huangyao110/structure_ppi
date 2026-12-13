@@ -28,14 +28,17 @@
 # All output files will be in same path/folder as cif or pdb file
 
 import sys, os, math
+from pathlib import Path
 import json
 import numpy as np
 np.set_printoptions(threshold=np.inf)  # for printing out full numpy arrays for debugging
 
 if __package__:
     from . import config
+    from .utils import score_sidecars
 else:
     import config
+    from utils import score_sidecars
 
 
 # Input and output files and parameters
@@ -65,28 +68,28 @@ dist_cutoff =      float(sys.argv[4])
 pae_string = f"{int(pae_cutoff):02d}" if pae_cutoff.is_integer() else str(pae_cutoff)
 dist_string = f"{int(dist_cutoff):02d}" if dist_cutoff.is_integer() else str(dist_cutoff)
 
-if ".pdb" in pdb_path and pae_file_path.endswith(".json"):
+if pdb_path.endswith(".pdb") and pae_file_path.endswith(".json"):
     pdb_stem=pdb_path.replace(".pdb","")
     af2 =    True
     af3 =    False
     boltz =  False
     cif =    False
 
-elif ".cif" in pdb_path and pae_file_path.endswith(".json"):
+elif pdb_path.endswith(".cif") and pae_file_path.endswith(".json"):
     pdb_stem=pdb_path.replace(".cif","")
     af2 =    False
     af3 =    True
     boltz =  False
     cif =    True
 
-elif ".cif" in pdb_path and pae_file_path.endswith(".npz"):  # Boltz1/2 in cif format
+elif pdb_path.endswith(".cif") and pae_file_path.endswith(".npz"):  # Boltz1/2 in cif format
     pdb_stem=pdb_path.replace(".cif","")
     af2 =    False
     af3 =    False
     boltz  = True
     cif =    True
 
-elif ".pdb" in pdb_path and pae_file_path.endswith(".npz"):  # Boltz1/2 in pdb format
+elif pdb_path.endswith(".pdb") and pae_file_path.endswith(".npz"):  # Boltz1/2 in pdb format
     pdb_stem=pdb_path.replace(".pdb","")
     af2 =    False
     af3 =    False
@@ -112,9 +115,9 @@ OUT2 =             open(file2_path,'w')
 
 
 # Define the ptm and d0 functions
-def ptm_func(x,d0):
-    return 1.0/(1+(x/d0)**2.0)
-ptm_func_vec=np.vectorize(ptm_func)  # vector version
+def ptm_func_vec(x, d0):
+    # np.vectorize invoked Python once per element. Keep double precision for NPZ input too.
+    return 1.0 / (1.0 + np.square(np.asarray(x, dtype=np.float64) / d0))
 
 # Define the d0 functions for numbers and arrays; minimum value = 1.0; from Yang and Skolnick, PROTEINS: Structure, Function, and Bioinformatics 57:702–710 (2004)
 def calc_d0(L,pair_type):
@@ -431,8 +434,7 @@ for chain1 in unique_chains:
         else:
             chain_pair_type[chain1][chain2]='protein'
 
-# Calculate distance matrix using NumPy broadcasting
-distances = np.sqrt(((coordinates[:, np.newaxis, :] - coordinates[np.newaxis, :, :])**2).sum(axis=2))
+plddt_file_path, summary_file_path = score_sidecars(Path(pae_file_path))
 
 # Load AF2, AF3, or BOLTZ data and extract plddt and pae_matrix (and ptm_matrix if available)
 if af2:
@@ -473,8 +475,7 @@ if boltz:
     # plddt_AURKA_TPX2_model_0.npz
 
 
-    plddt_file_path=pae_file_path.replace("pae","plddt")
-    if os.path.exists(plddt_file_path):
+    if plddt_file_path is not None and plddt_file_path.is_file():
         data_plddt = np.load(plddt_file_path)
 
         raw_plddt = data_plddt['plddt']
@@ -499,26 +500,17 @@ if boltz:
         print("Boltz PAE file does not exist: ", pae_file_path)
         sys.exit()
 
-    summary_file_path=pae_file_path.replace("pae","confidence")
-    summary_file_path=summary_file_path.replace(".npz",".json")
     iptm_boltz=   {chain1: {chain2: 0     for chain2 in unique_chains if chain1 != chain2} for chain1 in unique_chains}
-    if os.path.exists(summary_file_path):
+    if summary_file_path is not None and summary_file_path.is_file():
         with open(summary_file_path, 'r') as file:
             data_summary = json.load(file)
 
-            if 'pair_chains_iptm' in data_summary:
-                boltz_chain_pair_iptm_data=data_summary['pair_chains_iptm']
-            else:
-                # Boltz missing key fallback
-                print(f"Warning: 'pair_chains_iptm' key not found in {summary_file_path}. ipTM scores will be 0.")
-                boltz_chain_pair_iptm_data = {}
-
-            
-            boltz_chain_pair_iptm_data=data_summary['pair_chains_iptm']
+            boltz_chain_pair_iptm_data = data_summary.get('pair_chains_iptm') or {}
             for nchain1, chain1 in enumerate(unique_chains):
                 for nchain2, chain2 in enumerate(unique_chains):
-                    if chain1 == chain2: continue
-                    iptm_boltz[chain1][chain2]=boltz_chain_pair_iptm_data[str(nchain1)][str(nchain2)]
+                    if chain1 != chain2:
+                        row = boltz_chain_pair_iptm_data.get(str(nchain1), {})
+                        iptm_boltz[chain1][chain2] = row.get(str(nchain2), 0)
     else:
         print("Boltz summary file does not exist: ", summary_file_path)
 
@@ -570,13 +562,6 @@ if af3:
     # Get iptm matrix from AF3 summary_confidences file
     iptm_af3 = {chain1: {chain2: np.nan for chain2 in unique_chains if chain1 != chain2} for chain1 in unique_chains}
 
-    summary_file_path = None
-    pae_dir, pae_name = os.path.split(pae_file_path)
-    if "confidences" in pae_name:
-        summary_file_path = os.path.join(pae_dir, pae_name.replace("confidences", "summary_confidences"))
-    elif "full_data" in pae_name:
-        summary_file_path = os.path.join(pae_dir, pae_name.replace("full_data", "summary_confidences"))
-
     if summary_file_path is not None and os.path.exists(summary_file_path):
         with open(summary_file_path,'r') as file:
             data_summary=json.load(file)
@@ -591,6 +576,10 @@ if af3:
     else:
         print("AF3 summary file does not exist: ", summary_file_path)
 
+
+# Release the decoded JSON (including unused contact probabilities) before allocating pair blocks.
+if af2 or af3:
+    del data
 
 # Compute chain-pair-specific interchain PTM and PAE, count valid pairs, and count unique residues
 # First, create dictionaries of appropriate size: top keys are chain1 and chain2 where chain1 != chain2
@@ -665,173 +654,82 @@ LIS     = init_chainpairdict_zeros(unique_chains)
 cLIS = init_chainpairdict_zeros(unique_chains)
 reactifptm = init_chainpairdict_zeros(unique_chains)
 
-# pDockQ
-pDockQ_cutoff=8.0
-
-for chain1 in unique_chains:
-    for chain2 in unique_chains:
-        if chain1 == chain2:    continue
-        npairs=0
-        for i in range(numres):
-            if chains[i] != chain1:   continue
-            valid_pairs = (chains==chain2) & (distances[i] <= pDockQ_cutoff)
-            npairs += np.sum(valid_pairs)
-            if valid_pairs.any():
-                pDockQ_unique_residues[chain1][chain2].add(i)
-                chain2residues=np.where(valid_pairs)[0]
-
-                for residue in chain2residues:
-                    pDockQ_unique_residues[chain1][chain2].add(residue)
-
-        if npairs>0:
-            nres=len(list(pDockQ_unique_residues[chain1][chain2]))
-            mean_plddt= cb_plddt[ list(pDockQ_unique_residues[chain1][chain2])].mean()
-            x=mean_plddt*math.log10(npairs)
-            pDockQ[chain1][chain2]= 0.724 / (1 + math.exp(-0.052*(x-152.611)))+0.018
-        else:
-            mean_plddt=0.0
-            x=0.0
-            pDockQ[chain1][chain2]=0.0
-            nres=0
-
-# pDockQ2
-
-for chain1 in unique_chains:
-    for chain2 in unique_chains:
-        if chain1 == chain2:
-            continue
-        npairs=0
-        sum=0.0
-        for i in range(numres):
-            if chains[i] != chain1:
-                continue
-            valid_pairs = (chains==chain2) & (distances[i] <= pDockQ_cutoff)
-            if valid_pairs.any():
-                npairs += np.sum(valid_pairs)
-                pae_list=pae_matrix[i][valid_pairs]
-                pae_list_ptm=ptm_func_vec(pae_list,10.0)
-                sum += pae_list_ptm.sum()
-
-        if npairs>0:
-            nres=len(list(pDockQ_unique_residues[chain1][chain2]))
-            mean_plddt= cb_plddt[ list(pDockQ_unique_residues[chain1][chain2])].mean()
-            mean_ptm = sum/npairs
-            x=mean_plddt*mean_ptm
-            pDockQ2[chain1][chain2]= 1.31 / (1 + math.exp(-0.075*(x-84.733)))+0.005
-        else:
-            mean_plddt=0.0
-            x=0.0
-            nres=0
-            pDockQ2[chain1][chain2]=0.0
-
-# Local confidence and contact-based scores. iLIS uses the mean of both directions
-# for LIS and cLIS. ReactifpTM uses the strongest contact-weighted alignment row.
+# Work on one ordered interchain block at a time. Keep the original global
+# indices for the residue reports, including non-contiguous chain positions.
+indices = {chain: np.flatnonzero(chains == chain) for chain in unique_chains}
+resnums = np.array([res["resnum"] for res in residues])
 react_d0 = 1.24 * (max(numres, 19) - 15) ** (1.0 / 3) - 1.8
-
-for chain1 in unique_chains:
-    for chain2 in unique_chains:
-        if chain1==chain2: continue
-
-        pair = np.ix_(chains == chain1, chains == chain2)
-        local_pae = pae_matrix[pair]
-        confident = local_pae <= 12
-        if confident.any():
-            LIS[chain1][chain2] = (1 - local_pae[confident] / 12).mean()
-        if chain_pair_type[chain1][chain2] != 'protein':
-            cLIS[chain1][chain2] = reactifptm[chain1][chain2] = np.nan
-            continue
-
-        local_distance = distances[pair]
-        confident_contacts = confident & (local_distance <= 8)
-        if confident_contacts.any():
-            cLIS[chain1][chain2] = (1 - local_pae[confident_contacts] / 12).mean()
-
-        contacts = local_distance < 8
-        row_counts = contacts.sum(axis=1)
-        active_rows = row_counts > 0
-        if active_rows.any():
-            row_scores = np.sum(ptm_func_vec(local_pae, react_d0), axis=1, where=contacts)
-            reactifptm[chain1][chain2] = (row_scores[active_rows] / row_counts[active_rows]).max()
-
-
-
-# calculate ipTM/ipSAE with and without PAE cutoff
-
-for chain1 in unique_chains:
-    for chain2 in unique_chains:
-        if chain1 == chain2:
-            continue
-
-        n0chn[chain1][chain2]=np.sum( chains==chain1) + np.sum(chains==chain2) # total number of residues in chain1 and chain2
-        d0chn[chain1][chain2]=calc_d0(n0chn[chain1][chain2], chain_pair_type[chain1][chain2])
-        ptm_matrix_d0chn=np.zeros((numres,numres))
-        ptm_matrix_d0chn=ptm_func_vec(pae_matrix,d0chn[chain1][chain2])
-
-        valid_pairs_iptm = (chains == chain2)
-        valid_pairs_matrix = np.outer(chains == chain1, chains == chain2) & (pae_matrix < pae_cutoff)
-
-        for i in range(numres):
-
-
-            if chains[i] != chain1:
-                continue
-
-            valid_pairs_ipsae = valid_pairs_matrix[i]  # row for residue i of chain1
-            iptm_d0chn_byres[chain1][chain2][i] =  ptm_matrix_d0chn[i, valid_pairs_iptm].mean() if valid_pairs_iptm.any() else 0.0
-            ipsae_d0chn_byres[chain1][chain2][i] = ptm_matrix_d0chn[i, valid_pairs_ipsae].mean() if valid_pairs_ipsae.any() else 0.0
-
-            # Track unique residues contributing to the IPSAE for chain1,chain2
-            valid_pair_counts[chain1][chain2] += np.sum(valid_pairs_ipsae)
-            if valid_pairs_ipsae.any():
-                iresnum=residues[i]['resnum']
-                unique_residues_chain1[chain1][chain2].add(iresnum)
-                for j in np.where(valid_pairs_ipsae)[0]:
-                    jresnum=residues[j]['resnum']
-                    unique_residues_chain2[chain1][chain2].add(jresnum)
-
-            # Track unique residues contributing to iptm in interface
-            valid_pairs = (chains == chain2) & (pae_matrix[i] < pae_cutoff) & (distances[i] < dist_cutoff)
-            dist_valid_pair_counts[chain1][chain2] += np.sum(valid_pairs)
-
-            # Track unique residues contributing to the IPTM
-            if valid_pairs.any():
-                iresnum=residues[i]['resnum']
-                dist_unique_residues_chain1[chain1][chain2].add(iresnum)
-                for j in np.where(valid_pairs)[0]:
-                    jresnum=residues[j]['resnum']
-                    dist_unique_residues_chain2[chain1][chain2].add(jresnum)
-
 OUT2.write("i   AlignChn ScoredChain  AlignResNum  AlignResType  AlignRespLDDT      n0chn  n0dom  n0res    d0chn     d0dom     d0res   ipTM_pae  ipSAE_d0chn ipSAE_d0dom    ipSAE \n")
 for chain1 in unique_chains:
     for chain2 in unique_chains:
         if chain1 == chain2:
             continue
-        residues_1 = len(unique_residues_chain1[chain1][chain2])
-        residues_2 = len(unique_residues_chain2[chain1][chain2])
-        n0dom[chain1][chain2] = residues_1+residues_2
-        d0dom[chain1][chain2] = calc_d0(n0dom[chain1][chain2], chain_pair_type[chain1][chain2])
+        rows, cols = indices[chain1], indices[chain2]
+        pair_type = chain_pair_type[chain1][chain2]
+        local_pae = pae_matrix[np.ix_(rows, cols)]
+        local_distance = np.sqrt(((coordinates[rows, None] - coordinates[cols]) ** 2).sum(axis=2))
 
-        ptm_matrix_d0dom = np.zeros((numres,numres))
-        ptm_matrix_d0dom = ptm_func_vec(pae_matrix,d0dom[chain1][chain2])
+        # pDockQ and pDockQ2 share their inclusive contact mask.
+        contacts = local_distance <= 8
+        npairs = int(contacts.sum())
+        if npairs:
+            interface = pDockQ_unique_residues[chain1][chain2]
+            for k in np.flatnonzero(contacts.any(axis=1)):
+                interface.add(int(rows[k]))
+                interface.update(cols[contacts[k]])
+            mean_plddt = cb_plddt[list(interface)].mean()
+            x = mean_plddt * math.log10(npairs)
+            pDockQ[chain1][chain2] = 0.724 / (1 + math.exp(-0.052 * (x - 152.611))) + 0.018
+            mean_ptm = ptm_func_vec(local_pae[contacts], 10.0).mean()
+            x = mean_plddt * mean_ptm
+            pDockQ2[chain1][chain2] = 1.31 / (1 + math.exp(-0.075 * (x - 84.733))) + 0.005
 
-        valid_pairs_matrix = np.outer(chains == chain1, chains == chain2) & (pae_matrix < pae_cutoff)
+        confident = local_pae <= 12
+        if confident.any():
+            LIS[chain1][chain2] = (1 - local_pae[confident] / 12).mean()
+        if pair_type != 'protein':
+            cLIS[chain1][chain2] = reactifptm[chain1][chain2] = np.nan
+        else:
+            confident_contacts = confident & contacts
+            if confident_contacts.any():
+                cLIS[chain1][chain2] = (1 - local_pae[confident_contacts] / 12).mean()
+            # ReactifpTM uses a strict cutoff, unlike cLIS.
+            close = local_distance < 8
+            counts = close.sum(axis=1)
+            active = counts > 0
+            if active.any():
+                scores = np.sum(ptm_func_vec(local_pae, react_d0), axis=1, where=close)
+                reactifptm[chain1][chain2] = (scores[active] / counts[active]).max()
 
-        # Assuming valid_pairs_matrix is already defined
-        n0res_byres_all = np.sum(valid_pairs_matrix, axis=1)
-        d0res_byres_all = calc_d0_array(n0res_byres_all, chain_pair_type[chain1][chain2])
+        valid = local_pae < pae_cutoff
+        nearby = valid & (local_distance < dist_cutoff)
+        valid_pair_counts[chain1][chain2] = valid.sum()
+        dist_valid_pair_counts[chain1][chain2] = nearby.sum()
+        for mask, left, right in (
+            (valid, unique_residues_chain1, unique_residues_chain2),
+            (nearby, dist_unique_residues_chain1, dist_unique_residues_chain2),
+        ):
+            left[chain1][chain2].update(resnums[rows[mask.any(axis=1)]].tolist())
+            right[chain1][chain2].update(resnums[cols[mask.any(axis=0)]].tolist())
 
-        n0res_byres[chain1][chain2] = n0res_byres_all
-        d0res_byres[chain1][chain2] = d0res_byres_all
+        n0chn[chain1][chain2] = len(rows) + len(cols)
+        n0dom[chain1][chain2] = len(unique_residues_chain1[chain1][chain2]) + len(unique_residues_chain2[chain1][chain2])
+        d0chn[chain1][chain2] = calc_d0(n0chn[chain1][chain2], pair_type)
+        d0dom[chain1][chain2] = calc_d0(n0dom[chain1][chain2], pair_type)
+        counts = np.zeros(numres, dtype=int)
+        counts[rows] = valid.sum(axis=1)
+        n0res_byres[chain1][chain2] = counts
+        d0res_byres[chain1][chain2] = calc_d0_array(counts, pair_type)
 
-        for i in range(numres):
-            if chains[i] != chain1:
-                continue
-            valid_pairs = valid_pairs_matrix[i]
-            ipsae_d0dom_byres[chain1][chain2][i] = ptm_matrix_d0dom[i, valid_pairs].mean() if valid_pairs.any() else 0.0
-
-            ptm_row_d0res=np.zeros((numres))
-            ptm_row_d0res=ptm_func_vec(pae_matrix[i], d0res_byres[chain1][chain2][i])
-            ipsae_d0res_byres[chain1][chain2][i] = ptm_row_d0res[valid_pairs].mean() if valid_pairs.any() else 0.0
+        # Select before averaging to preserve row order and zero scores for empty sets.
+        for k, i in enumerate(rows):
+            chain_scores = ptm_func_vec(local_pae[k], d0chn[chain1][chain2])
+            iptm_d0chn_byres[chain1][chain2][i] = chain_scores.mean()
+            if counts[i]:
+                selected = local_pae[k, valid[k]]
+                ipsae_d0chn_byres[chain1][chain2][i] = chain_scores[valid[k]].mean()
+                ipsae_d0dom_byres[chain1][chain2][i] = ptm_func_vec(selected, d0dom[chain1][chain2]).mean()
+                ipsae_d0res_byres[chain1][chain2][i] = ptm_func_vec(selected, d0res_byres[chain1][chain2][i]).mean()
 
             outstring = f'{i+1:<4d}    ' + (
                 f'{chain1:4}      '

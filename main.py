@@ -1,4 +1,5 @@
 import argparse
+import importlib
 import subprocess
 import sys
 from pathlib import Path
@@ -135,6 +136,9 @@ def run_subcommand(sub_cmd: str, script_args: list[str]) -> int:
     except (OSError, ValueError) as exc:
         print(f"Environment could not be activated: {exc}. Run `python main.py doctor`.", file=sys.stderr)
         return 1
+    if sub_cmd in {"run", "bench", "score", "ipsae", "msa", "infer"}:
+        package = f"{__package__}.scripts" if __package__ else "scripts"
+        return importlib.import_module(f"{package}.{script_path.stem}").main(script_args)
     cmd = [sys.executable, str(script_path), *script_args]
     completed = subprocess.run(cmd)
     return completed.returncode

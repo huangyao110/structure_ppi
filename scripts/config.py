@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-__version__ = "0.7.0"
+__version__ = "0.7.1"
 PROJECT_URL = "https://github.com/huangyao110/structure_ppi"
 UPDATE_BRANCH = "main"
 
@@ -96,6 +96,8 @@ MODELS = {
 RESULT_DIRS = {"msa": "msa", "trim": "trim", "infer": "infer", "score": "score"}
 BENCH_DEFAULT_MODEL = "af2"
 BENCH_BATCH_SIZE = 16
+SEED_BATCH_SIZE = 8
+SCORE_WORKERS = 4
 BENCH_STRUCTURE_SUFFIXES = (".cif", ".mmcif", ".pdb")
 BENCH_CASES_DIR = "cases"
 BENCH_NATIVE_FILENAME = "native.cif"

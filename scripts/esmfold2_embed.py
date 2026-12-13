@@ -13,6 +13,7 @@ from pathlib import Path
 try:
     from . import config
     from .esmfold2_common import (
+        cache_hit, file_stamp, record_cache, request_key,
         import_esm,
         make_builder,
         iter_pairs,
@@ -25,6 +26,7 @@ except ImportError:
         sys.path.insert(0, str(_here))
     import config
     from esmfold2_common import (
+        cache_hit, file_stamp, record_cache, request_key,
         import_esm,
         make_builder,
         iter_pairs,
@@ -50,34 +52,38 @@ def run_embed(
     max_msa_sequences: int,
     overwrite: bool,
 ) -> int:
-    import torch
-
-    api = import_esm()
-    ESMFold2Model = api["ESMFold2Model"]
-
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-
-    # Load the trunk first, move to device, then load ESMC from a local dir so
-    # the run stays offline (config.esmc_id would otherwise pull 24 GB from HF).
-    logger.info("Loading ESMFold2 trunk from %s", model_path)
-    model = ESMFold2Model.from_pretrained(model_path, load_esmc=False)
-    model = model.to(device).eval()
-    esmc_src = esmc_path or model.config.esmc_id
-    logger.info("Loading ESMC (%s) precision=%s", esmc_src, esmc_precision)
-    model.load_esmc(esmc_src, precision=esmc_precision)
-    builder = make_builder(api, ccd_cache or model_path)
-
-    specs = list(iter_pairs(query_file, target_file, a3m_dir, use_msa))
-    logger.info("Embedding %d complexes -> %s", len(specs), output_dir)
-
-    done = 0
-    for spec in specs:
+    model = None
+    total = done = 0
+    for spec in iter_pairs(query_file, target_file, a3m_dir, use_msa):
+        total += 1
         cache_path = output_dir / f"{spec.name}{config.EMBED_CACHE_SUFFIX}"
-        if cache_path.exists() and not overwrite:
-            logger.info("skip (cached): %s", spec.name)
-            done += 1
+        marker = cache_path.with_suffix(cache_path.suffix + ".cache-key")
+        try:
+            key = request_key(model=model_path, esmc=esmc_path, ccd=ccd_cache, precision=esmc_precision,
+                              seed=seed, max_msa=max_msa_sequences, query=spec.query_seq, target=spec.target_seq,
+                              msa=[(p.resolve(), file_stamp(p)) if p else None
+                                   for p in (spec.query_msa, spec.target_msa)])
+            if not overwrite and cache_hit(marker, key, [cache_path]):
+                logger.info("skip (cached): %s", spec.name)
+                done += 1
+                continue
+        except (OSError, ValueError, KeyError) as exc:
+            logger.error("FAILED %s: %s", spec.name, exc)
             continue
+        if model is None:
+            import torch
+
+            api = import_esm()
+            logger.info("Loading ESMFold2 trunk from %s", model_path)
+            model = api["ESMFold2Model"].from_pretrained(model_path, load_esmc=False).to(device).eval()
+            esmc_src = esmc_path or model.config.esmc_id
+            logger.info("Loading ESMC (%s) precision=%s", esmc_src, esmc_precision)
+            model.load_esmc(esmc_src, precision=esmc_precision)
+            builder = make_builder(api, ccd_cache or model_path)
+        features = chain_infos = lm_hidden_states = None
+        failed = False
         try:
             spi = build_spi(spec, api, max_msa_sequences=max_msa_sequences)
             features, chain_infos = builder.prepare_input(
@@ -98,13 +104,19 @@ def run_embed(
                 chain_infos=chain_infos,
                 spec=spec,
             )
+            record_cache(marker, key, [cache_path])
             done += 1
             logger.info("embedded %s (L=%d)", spec.name, lm_hidden_states.shape[1])
         except Exception as exc:  # keep going across the batch
+            failed = True
             logger.error("FAILED %s: %s", spec.name, exc)
+        finally:
+            del features, chain_infos, lm_hidden_states
+        if failed and torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
-    logger.info("Stage 1 complete: %d/%d complexes cached", done, len(specs))
-    return 0
+    logger.info("Stage 1 complete: %d/%d complexes cached", done, total)
+    return int(done != total)
 
 
 def main() -> int:

@@ -53,19 +53,36 @@ def add_seed_argument(parser: argparse.ArgumentParser) -> None:
                         help="One or more random seeds per model (repeatable). Default: each model's configured seed")
 
 
+def positive_int(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return number
+
+
+def add_score_workers(parser):
+    parser.add_argument("--score-workers", type=positive_int, default=config.SCORE_WORKERS, metavar="N",
+                        help="Maximum concurrent scoring processes (default: %(default)s)")
+
+
+def add_seed_batch_size(parser):
+    parser.add_argument("--seed-batch-size", type=positive_int, default=config.SEED_BATCH_SIZE, metavar="N",
+                        help="Maximum seeds per supported CUDA call, 1 disables grouping (default: %(default)s)")
+
+
 def add_trim_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--trim-disorder", action="store_true",
                         help="Use DISOPRED3 and the cached MSAs to trim disordered termini before inference")
     parser.add_argument("--disopred-dir", type=Path, help="DISOPRED installation used with --trim-disorder")
 
 
-def trim_options(args: argparse.Namespace) -> list[str] | None:
+def trim_options(args: argparse.Namespace, *, use_local_msa=False) -> list[str] | None:
     if not args.trim_disorder:
         return None
     options = ["-q", str(args.query.expanduser().resolve()), "-t", str(args.target.expanduser().resolve())]
     if args.disopred_dir:
         options.extend(["--disopred-dir", str(args.disopred_dir)])
-    if getattr(args, "msa_dir", None):
+    if not use_local_msa and getattr(args, "msa_dir", None):
         options.extend(["--msa-dir", str(args.msa_dir)])
     return options
 
@@ -153,13 +170,14 @@ def stage_arguments(stage: str, root: Path, args: list[str]) -> list[str]:
 
 
 def run_stage(stage: str, root: Path, args: list[str], skip_reason: str | None = None,
-              report: RunReport | None = None) -> int:
-    code, _ = run_logged_stage(stage, root, args, skip_reason=skip_reason, report=report)
+              report: RunReport | None = None, *, scoring=None) -> int:
+    code, _ = run_logged_stage(stage, root, args, skip_reason=skip_reason, report=report, scoring=scoring)
     return code
 
 
 def run_logged_stage(stage: str, root: Path, args: list[str], *, log_root: Path | None = None,
-                     skip_reason: str | None = None, report: RunReport | None = None) -> tuple[int, str]:
+                     skip_reason: str | None = None, report: RunReport | None = None,
+                     scoring=None, on_msa=None) -> tuple[int, str]:
     log_path = managed_path(log_root or root, config.STAGE_LOG_PATTERN.format(stage=stage))
     print(f"[{stage}] Logging to {log_path}", flush=True)
     with log_path.open("a", encoding="utf-8", buffering=1) as log:
@@ -175,7 +193,7 @@ def run_logged_stage(stage: str, root: Path, args: list[str], *, log_root: Path 
             report.begin(stage)
         try:
             options = stage_arguments(stage, root, args)
-            if report and stage in ("score", "infer"):
+            if (report and stage in ("score", "infer")) or on_msa:
                 options.append("--report-events")
             print(f"Options in effect:\n  {shlex.join(options)}\nWorking directory: {Path.cwd()}\n", file=log, flush=True)
             if skip_reason is not None:
@@ -183,22 +201,40 @@ def run_logged_stage(stage: str, root: Path, args: list[str], *, log_root: Path 
                 status = "SKIPPED"
                 code = 0
             else:
-                command = [sys.executable, "-u", str(SCRIPT_DIR / STAGE_SCRIPTS[stage]), *options]
-                with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                      text=True, errors="replace") as process:
-                    for line in process.stdout:
-                        if report and line.startswith(EVENT_PREFIX):
-                            if stage == "infer":
-                                report.inference_event(line[len(EVENT_PREFIX):])
-                            elif stage == "score":
-                                scored_rows = json.loads(line[len(EVENT_PREFIX):])["scores"]
-                            continue
-                        log.write(line)
-                        if line.startswith(f"{stage}:"):
-                            reason = line.strip()
-                        if line.startswith((f"{stage}:", "Running ", "Reused ", "Wrote ")):
-                            print(line, end="", flush=True)
-                    returncode = process.wait()
+                def receive(line):
+                    nonlocal scored_rows, reason
+                    if line.startswith(EVENT_PREFIX) and (report or on_msa):
+                        payload = line[len(EVENT_PREFIX):]
+                        if stage == "infer":
+                            row = report.inference_event(payload)
+                            if scoring and row["status"] == "ready":
+                                scoring.submit(root / config.RESULT_DIRS["infer"] / row["job"])
+                        elif stage == "score":
+                            scored_rows = json.loads(payload)["scores"]
+                        elif on_msa:
+                            on_msa(json.loads(payload)["alignments"])
+                        return
+                    print(line, file=log)
+                    if line.startswith(f"{stage}:"):
+                        reason = line.strip()
+                    if line.startswith((f"{stage}:", "Running ", "Reused ", "Wrote ")):
+                        print(line, flush=True)
+
+                if stage == "score":
+                    if __package__:
+                        from .calc_ipsae import main as score_main
+                    else:
+                        from calc_ipsae import main as score_main
+                    if scoring:
+                        print(f"Submitted during inference: {len(scoring.pending)}. Elapsed time covers finalization.", file=log)
+                    returncode = score_main(options, pool=scoring, emit=receive)
+                else:
+                    command = [sys.executable, "-u", str(SCRIPT_DIR / STAGE_SCRIPTS[stage]), *options]
+                    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                          text=True, errors="replace") as process:
+                        for line in process.stdout:
+                            receive(line.rstrip("\n"))
+                        returncode = process.wait()
                 code = returncode if returncode >= 0 else 128 - returncode
                 if stage == "score" and report and code == 0 and scored_rows is None:
                     reason = "score: Missing completion record from the scoring process"
@@ -231,13 +267,13 @@ def run_logged_stage(stage: str, root: Path, args: list[str], *, log_root: Path 
 
 
 def run_inference(root: Path, args: list[str], trim: list[str] | None, skip_reason: str | None = None,
-                  report: RunReport | None = None) -> int:
+                  report: RunReport | None = None, *, scoring=None) -> int:
     if trim is not None:
         code = run_stage("trim", root, trim, skip_reason, report)
         if code:
             run_stage("infer", root, args, f"The trim step exited with code {code}.")
             return code
-    return run_stage("infer", root, args, skip_reason, report)
+    return run_stage("infer", root, args, skip_reason, report, scoring=scoring)
 
 
 def run_individual_stage(stage: str, args: list[str], trim: list[str] | None = None) -> int:
@@ -257,10 +293,12 @@ def run_individual_stage(stage: str, args: list[str], trim: list[str] | None = N
         parser.exit(1, f"{stage}: {exc}\n")
 
 
-def main() -> int:
+def main(argv=None) -> int:
     if __package__:
+        from .calc_ipsae import ScorePool
         from .utils import protein_records
     else:
+        from calc_ipsae import ScorePool
         from utils import protein_records
 
     parser = argparse.ArgumentParser(prog="main.py run", description=__doc__)
@@ -270,15 +308,18 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true", help="Count input records, unique sequences, candidate pairs and prediction jobs")
     parser.add_argument("--model", choices=(*config.MODELS, "all"), action="append", required=True)
     add_seed_argument(parser)
+    add_seed_batch_size(parser)
+    add_score_workers(parser)
     add_trim_arguments(parser)
     parser.add_argument("--cuda-dir", type=Path, help="Directory with the built colabfold-cuda executables")
     parser.add_argument("--weights-dir", type=Path, help="Override the colabfold-cuda weights cache")
+    parser.add_argument("--msa-dir", type=Path, help="Read existing alignments from this shared MSA directory")
     parser.add_argument("--msa-server", help="Use only this MSA server (default: ColabFold, then DeepFold plmMSA)")
     parser.add_argument("--msa-cpu", type=int, default=config.MSA_WORKERS, help="Concurrent MSA jobs (default: %(default)s)")
     parser.add_argument("--msa-timeout", type=int, default=config.MSA_TIMEOUT, help="MSA timeout per sequence per server in seconds (default: %(default)s)")
     parser.add_argument("--pae-cutoff", type=nonnegative_float, default=config.SCORE_PAE_CUTOFF, help="ipSAE PAE cutoff (default: %(default)s)")
     parser.add_argument("--dist-cutoff", type=nonnegative_float, default=config.SCORE_DISTANCE_CUTOFF, help="ipSAE distance cutoff (default: %(default)s)")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.result_dir is None and not args.dry_run:
         parser.error("--result-dir is required to run the workflow")
     if args.msa_cpu < 1 or args.msa_timeout < 1:
@@ -303,10 +344,12 @@ def main() -> int:
             report = RunReport.start(root, queries[0][0], targets[0][0], args.trim_disorder, jobs)
             inputs = ["--query", str(query), "--target", str(target)]
             msa = [*inputs, "--cpu", str(args.msa_cpu), "--timeout", str(args.msa_timeout)]
+            if args.msa_dir is not None:
+                msa.extend(["--msa-dir", str(args.msa_dir.expanduser().resolve())])
             if args.msa_server is not None:
                 msa.extend(["--msa-server", args.msa_server])
-            infer = [*inputs, "--report-partial"]
-            trim = trim_options(args)
+            infer = [*inputs, "--report-partial", "--seed-batch-size", str(args.seed_batch_size)]
+            trim = trim_options(args, use_local_msa=True)
             if trim is not None:
                 infer.append("--trim-disorder")
             for model in args.model:
@@ -316,7 +359,8 @@ def main() -> int:
             for flag, path in (("--cuda-dir", args.cuda_dir), ("--weights-dir", args.weights_dir)):
                 if path is not None:
                     infer.extend([flag, str(path.expanduser().resolve())])
-            score = ["--pae-cutoff", str(args.pae_cutoff), "--dist-cutoff", str(args.dist_cutoff)]
+            score = ["--pae-cutoff", str(args.pae_cutoff), "--dist-cutoff", str(args.dist_cutoff),
+                     "--score-workers", str(args.score_workers)]
 
             msa_code = run_stage("msa", root, msa, report=report)
             if msa_code:
@@ -326,10 +370,13 @@ def main() -> int:
                 report.announce()
                 return msa_code
 
-            infer_code = run_inference(root, infer, trim, report=report)
-            can_score = infer_code in (0, PARTIAL_INFERENCE)
-            score_code = run_stage("score", root, score, skip_reason=None if can_score else
-                                   f"The infer step exited with code {infer_code} without results to score.", report=report)
+            details = managed_path(root, config.RESULT_DIRS["score"])
+            with ScorePool(args.score_workers, args.pae_cutoff, args.dist_cutoff, details) as scoring:
+                infer_code = run_inference(root, infer, trim, report=report, scoring=scoring)
+                can_score = infer_code in (0, PARTIAL_INFERENCE)
+                score_code = run_stage("score", root, score, skip_reason=None if can_score else
+                                       f"The infer step exited with code {infer_code} without results to score.",
+                                       report=report, scoring=scoring)
             report.announce()
             if infer_code == PARTIAL_INFERENCE:
                 return 1

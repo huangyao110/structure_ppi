@@ -5,14 +5,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Iterable, Iterator
 
-from Bio import SeqIO
-
 if __package__:
     from . import config
-    from .utils import build_hash_output_dir, md5_str, read_hash_dir_map, write_hash_dir_map
+    from .utils import build_hash_output_dir, fasta_entries, md5_str, read_hash_dir_map, write_hash_dir_map
 else:
     import config
-    from utils import build_hash_output_dir, md5_str, read_hash_dir_map, write_hash_dir_map
+    from utils import build_hash_output_dir, fasta_entries, md5_str, read_hash_dir_map, write_hash_dir_map
 
 
 def a3m_query(path: Path) -> str | None:
@@ -20,18 +18,10 @@ def a3m_query(path: Path) -> str | None:
         if not path.is_file():
             return None
         with path.open() as handle:
-            while True:
-                start = handle.tell()
-                line = handle.readline()
-                if line.startswith(">"):
-                    handle.seek(start)
-                    break
-                if not line or (line.strip() and not line.startswith("#")):
-                    return None
-            record = next(SeqIO.parse(handle, "fasta"), None)
+            _, query = next(fasta_entries(handle, a3m=True), ("", ""))
     except (OSError, ValueError):
         return None
-    return str(record.seq) if record is not None and record.seq else None
+    return query if query and query.isascii() else None
 
 
 def alignment_files(root: Path) -> Iterator[Path]:
@@ -42,11 +32,13 @@ def alignment_files(root: Path) -> Iterator[Path]:
 
 
 def find_cached_alignments(root: Path, sequences: Iterable[str], depth: int = config.MSA_HASH_DEPTH) -> dict[str, Path]:
-    by_hash = read_hash_dir_map(root)
+    digests = {sequence: md5_str(sequence) for sequence in dict.fromkeys(sequences)}
+    if not digests:
+        return {}
+    by_hash = read_hash_dir_map(root, set(digests.values()))
     alignments = {}
     missing: dict[str, list[str]] = {}
-    for sequence in dict.fromkeys(sequences):
-        digest = md5_str(sequence)
+    for sequence, digest in digests.items():
         canonical = build_hash_output_dir(root, digest, depth)
         for folder in dict.fromkeys((by_hash.get(digest, canonical), canonical)):
             path = folder / config.A3M_FILENAME
@@ -70,8 +62,11 @@ def find_cached_alignments(root: Path, sequences: Iterable[str], depth: int = co
 
 def update_msa_index(root: Path, alignments: dict[str, Path]) -> None:
     root = root.resolve()
+    additions = {md5_str(sequence): path.parent.resolve() for sequence, path in alignments.items()}
+    if read_hash_dir_map(root, set(additions)) == additions:
+        return
     by_hash = read_hash_dir_map(root)
-    by_hash.update((md5_str(sequence), path.parent.resolve()) for sequence, path in alignments.items())
+    by_hash.update(additions)
     rows = [(digest, os.path.relpath(folder, root)) for digest, folder in by_hash.items()]
     with TemporaryDirectory(prefix=".msa-index-", dir=root) as temporary:
         index = Path(temporary) / config.MSA_INDEX_FILENAME

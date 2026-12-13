@@ -7,14 +7,14 @@ import json
 import sys
 try:
     from . import config
-    from .msa_cache import alignment_files
+    from .msa_cache import a3m_query, alignment_files
     from .utils import md5_str, read_hash_dir_map
 except ImportError:
     current_dir = Path(__file__).resolve().parent
     if str(current_dir) not in sys.path:
         sys.path.insert(0, str(current_dir))
     import config
-    from msa_cache import alignment_files
+    from msa_cache import a3m_query, alignment_files
     from utils import md5_str, read_hash_dir_map
 
 logger = logging.getLogger(__name__)
@@ -62,10 +62,10 @@ def collect_a3m_mappings(a3m_root: Path) -> Dict[str, Path]:
         if msa_dir.resolve() in known_dirs:
             continue
         try:
-            records = list(SeqIO.parse(a3m_file, "fasta"))
-            if not records:
+            query = a3m_query(a3m_file)
+            if not query:
                 continue
-            seq_hash = md5_str(str(records[0].seq))
+            seq_hash = md5_str(query)
             if seq_hash in a3m_map:
                 continue
             a3m_map[seq_hash] = msa_dir

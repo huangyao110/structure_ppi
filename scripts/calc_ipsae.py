@@ -3,23 +3,23 @@ import json
 import math
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from tqdm import tqdm
-import pandas as pd
-from pandas.errors import EmptyDataError
 
 if __package__:
     from . import config
-    from .utils import file_sha256
+    from .utils import file_sha256, score_sidecars, scoring_environment
     from .run_report import EVENT_PREFIX
-    from .workflow import add_output_arguments, nonnegative_float, run_individual_stage
+    from .workflow import add_output_arguments, add_score_workers, nonnegative_float, run_individual_stage
 else:
     import config
-    from utils import file_sha256
+    from utils import file_sha256, score_sidecars, scoring_environment
     from run_report import EVENT_PREFIX
-    from workflow import add_output_arguments, nonnegative_float, run_individual_stage
+    from workflow import add_output_arguments, add_score_workers, nonnegative_float, run_individual_stage
 
 ipsae_path = Path(__file__).resolve().parent / "ipsae.py"
 SCORE_COLUMNS = {
@@ -76,10 +76,15 @@ def read_json(file: Path):
 
 
 def read_ipsae(file: Path):
-    # The final Model field can contain an unquoted path with spaces.
-    rows = pd.read_csv(file, sep=r"\s+", skiprows=1, usecols=["Type", *SCORE_COLUMNS], index_col=False)
-    pair = rows.loc[rows["Type"] == "max", list(SCORE_COLUMNS)].iloc[0]
-    return pair.rename(index=SCORE_COLUMNS).to_dict()
+    # Only the first max row is used. Model paths in the last field may contain spaces.
+    with file.open(encoding="utf-8") as stream:
+        header = next((line.split() for line in stream if line.strip()), [])
+        columns = {key: header.index(key) for key in ("Type", *SCORE_COLUMNS)}
+        for line in stream:
+            fields = line.split()
+            if fields and fields[columns["Type"]] == "max":
+                return {label: float(fields[columns[key]]) for key, label in SCORE_COLUMNS.items()}
+    raise ValueError(f"No chain-pair summary in {file}")
 
 
 def cached_scores(path: Path) -> dict | None:
@@ -89,7 +94,7 @@ def cached_scores(path: Path) -> dict | None:
         scores = read_ipsae(path)
         if math.isfinite(float(scores["ipsae"])):
             return scores
-    except (EmptyDataError, KeyError, IndexError, TypeError, ValueError):
+    except (KeyError, IndexError, TypeError, ValueError):
         pass
     return None
 
@@ -125,10 +130,14 @@ def score_prediction(pae_file: Path, structure_file: Path, pae_cutoff: float, di
         output_txt = details_dir / output_txt.name
     cache_file = output_txt.with_suffix(".cache-key")
     cache_key = "\n".join([
-        str(pae_cutoff), str(dist_cutoff),
+        str(float(pae_cutoff)), str(float(dist_cutoff)),
         file_sha256(structure_file), file_sha256(pae_file), scorer_digest,
+        *(file_sha256(path) if path is not None and path.is_file() else "-"
+          for path in score_sidecars(pae_file)),
     ])
-    if cache_file.is_file() and cache_file.read_text(encoding="utf-8") == cache_key:
+    details = (output_txt.with_suffix(".pml"), output_txt.with_name(output_txt.stem + "_byres.txt"))
+    if (cache_file.is_file() and cache_file.read_text(encoding="utf-8") == cache_key
+            and all(path.is_file() and path.stat().st_size for path in details)):
         scores = cached_scores(output_txt)
         if scores is not None:
             return output_txt, scores
@@ -137,7 +146,7 @@ def score_prediction(pae_file: Path, structure_file: Path, pae_cutoff: float, di
         staged = Path(temporary) / output_txt.name
         command = [sys.executable, str(ipsae_path), str(pae_file), str(structure_file),
                    str(pae_cutoff), str(dist_cutoff), str(staged.with_suffix(""))]
-        result = subprocess.run(command, capture_output=True, text=True)
+        result = subprocess.run(command, capture_output=True, text=True, env=scoring_environment())
         if result.returncode != 0:
             raise RuntimeError(f"ipsae failed for {structure_file.name}: {result.stderr.strip() or result.stdout.strip()}")
         scores = cached_scores(staged)
@@ -152,12 +161,60 @@ def score_prediction(pae_file: Path, structure_file: Path, pae_cutoff: float, di
     return output_txt, scores
 
 
+def score_sample(path, pae_cutoff, dist_cutoff, details_dir, scorer_digest):
+    """Each worker writes only its own staged reports. CSV publication stays in the caller."""
+    summary = None
+    try:
+        files = read_result(path)[path.name]
+        if not files:
+            return None, None, None
+        if "json" in files:
+            raw = read_json(files["json"])
+            if not isinstance(raw, dict):
+                raise ValueError(f"Invalid confidence summary: {files['json']}")
+            manifest = path / config.PREDICTION_FILENAME
+            if files["json"].name == config.CONFIDENCE_SUMMARY_FILENAME and manifest.is_file():
+                prediction = read_json(manifest)
+                if "parameters" in prediction:
+                    raw.update(model=prediction["model"], seed=prediction["parameters"]["seed"])
+            summary = raw
+        structure = files.get("pdb") or files.get("cif")
+        if structure is None or "pae" not in files:
+            raise ValueError("Missing structure or PAE input")
+        sample_details = details_dir / path.name if details_dir is not None else None
+        _, scores = score_prediction(files["pae"], structure, pae_cutoff, dist_cutoff, sample_details, scorer_digest)
+        return summary, scores, None
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, IndexError) as exc:
+        return summary, None, str(exc)
+
+
+class ScorePool:
+    """Start independent score processes as soon as the inference stage publishes each directory."""
+
+    def __init__(self, workers, pae_cutoff, dist_cutoff, details_dir):
+        self.options = (pae_cutoff, dist_cutoff, details_dir, file_sha256(ipsae_path))
+        self.executor = ThreadPoolExecutor(max_workers=workers)
+        self.pending = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, *args):
+        self.executor.shutdown(wait=True, cancel_futures=exc_type is not None)
+
+    def submit(self, path):
+        if path not in self.pending:
+            self.pending[path] = self.executor.submit(score_sample, path, *self.options)
+        return self.pending[path]
+
+
 def calc_ipsae(
     boltz_predres_out: str,
     output_dir: str,
     pae_cutoff: float = config.SCORE_PAE_CUTOFF,
     dist_cutoff: float = config.SCORE_DISTANCE_CUTOFF,
     details_dir: Path | None = None,
+    *, workers: int = config.SCORE_WORKERS, pool: ScorePool | None = None, emit=print,
 ):
     input_root = Path(boltz_predres_out)
     if not input_root.exists():
@@ -168,31 +225,21 @@ def calc_ipsae(
     summaries = {}
     scores_by_sample = {}
     failed_samples = {}
-    scorer_digest = file_sha256(ipsae_path)
-    for path in tqdm(result_dirs, "Calculating ipsae"):
-        name = path.name
-        try:
-            files = read_result(path)[name]
-            if not files:
-                continue
-            if "json" in files:
-                summary = read_json(files["json"])
-                if not isinstance(summary, dict):
-                    raise ValueError(f"Invalid confidence summary: {files['json']}")
-                manifest = path / config.PREDICTION_FILENAME
-                if files["json"].name == config.CONFIDENCE_SUMMARY_FILENAME and manifest.is_file():
-                    prediction = read_json(manifest)
-                    if "parameters" in prediction:
-                        summary.update(model=prediction["model"], seed=prediction["parameters"]["seed"])
-                summaries[name] = summary
-            structure = files.get("pdb") or files.get("cif")
-            if structure is None or "pae" not in files:
-                raise ValueError("Missing structure or PAE input")
-            sample_details = details_dir / name if details_dir is not None else None
-            _, scores_by_sample[name] = score_prediction(
-                files["pae"], structure, pae_cutoff, dist_cutoff, sample_details, scorer_digest)
-        except (OSError, ValueError, TypeError, KeyError, RuntimeError, IndexError) as exc:
-            failed_samples[name] = str(exc)
+    manager = nullcontext(pool) if pool is not None else ScorePool(workers, pae_cutoff, dist_cutoff, details_dir)
+    with manager as scoring:
+        # Include historical predictions in the CSV and reuse work already submitted by run.
+        for path in result_dirs:
+            scoring.submit(path)
+        import pandas as pd
+
+        for path in tqdm(result_dirs, "Calculating ipsae", disable=emit is not print):
+            summary, scores, error = scoring.pending.pop(path).result()
+            if summary is not None:
+                summaries[path.name] = summary
+            if scores is not None:
+                scores_by_sample[path.name] = scores
+            if error is not None:
+                failed_samples[path.name] = error
 
     data = pd.DataFrame(summaries).T
     scores = pd.DataFrame.from_dict(scores_by_sample, orient="index", columns=list(SCORE_COLUMNS.values()))
@@ -209,11 +256,17 @@ def calc_ipsae(
         staged = Path(temporary) / output_csv.name
         data.to_csv(staged)
         staged.replace(output_csv)
-    print(f"Wrote {len(data)} score rows to {output_csv}")
+    emit(f"Wrote {len(data)} score rows to {output_csv}")
     return data
 
 
-def main():
+def main(argv=None, *, pool=None, emit=print):
+    def error(message):
+        if emit is print:
+            print(message, file=sys.stderr)
+        else:
+            emit(message)
+
     parser = argparse.ArgumentParser(
         prog="main.py score",
         description="扫描推理输出并汇总 ipSAE、pDockQ2、iLIS 和 reactifpTM 等界面评分"
@@ -228,25 +281,28 @@ def main():
     parser.add_argument("--details-dir", type=Path, help="Directory for per-model scoring reports")
     parser.add_argument("--strict", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--report-events", action="store_true", help=argparse.SUPPRESS)
-    args = parser.parse_args()
+    add_score_workers(parser)
+    args = parser.parse_args(argv)
     if args.result_dir is not None:
-        return run_individual_stage("score", sys.argv[1:])
+        return run_individual_stage("score", sys.argv[1:] if argv is None else argv)
     if args.input is None:
         parser.error("-i/--input is required with -o/--output")
     try:
-        scores = calc_ipsae(args.input, args.output, args.pae_cutoff, args.dist_cutoff, args.details_dir)
+        scores = calc_ipsae(args.input, args.output, args.pae_cutoff, args.dist_cutoff, args.details_dir,
+                            workers=args.score_workers, pool=pool, emit=emit)
     except (OSError, ValueError) as exc:
-        parser.exit(1, f"score: {exc}\n")
+        error(f"score: {exc}")
+        return 1
     if args.report_events:
         fields = ["ipsae", "ipsae_error", "pae_cutoff", "dist_cutoff"]
         reported = scores[fields].astype("string").fillna("").to_dict(orient="index")
-        print(EVENT_PREFIX + json.dumps({"scores": reported}), flush=True)
+        emit(EVENT_PREFIX + json.dumps({"scores": reported}))
     if scores.empty:
-        print("score: no predictions to score", file=sys.stderr)
+        error("score: no predictions to score")
         return 1
     if scores["ipsae"].isna().any():
-        for name, error in scores.loc[scores["ipsae"].isna(), "ipsae_error"].items():
-            print(f"score: {name}: {error if pd.notna(error) else 'missing score'}", file=sys.stderr)
+        for name, reason in scores.loc[scores["ipsae"].isna(), "ipsae_error"].fillna("missing score").items():
+            error(f"score: {name}: {reason}")
         return 1
     return 0
 

@@ -10,10 +10,12 @@ import logging
 import sys
 from contextlib import nullcontext
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 try:
     from . import config
     from .esmfold2_common import (
+        cache_hit, file_stamp, record_cache, request_key,
         import_esm,
         make_builder,
         load_embed_cache,
@@ -25,6 +27,7 @@ except ImportError:
         sys.path.insert(0, str(_here))
     import config
     from esmfold2_common import (
+        cache_hit, file_stamp, record_cache, request_key,
         import_esm,
         make_builder,
         load_embed_cache,
@@ -56,12 +59,6 @@ def run_fold(
     chunk_size: int | None,
     overwrite: bool,
 ) -> int:
-    import torch
-
-    api = import_esm()
-    ESMFold2Model = api["ESMFold2Model"]
-    pkg = api["pkg"]
-
     embed_dir = Path(embed_dir)
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -71,23 +68,40 @@ def run_fold(
         logger.error("No embedding caches (*%s) found in %s", config.EMBED_CACHE_SUFFIX, embed_dir)
         return 1
 
-    logger.info("Loading ESMFold2 trunk (no ESMC) from %s", model_path)
-    model = ESMFold2Model.from_pretrained(model_path, load_esmc=False)
-    model = model.to(device).eval()
-    if chunk_size is not None:
-        model.set_chunk_size(chunk_size)
-        logger.info("chunk_size set to %d", chunk_size)
-    builder = make_builder(api, ccd_cache or model_path)
-
     logger.info("Folding %d complexes -> %s", len(cache_files), output_dir)
+    model = None
     done = 0
     for cache_path in cache_files:
         name = cache_path.stem
-        if (output_dir / name / config.BOLTZ_PAE_PATTERN.format(name=name)).exists() and not overwrite:
-            logger.info("skip (folded): %s", name)
-            done += 1
+        target = output_dir / name
+        required = [target / pattern.format(name=name) for pattern in
+                    (config.BOLTZ_STRUCTURE_PATTERN, config.BOLTZ_PAE_PATTERN)]
+        marker = target / ".fold.cache-key"
+        try:
+            key = request_key(model=model_path, ccd=ccd_cache, seed=seed, loops=num_loops,
+                              steps=num_sampling_steps, samples=num_diffusion_samples,
+                              dropout=lm_dropout, chunk_size=chunk_size,
+                              cache=cache_path.resolve(), stamp=file_stamp(cache_path))
+            if not overwrite and cache_hit(marker, key, required):
+                logger.info("skip (folded): %s", name)
+                done += 1
+                continue
+        except (OSError, ValueError, KeyError) as exc:
+            logger.error("FAILED %s: %s", name, exc)
             continue
-        output = result = payload = None
+        if model is None:
+            import torch
+
+            api = import_esm()
+            pkg = api["pkg"]
+            logger.info("Loading ESMFold2 trunk (no ESMC) from %s", model_path)
+            model = api["ESMFold2Model"].from_pretrained(model_path, load_esmc=False).to(device).eval()
+            if chunk_size is not None:
+                model.set_chunk_size(chunk_size)
+                logger.info("chunk_size set to %d", chunk_size)
+            builder = make_builder(api, ccd_cache or model_path)
+        output = result = payload = features = chain_infos = lm_hidden_states = None
+        failed = False
         try:
             payload = load_embed_cache(cache_path, model.device)
             features = payload["features"]
@@ -119,20 +133,31 @@ def run_fold(
             if isinstance(result, list):
                 result = result[0]
 
-            write_result_layout(output_dir, name, result)
+            with TemporaryDirectory(dir=output_dir) as temp:
+                staged = write_result_layout(Path(temp), name, result)
+                if not all((staged / p.name).stat().st_size for p in required):
+                    raise ValueError(f"Incomplete fold output for {name}")
+                target.mkdir(exist_ok=True)
+                # An interruption between file moves must not look like a legacy cache hit.
+                record_cache(marker, key, [])
+                for pattern in (config.BOLTZ_PLDDT_PATTERN, config.BOLTZ_CONFIDENCE_PATTERN):
+                    filename = pattern.format(name=name)
+                    if not (staged / filename).exists():
+                        (target / filename).unlink(missing_ok=True)
+                files = [p.replace(target / p.name) for p in staged.iterdir()]
+                record_cache(marker, key, files)
             done += 1
             logger.info("folded %s", name)
         except Exception as exc:
+            failed = True
             logger.error("FAILED %s: %s", name, exc)
         finally:
-            # Free per-complex GPU memory so one large/OOM'd complex doesn't
-            # fragment the context and cascade failures into the next ones.
-            del output, result, payload
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            del output, result, payload, features, chain_infos, lm_hidden_states
+        if failed and torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     logger.info("Stage 2 complete: %d/%d complexes folded", done, len(cache_files))
-    return 0
+    return int(done != len(cache_files))
 
 
 def main() -> int:

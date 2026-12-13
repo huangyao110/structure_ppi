@@ -2,6 +2,7 @@
 import csv
 import hashlib
 import logging
+import os
 import re
 from pathlib import Path
 from typing import Dict, Iterable, List, Tuple
@@ -45,6 +46,25 @@ def file_sha256(path: Path) -> str:
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
+def scoring_environment() -> dict[str, str]:
+    """Avoid nested thread pools in parallel score processes. Explicit settings win."""
+    env = os.environ.copy()
+    for variable in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS"):
+        env.setdefault(variable, "1")
+    return env
+
+
+def score_sidecars(pae: Path) -> tuple[Path | None, Path | None]:
+    """Resolve the optional pLDDT and summary inputs identically for scoring and caching."""
+    if pae.suffix == ".npz" and "pae" in pae.name:
+        return (pae.with_name(pae.name.replace("pae", "plddt", 1)),
+                pae.with_name(pae.name.replace("pae", "confidence", 1)).with_suffix(".json"))
+    for part in ("confidences", "full_data"):
+        if part in pae.name:
+            return None, pae.with_name(pae.name.replace(part, "summary_confidences", 1))
+    return None, None
+
+
 def setup_logging(level: int = logging.INFO) -> None:
     """配置日志，支持多进程"""
     logging.basicConfig(
@@ -54,15 +74,38 @@ def setup_logging(level: int = logging.INFO) -> None:
     )
 
 
-def protein_records(path: Path) -> list[tuple[str, str]]:
-    from Bio import SeqIO
+_SEQUENCE_SPACES = str.maketrans("", "", " \t\r\n")
 
+
+def fasta_entries(lines: Iterable[str], *, a3m=False) -> Iterable[tuple[str, str]]:
+    """Read plain FASTA IDs and sequences without constructing SeqRecords on cache hits."""
+    title = None
+    parts = []
+    for line in lines:
+        if line.startswith(">"):
+            if title is not None:
+                yield title, "".join(parts)
+            words = line[1:].split(None, 1)
+            title = words[0] if words else ""
+            parts = []
+        elif title is None:
+            if a3m and (not line.strip() or line.startswith("#")):
+                continue
+            raise ValueError("Expected a FASTA header before the first sequence")
+        else:
+            parts.append(line.translate(_SEQUENCE_SPACES))
+    if title is not None:
+        yield title, "".join(parts)
+
+
+def protein_records(path: Path) -> list[tuple[str, str]]:
     records = []
-    for record in SeqIO.parse(path, "fasta"):
-        sequence = str(record.seq).upper()
-        if not re.fullmatch(r"[ACDEFGHIKLMNPQRSTVWYX]+", sequence):
-            raise ValueError(f"{path}: record {record.id!r} must contain an ungapped protein sequence (standard residues or X)")
-        records.append((record.id, sequence))
+    with path.open() as stream:
+        for name, raw in fasta_entries(stream):
+            sequence = raw.upper()
+            if not raw.isascii() or not re.fullmatch(r"[ACDEFGHIKLMNPQRSTVWYX]+", sequence):
+                raise ValueError(f"{path}: record {name!r} must contain an ungapped protein sequence (standard residues or X)")
+            records.append((name, sequence))
     if not records:
         raise ValueError(f"{path} does not contain any FASTA records")
     return records
@@ -151,7 +194,7 @@ def write_hash_dir_map(map_file: Path, mapping_rows: Iterable[Tuple[str, str]]) 
             f.write(f"{digest}\t{rel_dir}\n")
 
 
-def read_hash_dir_map(a3m_root: Path) -> Dict[str, Path]:
+def read_hash_dir_map(a3m_root: Path, wanted: set[str] | None = None) -> Dict[str, Path]:
     """读取 hash_dir_map.tsv，返回 {hash: 绝对目录} 映射"""
     map_file = a3m_root / config.MSA_INDEX_FILENAME
     mappings: Dict[str, Path] = {}
@@ -168,6 +211,8 @@ def read_hash_dir_map(a3m_root: Path) -> Dict[str, Path]:
                 if len(parts) != 2:
                     continue
                 seq_hash, rel_dir = parts
+                if wanted is not None and seq_hash not in wanted:
+                    continue
                 abs_dir = (a3m_root / rel_dir).resolve()
                 if abs_dir.exists() and abs_dir.is_dir():
                     mappings[seq_hash] = abs_dir

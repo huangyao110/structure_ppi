@@ -13,11 +13,13 @@ The folded outputs are written in the Boltz/ipSAE directory layout so that
     <out>/<name>/plddt_<name>.npz      # key "plddt" [n_token]           (0-1, ×100'd by ipsae)
     <out>/<name>/confidence_<name>.json# key "pair_chains_iptm" (+ ptm/iptm)
 """
+import hashlib
 import json
 import logging
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Iterator, List, Optional
 
 import numpy as np
@@ -28,6 +30,46 @@ else:
     import config
 
 logger = logging.getLogger(__name__)
+
+
+def file_stamp(path: Path):
+    stat = path.stat()
+    return [stat.st_size, stat.st_mtime_ns]
+
+
+def request_key(**options):
+    payload = json.dumps(options, sort_keys=True, default=str).encode()
+    return hashlib.sha256(payload).hexdigest()
+
+
+def cache_hit(marker, key, required):
+    """Avoid reading large tensors on resume. Older caches lack parameter records."""
+    if not marker.exists():
+        if not all(path.is_file() and path.stat().st_size for path in required):
+            return False
+        logger.warning("Legacy cache without parameter checks: %s", required[0])
+        return True
+    record = json.loads(marker.read_text())
+    if not isinstance(record, dict) or not isinstance(record.get("files"), dict):
+        raise ValueError(f"Invalid cache record: {marker}. Use --overwrite to regenerate.")
+    if record.get("request") != key:
+        raise ValueError(f"Cache inputs or settings changed at {marker}. Choose a new output or use --overwrite.")
+    files = record["files"]
+    if any(path.name not in files for path in required):
+        return False
+    for name, stamp in files.items():
+        path = marker.parent / name
+        if path.name != name or not path.is_file() or file_stamp(path) != stamp or not stamp[0]:
+            return False
+    return True
+
+
+def record_cache(marker, key, paths):
+    record = {"request": key, "files": {path.name: file_stamp(path) for path in paths}}
+    with TemporaryDirectory(dir=marker.parent) as temp:
+        staged = Path(temp) / marker.name
+        staged.write_text(json.dumps(record) + "\n")
+        staged.replace(marker)
 
 
 def _local_helpers():
@@ -216,7 +258,10 @@ def save_embed_cache(
         "target_id": spec.target_id,
     }
     path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(payload, path)
+    with TemporaryDirectory(dir=path.parent) as temp:
+        staged = Path(temp) / path.name
+        torch.save(payload, staged)
+        staged.replace(path)
 
 
 def load_embed_cache(path: Path, device) -> dict:

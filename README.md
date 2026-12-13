@@ -45,7 +45,7 @@ structppi doctor --model af2
 structppi run -q query.fa -t target.fa --model af2 --result-dir results/pair-ab
 ```
 
-`run` 依次执行 **MSA → 推理 → 评分**。缺少比对的序列会发送给 ColabFold，失败或超时的序列由 DeepFold plmMSA 重试。运行后先打开结果目录顶层的 `summary.tsv`。其中的 `af2.structure` 可直接定位代表结构，`tasks.tsv` 记录每个模型和种子的进度、错误及缓存复用情况。[MSA 服务与认证](#msa-服务与认证)
+`run` 先准备 MSA，再启动推理。每份预测保存或复用后就可以开始评分，同时 GPU 继续运行后续任务。缺少比对的序列会发送给 ColabFold，失败或超时的序列由 DeepFold plmMSA 重试。运行后先打开结果目录顶层的 `summary.tsv`。其中的 `af2.structure` 可直接定位代表结构，`tasks.tsv` 记录每个模型和种子的进度、错误及缓存复用情况。[MSA 服务与认证](#msa-服务与认证)
 
 ### 先预览任务数量
 
@@ -60,6 +60,8 @@ structppi run -q queries.fa -t targets.fa --model af2 --model boltz-2 --seed 1 2
 ### 更新已安装的包
 
 在安装 structppi 的 Conda 环境中运行 `structppi update`，会把当前环境里的软件包升级到 GitHub `main` 的最新提交。升级后用 `structppi --version` 查看安装版本。
+
+`0.7.1` 支持跨结果目录复用 MSA，并在兼容的后端上合并多种子推理。推理与评分可以同时运行。资源有限时，参见[控制批量推理和并发评分](#控制批量推理和并发评分)。
 
 ```bash
 conda activate structppi
@@ -110,6 +112,18 @@ structppi run -q query.fa -t target.fa \
 
 **补跑一个种子**时，在同一条命令中将列表改为 `--seed 11 22 33 44`。输入、A3M、后端、权重目录和推理参数匹配时，已有六份预测会被复用，只需为两个模型各补跑一次。每份预测的模型和种子都保存在 `score/scores.csv` 中。
 
+### 控制批量推理和并发评分
+
+| 参数 | 适用命令 | 默认值与作用 |
+| --- | --- | --- |
+| `--seed-batch-size N` | `run`、`infer`、`bench` | 每个模型每次最多合并 8 个待计算的种子。设为 1 可逐种子运行。 |
+| `--score-workers N` | `run`、`score`、`ipsae`、`bench` | 同时最多运行 4 个评分进程。`bench` 按参考文件并发，其他命令按预测目录并发。长序列或可用内存较少时可以先设为 1。 |
+| `--batch-size N` | `bench` | 原生批处理每次最多合并 16 个复合物。配合 `--seed-batch-size`，两项都设为 1 可逐项运行。 |
+
+程序先检查缓存，再根据本机后端支持的参数合并任务。Boltz-2、OpenDDE-v2 和 Mol-1 使用 `cf-af3` 的独立种子样本，ESMFold2 通过 `cf-ef2` 的批次文件逐行指定种子。当前 AF2 仍逐种子运行。每个种子的目录、模型参数和报告格式保持不变。后端不支持合并或缺少某份输出时，程序会单独运行相应任务。
+
+为避免评分进程同时占用过多 CPU 线程，ipSAE 和 DockQ 子进程默认将 `OPENBLAS_NUM_THREADS`、`MKL_NUM_THREADS` 和 `OMP_NUM_THREADS` 设为 1。已设置的环境变量优先，推理后端的线程设置保持不变。
+
 ## 结果与日志
 
 快速开始中的 AF2 预测会生成以下文件。
@@ -151,6 +165,8 @@ results/pair-ab/
 
 三个日志均在结果目录顶层，按 PLINK 风格记录生效选项、起止时间、耗时、状态和退出码。同目录重跑时追加日志。遇到 `SKIPPED`，先查前一步的日志。如果只是一部分预测失败，`run` 会为成功的预测打分，并返回非零退出码。解决报错后，以相同命令和目录重跑即可。[PLINK 日志说明](https://www.cog-genomics.org/plink/2.0/general_usage)
 
+同一批次的 `infer_seconds` 都从本批开始计时，到各自输出就绪为止，时间有重叠。`run` 的 `score.log` 记录推理期间已提交的评分数，耗时只覆盖推理结束后的等待和汇总。比较整轮耗时可用 `time structppi run ...`，请勿累加各行的时间。
+
 ## 分步运行
 
 需要单独准备 MSA、更换模型或重算评分时，可以分别运行三个阶段。以下三条命令与快速开始中的 `run` 使用相同的输入和目录。
@@ -167,11 +183,13 @@ structppi score --result-dir results/pair-ab
 
 ```bash
 structppi msa -i inputs/ --result-dir results/shared
-structppi infer -q inputs/query.fa -t inputs/target.fa --model af2 \
+structppi run -q inputs/query.fa -t inputs/target.fa --model af2 \
   --msa-dir results/shared/msa --result-dir results/new-pair
 ```
 
-两条链都需要在缓存中有对应的 `0.a3m`。项目会校验 A3M 的首条序列，索引缺失或过期时仍可按内容查找。要直接用两条查询序列推理，可单独指定输出目录，例如 `structppi infer -q query.fa -t target.fa --model af2 -o results/sequence-only/infer`。
+`run`、`msa` 和 `bench` 优先使用结果目录的比对，再从 `--msa-dir` 指定的共享目录复制缺项。程序会校验 `0.a3m` 的首条序列，索引缺失或过期时仍可按内容查找。未命中的序列会提交到 MSA 服务，所得比对只写入本次输出目录。共享目录保持只读。启用裁剪时，裁剪和推理使用同一份本地比对。
+
+若希望完全离线地使用已有比对，改用 `infer --msa-dir` 并提前备好权重。该命令要求两条链都命中缓存，缺少时会报错。要直接用两条查询序列推理，可单独指定输出目录，例如 `structppi infer -q query.fa -t target.fa --model af2 -o results/sequence-only/infer`。
 
 **调整评分阈值。** 在已有结果目录运行 `structppi score --result-dir results/pair-ab --pae-cutoff 8 --dist-cutoff 10` 即可重新打分。两项阈值的默认值均为 10 Å。`scores.csv` 汇总本次评分，详细报告按阈值分别保存。已有 Boltz 或兼容布局的预测可用 `structppi ipsae -i /path/to/predictions -o results/scores.csv` 评分。
 
@@ -184,7 +202,7 @@ structppi run -q query.fa -t target.fa --model af2 \
   --trim-disorder --disopred-dir /path/to/disopred --result-dir results/pair-ab-trimmed
 ```
 
-这个流程依次执行 **MSA → trim → 推理 → 评分**。缓存的 A3M 提供每个位置的进化信息。流程从比对中提取与查询残基对应的列，用 `psiblast -in_msa` 计算位置特异性评分矩阵（PSSM），再调用 DISOPRED3 的三个分类器和组合模型。默认取前 1024 条不同的有效对齐行（含查询）构建 profile，结构推理使用按保留区间裁剪的完整 A3M。这样可以省去本地 UniRef 数据库和第二次同源搜索。上游示例推荐 UniRef90，使用其他来源的比对可能改变预测边界。[DISOPRED3](https://github.com/psipred/disopred) · [上游 BLAST+ 流程](https://github.com/psipred/disopred/blob/d4eb64cd16500d09c3743e16b637feac1be8f8e3/BLAST%2B/run_disopred_plus.pl) · [NCBI 对外部 MSA 的说明](https://www.ncbi.nlm.nih.gov/books/NBK569852/)
+裁剪在 MSA 完成后、推理开始前运行。缓存的 A3M 提供每个位置的进化信息。流程从比对中提取与查询残基对应的列，用 `psiblast -in_msa` 计算位置特异性评分矩阵（PSSM），再调用 DISOPRED3 的三个分类器和组合模型。默认取前 1024 条不同的有效对齐行（含查询）构建 profile，结构推理使用按保留区间裁剪的完整 A3M。这样可以省去本地 UniRef 数据库和第二次同源搜索。上游示例推荐 UniRef90，使用其他来源的比对可能改变预测边界。[DISOPRED3](https://github.com/psipred/disopred) · [上游 BLAST+ 流程](https://github.com/psipred/disopred/blob/d4eb64cd16500d09c3743e16b637feac1be8f8e3/BLAST%2B/run_disopred_plus.pl) · [NCBI 对外部 MSA 的说明](https://www.ncbi.nlm.nih.gov/books/NBK569852/)
 
 裁剪使用 DISOPRED3 逐残基给出的无序标记 `*`，从 N 端和 C 端移除连续的无序区。这里预测的是固有无序。内部无序区保留，以维持链的连续性。无序区也可能参与结合，可以把全长预测和裁剪预测放在两个结果目录中比较。缓存只有查询序列、整条链都被判为无序或预测器失败时，这次裁剪会报错并停止后续推理。
 
@@ -272,7 +290,9 @@ structppi bench -i 4INS.pdb --model boltz-2 -o results/bench-4ins
 
 目录模式读取一级目录内的结构文件，扩展名忽略大小写。每个文件可以有不同的链名和链数。同一条序列在整批数据中共用一份 MSA。序列优先取自 mmCIF 聚合物记录或 PDB 的 `SEQRES`，缺少记录时使用有坐标的残基。若要评估生物学组装，请直接提供该组装的坐标文件。只想单独预测某个子复合物时，可加 `--chains A B`。仅含一条蛋白链的文件会在结果表中标出原因。[4INS 参考结构](https://www.rcsb.org/structure/4INS)
 
-程序按模型和种子组织推理任务。支持 `--batch` 的 CUDA 后端一次加载权重，连续折叠多个复合物，默认每批最多 16 个，可用 `--batch-size N` 调整。当前的 AF2 后端自动逐份执行。原生批次退出失败时，程序会逐份重试并记录各自的结果。[ColabFold-CUDA 批量推理说明](https://github.com/sokrypton/colabfold-cuda/blob/d136a12e8f5b71f02815318601f29fe069fb5177/af3/README.md#many-folds)
+一个复合物的所有比对齐备后，就可以开始预测，无需等待其他复合物。程序从就绪的案例中筛出未完成项，按模型和待计算的种子分组。支持 `--batch` 的 CUDA 后端一次加载权重，连续处理多个复合物。批次异常退出后，程序会核对已写出的结构、链序列和置信度，只单独重试缺失或校验失败的项。[ColabFold-CUDA 批量推理说明](https://github.com/sokrypton/colabfold-cuda/blob/d136a12e8f5b71f02815318601f29fe069fb5177/af3/README.md#many-folds)
+
+每个案例的推理结束后，DockQ 可以与后续推理并行。相同案例内的多个种子按顺序评分，独立案例最多同时处理 `--score-workers` 个。汇总文件按参考文件、模型和种子的原始顺序写入。
 
 | 结果目录中的文件 | 用途 |
 | --- | --- |
@@ -285,6 +305,8 @@ structppi bench -i 4INS.pdb --model boltz-2 -o results/bench-4ins
 已有比对可用 `--msa-dir /path/to/msa` 导入，缺少的序列按常规 MSA 流程补齐。重跑同一命令会复用匹配的 MSA 和推理结果，并用本次参考重新评分。若已有独立安装的 DockQ 2，可用 `--dockq-bin /path/to/DockQ` 指定。Python 3.13 及以上运行主项目时，请在单独的 Python 3.12 环境安装 `DockQ==2.1.3`，并通过该参数指定可执行文件。[DockQ 安装依赖](https://pypi.org/project/dockq/2.1.3/)
 
 ## 界面评分
+
+程序按链对计算界面分数。再次评分时会检查阈值、结构、PAE、评分脚本和可选的 pLDDT 与置信度摘要。更换或移除分文件输入、缺少逐残基报告或 PyMOL 文件时，会重新计算对应的预测。更新评分脚本后，第一次评分也会重新计算。
 
 | CSV 列 | 含义 |
 | --- | --- |
@@ -313,6 +335,7 @@ CSV 还保留后端提供的原始置信度摘要。对旧的多链输入，CSV 
 
 - **源码构建。** 需要自行编译 CUDA 后端时，在仓库中运行 `python main.py create --model af2`。旧命令 `check` 和 `creat` 仍可用。已安装的 Toolkit 可通过 `CUDA_HOME` 指定。Conda 下载返回 HTTP 503 时，`create` 会尝试 NVIDIA 主频道。如果下载仍然失败，可在频道恢复后重试。要使用先前保存的环境，将 `STRUCTPPI_ENV_DIR` 指向包含 `runtime.json` 的目录。[CUDA 后端编译说明](https://github.com/sokrypton/colabfold-cuda#install)
 - **独立 Python ESMFold2。** 常规的 `--model esmfold2` 使用 CUDA 后端。需要调用两阶段命令 `esmfold2-embed` 和 `esmfold2-fold` 时，在 Python 3.12 环境的仓库目录运行 `python -m pip install '.[esm-python]'`，再用 `structppi doctor --quick --with-esm-python` 验证。以后可用 `structppi update --with-esm-python` 升级。[Biohub ESM 安装说明](https://github.com/Biohub/esm#installation-of-esm-package)
+- 两阶段命令在加载模型前先检查缓存。新缓存的 `.cache-key` 文件记录输入、参数的摘要以及输出文件大小与修改时间。输入或设置改变时，请使用新目录或显式指定 `--overwrite`。旧缓存没有参数记录，程序会提示并沿用已有的非空文件。任一案例失败时，程序会继续处理其余案例，最终返回非零退出码。
 - **输入转换。** `to-infer` 和 `to-proteinx` 可将多条 query 和 target 按全组合生成推理输入，`to-infer-pairs` 按配对表生成输入，`rename-msa` 用于整理已有比对目录。各命令的参数可用 `structppi <命令> --help` 查看。
 - **项目配置。** 权重来源、模型参数、MSA 服务顺序、文件名、目录布局和评分阈值统一定义在 [config.py](scripts/config.py)。
 - **运行测试。** 在仓库环境中安装 pytest 后运行 `python -m pytest -q tests`。测试使用本地模拟的 MSA 服务和 CUDA 后端。

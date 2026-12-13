@@ -1,6 +1,8 @@
 import argparse
+import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -15,13 +17,15 @@ if __package__:
     from .msa_cache import a3m_query, find_cached_alignments, update_msa_index
     from .msa_client import server_urls
     from .utils import build_hash_output_dir, md5_str, protein_records, read_input_sequences, setup_logging
-    from .workflow import add_output_arguments, register_pair, result_directory, run_individual_stage
+    from .run_report import EVENT_PREFIX
+    from .workflow import add_output_arguments, managed_path, register_pair, result_directory, run_individual_stage
 else:
     import config
     from msa_cache import a3m_query, find_cached_alignments, update_msa_index
     from msa_client import server_urls
     from utils import build_hash_output_dir, md5_str, protein_records, read_input_sequences, setup_logging
-    from workflow import add_output_arguments, register_pair, result_directory, run_individual_stage
+    from run_report import EVENT_PREFIX
+    from workflow import add_output_arguments, managed_path, register_pair, result_directory, run_individual_stage
 
 
 @dataclass(frozen=True)
@@ -43,6 +47,7 @@ def publish_alignment(job: MsaJob) -> Path:
 
 def run_msa_subprocess_pool(
     tasks: list[MsaJob], max_workers: int, timeout: int, msa_server: str | None, combined_log: bool,
+    on_ready=None,
 ) -> dict[str, Path]:
     servers = server_urls(msa_server)
     if any(urlsplit(server).hostname == urlsplit(config.COLABFOLD_MSA_URL).hostname for server in servers):
@@ -100,6 +105,8 @@ def run_msa_subprocess_pool(
                 else:
                     try:
                         completed[job.sequence] = publish_alignment(job)
+                        if on_ready:
+                            on_ready([completed[job.sequence]])
                         logging.info("[DONE] %s from %s", completed[job.sequence], server)
                         continue
                     except (OSError, ValueError) as exc:
@@ -121,10 +128,34 @@ def run_msa_subprocess_pool(
     return completed
 
 
+def import_alignments(source, output, sequences, split_depth):
+    """Copy verified hits once under the destination lock. The shared cache stays read-only."""
+    source = source.expanduser().resolve()
+    if not source.is_dir():
+        raise FileNotFoundError(f"MSA cache directory does not exist: {source}")
+    if source == output or not sequences:
+        return {}
+    matches = find_cached_alignments(source, sequences)
+    imported = {}
+    with TemporaryDirectory(prefix=config.MSA_WORK_PREFIX, dir=output) as temp:
+        for seq, path in matches.items():
+            folder = build_hash_output_dir(output, md5_str(seq), split_depth)
+            dest = managed_path(output, folder / config.A3M_FILENAME)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            staged = Path(temp) / dest.name
+            shutil.copyfile(path, staged)
+            if (a3m_query(staged) or "").upper() != seq.upper():
+                raise ValueError(f"Shared MSA changed during import: {path}")
+            imported[seq] = staged.replace(dest)
+    logging.info("Imported %d alignments from %s", len(imported), source)
+    return imported
+
+
 def ensure_alignments(
     records: list[tuple[str, str]], output: Path, n_cpu: int = 1,
     timeout: int = config.MSA_TIMEOUT, split_depth: int = config.MSA_HASH_DEPTH, *,
     msa_server: str | None = None, combined_log: bool = False, strict: bool = True,
+    msa_dir: Path | None = None, on_ready=None,
 ) -> dict[str, Path]:
     headers_by_sequence = {}
     for header, sequence in records:
@@ -136,6 +167,11 @@ def ensure_alignments(
 
     with result_directory(output) as output:
         alignments = find_cached_alignments(output, headers_by_sequence, split_depth)
+        if msa_dir is not None:
+            wanted = [seq for seq in headers_by_sequence if seq not in alignments]
+            alignments.update(import_alignments(msa_dir, output, wanted, split_depth))
+        if on_ready and alignments:
+            on_ready(alignments.values())
         missing = [sequence for sequence in headers_by_sequence if sequence not in alignments]
         logging.info("MSA cache: %d reused, %d missing", len(alignments), len(missing))
         if missing:
@@ -150,7 +186,7 @@ def ensure_alignments(
                     destination = build_hash_output_dir(output, md5_str(sequence), split_depth)
                     tasks.append(MsaJob(sequence, fasta, staged, destination))
                 alignments.update(run_msa_subprocess_pool(
-                    tasks, min(max(1, n_cpu), len(tasks)), timeout, msa_server, combined_log,
+                    tasks, min(max(1, n_cpu), len(tasks)), timeout, msa_server, combined_log, on_ready,
                 ))
 
         if alignments:
@@ -165,7 +201,7 @@ def run_msa_parallel(
     fasta_files: list[Path], save_dir: Path, n_cpu: int = 1, timeout: int = config.MSA_TIMEOUT,
     split_depth: int = config.MSA_HASH_DEPTH, *, msa_server: str | None = None,
     combined_log: bool = False,
-    strict: bool = False,
+    strict: bool = False, msa_dir: Path | None = None, on_ready=None,
 ) -> list[Path]:
     sources = []
     for path in fasta_files:
@@ -178,7 +214,8 @@ def run_msa_parallel(
         sources.extend((path, header, sequence.upper()) for header, sequence in zip(headers, sequences))
     records = [(header, sequence) for _, header, sequence in sources]
     alignments = ensure_alignments(records, Path(save_dir), n_cpu, timeout, split_depth,
-                                  msa_server=msa_server, combined_log=combined_log, strict=strict)
+                                  msa_server=msa_server, combined_log=combined_log, strict=strict,
+                                  msa_dir=msa_dir, on_ready=on_ready)
     for path, header, sequence in sources:
         if sequence in alignments:
             logging.info("%s %s -> %s", path, header, alignments[sequence])
@@ -219,7 +256,11 @@ def run_query_target_msa(query: Path, target: Path, output: Path, *, managed_roo
         raise RuntimeError(f"No valid A3M for {', '.join(missing)}")
 
 
-def main():
+def report_alignments(paths):
+    print(EVENT_PREFIX + json.dumps({"alignments": [str(path) for path in paths]}), flush=True)
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(prog="structppi msa", description='按唯一蛋白质序列生成或复用 A3M')
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument('-i', '--input', type=Path, nargs='+', action='extend', metavar='PATH',
@@ -234,24 +275,27 @@ def main():
     parser.add_argument('--depth', type=int, default=config.MSA_HASH_DEPTH,
                        help='统一 hash 分片深度 (默认: %(default)s)')
     parser.add_argument('--msa-server', help='仅使用指定服务。默认优先 ColabFold，失败时切换到 DeepFold plmMSA')
+    parser.add_argument('--msa-dir', type=Path, help='从共享目录导入已校验的 MSA，只补齐缺失项')
+    parser.add_argument('--report-events', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--combined-log', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--strict', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--managed-root', type=Path, help=argparse.SUPPRESS)
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if (args.query is None) != (args.target is None):
         parser.error("-q and -t must be used together")
     if args.cpu < 1 or args.timeout < 1:
         parser.error("--cpu and --timeout must be positive")
     if args.result_dir is not None:
-        return run_individual_stage("msa", sys.argv[1:])
+        return run_individual_stage("msa", sys.argv[1:] if argv is None else argv)
 
     setup_logging()
 
     start_time = time.monotonic()
     options = dict(
         n_cpu=args.cpu, timeout=args.timeout, split_depth=args.depth,
-        msa_server=args.msa_server, combined_log=args.combined_log,
+        msa_server=args.msa_server, combined_log=args.combined_log, msa_dir=args.msa_dir,
+        on_ready=report_alignments if args.report_events else None,
     )
     try:
         if args.query is not None:

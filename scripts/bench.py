@@ -1,6 +1,7 @@
 """Batch-predict the protein complex in each PDB/mmCIF file and score its native interfaces."""
 
 import argparse
+import io
 import json
 import logging
 import math
@@ -8,26 +9,32 @@ import shlex
 import shutil
 import subprocess
 import sys
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
+from queue import Empty, Queue
 from statistics import mean
 from tempfile import TemporaryDirectory
+from threading import Event, Lock
 from typing import TextIO
 
 if __package__:
     from . import config
-    from .bench_batch import run_predictions
-    from .msa_cache import find_cached_alignments
+    from .bench_batch import BatchCache, run_predictions
+    from .msa_cache import a3m_query, find_cached_alignments
     from .run_report import predictions, write_table
-    from .utils import build_hash_output_dir, file_sha256, md5_str
-    from .workflow import add_seed_argument, complex_identity, managed_path, register_inputs, result_directory, run_logged_stage
+    from .utils import file_sha256, md5_str, scoring_environment
+    from .workflow import (add_score_workers, add_seed_argument, add_seed_batch_size, complex_identity,
+                           managed_path, register_inputs, result_directory, run_logged_stage)
 else:
     import config
-    from bench_batch import run_predictions
-    from msa_cache import find_cached_alignments
+    from bench_batch import BatchCache, run_predictions
+    from msa_cache import a3m_query, find_cached_alignments
     from run_report import predictions, write_table
-    from utils import build_hash_output_dir, file_sha256, md5_str
-    from workflow import add_seed_argument, complex_identity, managed_path, register_inputs, result_directory, run_logged_stage
+    from utils import file_sha256, md5_str, scoring_environment
+    from workflow import (add_score_workers, add_seed_argument, add_seed_batch_size, complex_identity,
+                           managed_path, register_inputs, result_directory, run_logged_stage)
 
 
 METRICS = ("DockQ", "fnat", "iRMSD", "LRMSD")
@@ -58,7 +65,8 @@ def dockq_executable(requested: Path | None) -> str:
     if not binary:
         raise ValueError(f"DockQ executable not found. {hint}")
     binary = str(Path(binary).absolute())
-    probe = subprocess.run([binary, "--help"], capture_output=True, text=True, errors="replace")
+    probe = subprocess.run([binary, "--help"], capture_output=True, text=True, errors="replace",
+                           env=scoring_environment())
     if probe.returncode or "--json" not in probe.stdout:
         diagnostics = (probe.stderr.strip() or probe.stdout.strip()).splitlines()
         detail = diagnostics[-1] if diagnostics else "missing --json support"
@@ -83,7 +91,8 @@ def dockq_score(binary: str, predicted: Path, native: Path, reference, log: Text
         command = [binary, str(predicted), str(native), *options, "--n_cpu", "1",
                    "--short", "--json", str(out)]
         print(f"\n{datetime.now().astimezone().isoformat()}  {shlex.join(command)}", file=log, flush=True)
-        proc = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        proc = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+                              env=scoring_environment())
         print(proc.stdout, f"Exit code: {proc.returncode}", sep="\n", file=log, flush=True)
         if proc.returncode or not out.is_file():
             detail = proc.stdout.strip().splitlines()
@@ -160,45 +169,35 @@ def prepare_references(root, rows, chains):
     return prepared
 
 
-def prepare_msa(root, refs, args):
+def prepare_msa(root, refs, args, on_ready):
     sequences = list(dict.fromkeys(seq for ref in refs.values() for seq in ref.sequences))
-    msa = managed_path(root, config.RESULT_DIRS["msa"])
-    if args.msa_dir and args.msa_dir.resolve() != msa:
-        with result_directory(msa), TemporaryDirectory(prefix=".reuse-", dir=msa) as temp:
-            cached = find_cached_alignments(msa, sequences)
-            missing = [seq for seq in sequences if seq not in cached]
-            matches = find_cached_alignments(args.msa_dir, missing)
-            for seq, source in matches.items():
-                dest = managed_path(msa, build_hash_output_dir(msa, md5_str(seq), config.MSA_HASH_DEPTH))
-                dest.mkdir(parents=True, exist_ok=True)
-                staged = Path(temp) / config.A3M_FILENAME
-                shutil.copyfile(source, staged)
-                staged.replace(managed_path(msa, dest / staged.name))
-        logging.info("Imported %d alignments from %s", len(matches), args.msa_dir)
     fasta = managed_path(root, config.BENCH_FASTA_FILENAME)
     fasta.write_text("".join(f">{md5_str(seq)}\n{seq}\n" for seq in sequences), encoding="utf-8")
     options = ["-i", str(fasta), "--cpu", str(args.msa_cpu), "--timeout", str(args.msa_timeout)]
     if args.msa_server:
         options += ["--msa-server", args.msa_server]
-    code, reason = run_logged_stage("msa", root, options)
+    if args.msa_dir:
+        options += ["--msa-dir", str(args.msa_dir)]
+    code, reason = run_logged_stage("msa", root, options, on_msa=on_ready)
     if code == 130:
         raise KeyboardInterrupt
-    # A service can fail for one sequence after successfully publishing other alignments.
-    return find_cached_alignments(msa, sequences), reason
+    return reason
 
 
-def score_predictions(root, references, rows, binary, details):
-    with managed_path(root, config.STAGE_LOG_PATTERN.format(stage="dockq")).open("a", encoding="utf-8") as log:
-        for path, ref in references.items():
-            case = managed_path(root, Path(config.BENCH_CASES_DIR) / path.name)
-            for row in rows[path]:
-                if row["status"] != "predicted":
-                    continue
-                row["stage"] = "dockq"
+def score_case(root, path, ref, entries, binary, log, log_lock, cancelled):
+    """Serialize scores within one case lock, allowing independent cases to run concurrently."""
+    details = []
+    case_log = io.StringIO()
+    ready = [row for row in entries if row["status"] == "predicted"]
+    try:
+        case = managed_path(root, Path(config.BENCH_CASES_DIR) / path.name)
+        with result_directory(case):
+            for row in ready:
+                if cancelled.is_set():
+                    break
                 try:
                     predicted = managed_path(root, row["prediction"])
-                    with result_directory(case):
-                        metrics, interfaces = dockq_score(binary, predicted, case / config.BENCH_NATIVE_FILENAME, ref, log)
+                    metrics, interfaces = dockq_score(binary, predicted, case / config.BENCH_NATIVE_FILENAME, ref, case_log)
                     row.update(status="ok", **metrics)
                     source = {key: row[key] for key in ("reference", "model", "seed")}
                     details.extend({**source, **interface} for interface in interfaces)
@@ -206,6 +205,98 @@ def score_predictions(root, references, rows, binary, details):
                                  path.name, row["model"], row["seed"], metrics["DockQ"], len(interfaces))
                 except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
                     fail([row], "dockq", exc)
+    except (OSError, RuntimeError, ValueError) as exc:
+        fail(ready, "dockq", exc)
+    finally:
+        with log_lock:
+            log.write(case_log.getvalue())
+            log.flush()
+    return details
+
+
+def run_pipeline(root, refs, rows, jobs, args, binary, interfaces):
+    """Feed one GPU dispatcher from published A3Ms and hand completed cases to DockQ."""
+    missing = {path: set(ref.sequences) for path, ref in refs.items()}
+    waiting = defaultdict(list)
+    for path, seqs in missing.items():
+        for seq in seqs:
+            waiting[seq].append(path)
+    alignments = {}
+    queue = Queue()
+    results = {}
+    log_lock = Lock()
+    cancelled = Event()
+
+    def accept(paths):
+        ready = []
+        for filename in paths:
+            path = Path(filename)
+            seq = (a3m_query(path) or "").upper()
+            if seq not in waiting:
+                continue
+            alignments[seq] = path
+            for ref_path in waiting.pop(seq):
+                missing[ref_path].remove(seq)
+                if not missing[ref_path]:
+                    ready.append(ref_path)
+        if ready:
+            queue.put(ready)
+
+    def submit_score(path):
+        if not cancelled.is_set() and any(row["status"] == "predicted" for row in rows[path]):
+            results[path] = scoring.submit(score_case, root, path, refs[path], rows[path], binary, log, log_lock, cancelled)
+
+    def predict():
+        cache = BatchCache()
+        while True:
+            available = queue.get()
+            if available is None or cancelled.is_set():
+                return
+            # Combine cases that became ready while the preceding CUDA call ran.
+            finished = False
+            while True:
+                try:
+                    more = queue.get_nowait()
+                except Empty:
+                    break
+                if more is None:
+                    finished = True
+                    break
+                available.extend(more)
+            ready = {path: refs[path] for path in sorted(available)}
+            logging.info("Predicting %d complexes (%d model/seed jobs)", len(ready), len(ready) * len(jobs))
+            run_predictions(root, ready, rows, jobs, alignments, args, on_ready=submit_score,
+                            cache=cache, cancelled=cancelled)
+            if finished:
+                return
+
+    log_path = managed_path(root, config.STAGE_LOG_PATTERN.format(stage="dockq"))
+    with (
+        log_path.open("a", encoding="utf-8") as log,
+        ThreadPoolExecutor(args.score_workers) as scoring,
+        ThreadPoolExecutor(1) as gpu,
+    ):
+        dispatch = gpu.submit(predict)
+        try:
+            try:
+                reason = prepare_msa(root, refs, args, accept)
+                if waiting:
+                    # Recover any alignments published just before a worker exited.
+                    accept(find_cached_alignments(root / config.RESULT_DIRS["msa"], waiting).values())
+                for path, seqs in missing.items():
+                    if seqs:
+                        ref = refs[path]
+                        chains = [chain for chain, seq in zip(ref.chains, ref.sequences) if seq in seqs]
+                        fail(rows[path], "msa", f"No MSA for chain(s) {', '.join(chains)}. {reason}")
+            finally:
+                queue.put(None)
+            dispatch.result()
+            # Write reports in the original reference and job order, regardless of completion order.
+            for path in refs:
+                if path in results:
+                    interfaces.extend(results[path].result())
+        finally:
+            cancelled.set()
 
 
 def write_reports(root, rows, jobs, interfaces):
@@ -235,20 +326,7 @@ def benchmark(root, files, jobs, args):
             for path in refs:
                 for row in rows[path]:
                     row["stage"] = "msa"
-            alignments, reason = prepare_msa(root, refs, args)
-            ready = {}
-            for path, ref in refs.items():
-                missing = [chain for chain, seq in zip(ref.chains, ref.sequences) if seq not in alignments]
-                if missing:
-                    fail(rows[path], "msa", f"No MSA for chain(s) {', '.join(missing)}. {reason}")
-                else:
-                    ready[path] = ref
-                    for row in rows[path]:
-                        row["stage"] = "infer"
-            if ready:
-                logging.info("Predicting %d complexes (%d model/seed jobs)", len(ready), len(ready) * len(jobs))
-                run_predictions(root, ready, rows, jobs, alignments, args)
-                score_predictions(root, ready, rows, binary, interfaces)
+            run_pipeline(root, refs, rows, jobs, args, binary, interfaces)
     except (ImportError, OSError, ValueError, RuntimeError, KeyboardInterrupt) as exc:
         reason = ("Install the benchmark extra with python -m pip install '.[bench]'"
                   if isinstance(exc, ModuleNotFoundError) and exc.name == "gemmi" else str(exc) or "Interrupted")
@@ -275,6 +353,8 @@ def main(argv=None):
     parser.add_argument("--model", choices=(*config.MODELS, "all"), action="append",
                         help=f"可重复指定模型，默认 {config.BENCH_DEFAULT_MODEL}")
     add_seed_argument(parser)
+    add_seed_batch_size(parser)
+    add_score_workers(parser)
     parser.add_argument("--batch-size", type=int, default=config.BENCH_BATCH_SIZE, metavar="N",
                         help="每个模型和种子一次最多提交多少个复合物，默认 %(default)s")
     parser.add_argument("--msa-dir", type=Path, help="复用已有 A3M，按序列匹配，缺少时自动获取")
