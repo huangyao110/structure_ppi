@@ -84,6 +84,51 @@ python -m pip install --upgrade "git+https://github.com/huangyao110/structure_pp
 
 `python main.py update` 也会升级当前 Python 环境中的软件包，随后可直接用 `structppi` 运行新版。若继续通过本地源码 `python main.py` 运行，请在克隆目录执行 `git pull --ff-only origin main` 同步源码。
 
+## SimpleFold2 初筛
+
+`screen` 对两个 FASTA 的记录做笛卡尔积，使用 Apple SimpleFold2 预测每对链的结构和 ipTM。默认使用 Apple 的 3B 检查点和种子 42。可以传入 `--msa-dir` 复用已有的本地 A3M，缺少的链使用单序列推理。Apple 的置信模型以 3B 的结构训练和验证。使用小模型时，先在自己的阳性和阴性对照上测量入围召回率。权重按 Apple 的科研许可提供。[SimpleFold2 文档](https://github.com/apple-aiml-research/ml-simplefold#confidence-scores) · [模型许可](https://github.com/apple-aiml-research/ml-simplefold/blob/main/LICENSE_MODEL)
+
+在独立的 Python 3.12 环境中安装 Apple 后端。现有 StructPPI 环境可以继续运行筛选和下游模型。默认 3B、置信模型和两个语言模型的公开权重文件共约 54 GB，首次运行前请为缓存预留空间。
+
+```bash
+conda create -n simplefold2 python=3.12 pip
+conda run -n simplefold2 python -m pip install \
+  'simplefold2 @ git+https://github.com/apple-aiml-research/ml-simplefold.git@68e42288b5b29967f73e1bb71b0d34f06ce602e8'
+export SIMPLEFOLD2_PYTHON="$(conda run -n simplefold2 python -c 'import sys; print(sys.executable)')"
+
+structppi screen -q queries.fa -t targets.fa --result-dir results/screen \
+  --top-k 10 --af-model af2 --offload-plm
+```
+
+`screen.tsv` 记录所有候选的 ipTM、排名、结构路径和失败原因。指定 `--top-k` 后，程序会在 `selected/` 写出入围配对的双链 FASTA。指定 `--af-model` 后，调用现有 `run`，结果写入 `selected/<pair>/af/`。所有候选都成功评分后才会提交下游推理。初筛阶段使用本地 MSA 或单序列，下游 `run` 按原有配置获取缺失的 MSA。
+
+默认 `--sampler cuda-graph` 保留 Apple 的权重、扩散步数和数值精度，在同一候选的采样步中复用 CUDA Graph，并从 CPU 调度分支，避免逐步读取 GPU 标量。用 `--sampler reference` 与 Apple 原版采样器对照，每次使用新的结果目录。上游 `run_metadata.json` 记录每对链的 `sample_s`、`confidence_s` 和峰值 GPU 显存。冷启动还包含 Triton 编译和权重加载，比较吞吐时应分别记录。显存受限时可用 `--offload-plm`，代价是额外的 CPU/GPU 权重传输。
+
+CUDA Graph 路径运行在 Apple 的 PyTorch 后端。现有 `cf-ef2` 的语言模型接口聚合 37 个状态，Apple 的 SimpleFold2 使用 81 个 ESM-C 状态和单独的 E1 分支。移植为独立 C++/CUDA 可执行文件需要适配语言模型接口、权重、结构主干及置信模型。[LocalFold ESMFold2 接口](https://github.com/sokrypton/colabfold-cuda/blob/d136a12e8f5b71f02815318601f29fe069fb5177/ef2/src/shim.cuh) · [Apple 语言模型维度](https://github.com/apple-aiml-research/ml-simplefold/blob/68e42288b5b29967f73e1bb71b0d34f06ce602e8/simplefold2/model/plm/dims.py)
+
+## 单机多 GPU 推理
+
+`infer`、`run`、`bench` 和 `screen` 接受 `--devices`。编号从当前作业可见设备的 0 开始。例如作业环境设置 `CUDA_VISIBLE_DEVICES=5,3` 时，`--devices 0,1` 分别分派到卡 5 和卡 3。省略此参数沿用原来的单卡执行方式。
+
+```bash
+# 两张卡分担模型和种子，已有的单卡结果可继续复用
+structppi run -q query.fa -t target.fa -o results/pair \
+  --model af2 --model boltz-2 --seed 11 22 33 44 --devices 0,1
+
+# 四张卡分担参考复合物，MSA 就绪后即可开始推理
+structppi bench -i references/ -o results/bench --model esmfold2 --devices 0,1,2,3
+
+# 每卡一个 SimpleFold2 副本，全部候选按 ipTM 排序后复筛前 20 对
+structppi screen -q queries.fa -t targets.fa -o results/screen4 \
+  --devices 0,1,2,3 --top-k 20 --af-model boltz-2 --offload-plm
+```
+
+默认每个任务独占一张卡。若单个长复合物需要跨卡，可给 Boltz-2、Mol-1 或 ESMFold2 指定 `--devices 0,1 --gpus-per-fold 2`。四张卡加 `--gpus-per-fold 2` 会形成两个互不重叠的双卡组。每个跨卡预测单独调用支持 `--gpus=N` 的原生后端。分片宽度写入预测元数据，比较不同宽度时请使用不同结果目录。
+
+在 `screen` 中，`--gpus-per-fold` 仅作用于 AF-like 复筛。初筛按双链总长度的平方均衡分片，每个副本只加载一次 predictor。多分片的查询、日志及 Apple 元数据在 `simplefold2/shard_*/`。开启 `--offload-plm` 时会按估算的主机可用内存限制副本数，也可用 `--screen-workers N` 设置上限。复筛共用 `--msa-cpu` 和 `--score-workers` 的并发预算。
+
+可选的 `--gpu-profile /data/structppi/gpu-history.jsonl` 在原生推理期间记录卡组、长度和 MSA 深度区间、模型参数、批次墙钟时间和显存样本。后续运行使用同一文件，可按历史耗时和可用显存选择卡组。显存由 `nvidia-smi` 对后端进程和子进程抽样，短时峰值可能漏采。初筛的耗时及显存可查 Apple 的 `run_metadata.json`。[调度设计与性能验收](doc/multi_gpu_inference.md)
+
 ## 模型与参数
 
 `--model` 选择模型，可以重复指定。`--model all` 会运行表中的五个模型。下表是项目显式传入的默认参数，其余设置由 CUDA 后端和检查点决定。

@@ -32,6 +32,11 @@ SUBCOMMANDS = {
         "help": "在同一个结果目录依次运行 MSA、推理和评分",
         "example": "python main.py run -q query.fa -t target.fa --model af2 -o results/",
     },
+    "screen": {
+        "script": "scripts/simplefold2_screen.py",
+        "help": "用 SimpleFold2 初筛双链候选，可提交入围配对至 AF-like 模型",
+        "example": "python main.py screen -q queries.fa -t targets.fa -o results/screen --top-k 10 --af-model af2",
+    },
     "bench": {
         "script": "scripts/bench.py",
         "help": "从每个 PDB/mmCIF 自动读取蛋白质复合物，批量预测结构并计算 DockQ",
@@ -131,6 +136,9 @@ def run_subcommand(sub_cmd: str, script_args: list[str]) -> int:
         script_args = script_args[1:]
     if sub_cmd in {"create", "doctor", "update"}:
         return environment.main([sub_cmd, *script_args])
+    if sub_cmd == "screen":
+        package = f"{__package__}.scripts" if __package__ else "scripts"
+        return importlib.import_module(f"{package}.{script_path.stem}").main(script_args)
     try:
         environment.apply_runtime(sub_cmd)
     except (OSError, ValueError) as exc:

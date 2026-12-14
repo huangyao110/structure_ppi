@@ -17,9 +17,11 @@ from tempfile import TemporaryDirectory
 
 if __package__:
     from . import config
+    from .gpu_schedule import add_gpu_arguments, device_groups
     from .run_report import EVENT_PREFIX, RunReport, predictions
 else:
     import config
+    from gpu_schedule import add_gpu_arguments, device_groups
     from run_report import EVENT_PREFIX, RunReport, predictions
 
 
@@ -296,9 +298,11 @@ def run_individual_stage(stage: str, args: list[str], trim: list[str] | None = N
 def main(argv=None) -> int:
     if __package__:
         from .calc_ipsae import ScorePool
+        from .infer_cuda import check_sharded_backends
         from .utils import protein_records
     else:
         from calc_ipsae import ScorePool
+        from infer_cuda import check_sharded_backends
         from utils import protein_records
 
     parser = argparse.ArgumentParser(prog="main.py run", description=__doc__)
@@ -309,6 +313,7 @@ def main(argv=None) -> int:
     parser.add_argument("--model", choices=(*config.MODELS, "all"), action="append", required=True)
     add_seed_argument(parser)
     add_seed_batch_size(parser)
+    add_gpu_arguments(parser)
     add_score_workers(parser)
     add_trim_arguments(parser)
     parser.add_argument("--cuda-dir", type=Path, help="Directory with the built colabfold-cuda executables")
@@ -329,6 +334,7 @@ def main(argv=None) -> int:
         query, target = (args.query.expanduser().resolve(), args.target.expanduser().resolve())
         queries, targets = protein_records(query), protein_records(target)
         jobs = list(predictions(args.model, args.seed))
+        device_groups(args, {job.model for job in jobs})
         pairs = len(queries) * len(targets)
         unique = len({seq for _, seq in queries + targets})
         model_count = len({job.model for job in jobs})
@@ -337,6 +343,8 @@ def main(argv=None) -> int:
               f"{pairs * len(jobs)} predictions.", flush=True)
         if args.dry_run:
             return 0
+        if args.gpus_per_fold > 1:
+            check_sharded_backends({job.model for job in jobs}, args.cuda_dir)
         if pairs != 1:
             raise ValueError("Multi-record FASTAs support --dry-run planning. Execution requires one query and one target.")
         with result_directory(args.result_dir) as root:
@@ -349,6 +357,10 @@ def main(argv=None) -> int:
             if args.msa_server is not None:
                 msa.extend(["--msa-server", args.msa_server])
             infer = [*inputs, "--report-partial", "--seed-batch-size", str(args.seed_batch_size)]
+            if args.devices is not None:
+                infer.extend(["--devices", args.devices, "--gpus-per-fold", str(args.gpus_per_fold)])
+            if args.gpu_profile:
+                infer.extend(["--gpu-profile", str(args.gpu_profile.expanduser().resolve())])
             trim = trim_options(args, use_local_msa=True)
             if trim is not None:
                 infer.append("--trim-disorder")

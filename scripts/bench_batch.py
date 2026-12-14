@@ -74,7 +74,7 @@ def pending_folds(root, group, locks, log):
     return pending
 
 
-def fold_chunk(root, groups, binary, weights, log, cancelled):
+def fold_chunk(root, groups, binary, weights, log, cancelled, devices=None):
     # Recheck under the actual publication locks. A concurrent run may have
     # completed some seeds since planning, making their seed sets different.
     with ExitStack() as locks:
@@ -89,14 +89,16 @@ def fold_chunk(root, groups, binary, weights, log, cancelled):
                              batch[0][0].metadata["model"], len(batch), seeds)
             if cancelled and cancelled.is_set():
                 raise KeyboardInterrupt
-            for fold, method, error in dispatch_folds(binary, weights, batch, resume=True, log=log, cancelled=cancelled):
+            for fold, method, error in dispatch_folds(binary, weights, batch, resume=True, log=log,
+                                                      cancelled=cancelled, devices=devices):
                 if error is None:
                     fold.ready(root, method)
                 else:
                     fold.failed(error, log)
 
 
-def run_predictions(root, references, rows, jobs, alignments, args, *, on_ready=None, cache=None, cancelled=None):
+def run_predictions(root, references, rows, jobs, alignments, args, *, on_ready=None, cache=None, cancelled=None,
+                    devices=None):
     """Dispatch a set of MSA-ready cases. Notify the scorer only after releasing case locks."""
     cuda_dir = args.cuda_dir or os.environ.get(config.CUDA_DIR_ENV)
     cuda_dir = Path(cuda_dir) if cuda_dir else None
@@ -110,8 +112,12 @@ def run_predictions(root, references, rows, jobs, alignments, args, *, on_ready=
             notified.add(path)
             on_ready(path)
 
-    log_path = managed_path(root, config.STAGE_LOG_PATTERN.format(stage="infer"))
+    gpu_count = len(devices) if devices else 1
+    stage = "infer" if devices is None else f"infer-gpu-{args.device_groups.index(devices)}"
+    log_path = managed_path(root, config.STAGE_LOG_PATTERN.format(stage=stage))
     with log_path.open("a", encoding="utf-8", buffering=1) as log:
+        if devices:
+            print(f"CUDA_VISIBLE_DEVICES={','.join(devices)}", file=log)
         for model, items in groupby(enumerate(jobs), key=lambda item: item[1].model):
             if cancelled and cancelled.is_set():
                 raise KeyboardInterrupt
@@ -145,7 +151,7 @@ def run_predictions(root, references, rows, jobs, alignments, args, *, on_ready=
                         row = rows[path][index]
                         row["stage"] = "infer"
                         target = managed_path(root, folder / job.name)
-                        info = prediction_metadata(model, binary, identity, digests, weights, job.seed)
+                        info = prediction_metadata(model, binary, identity, digests, weights, job.seed, gpu_count)
                         group.append(BenchFold(ref.sequences, a3ms, target, info, path, row))
                     if any(f.target.exists() for f in group):
                         with ExitStack() as locks:
@@ -165,6 +171,8 @@ def run_predictions(root, references, rows, jobs, alignments, args, *, on_ready=
             help_text = cache.capabilities.get(binary, "")
             batch_size = args.batch_size if "--batch=" in help_text else 1
             width = seed_group_size(model, help_text, seed_limit)
+            if gpu_count > 1:
+                batch_size = width = 1
             batches = defaultdict(list)
             for group in cases:
                 for start in range(0, len(group), width):
@@ -173,7 +181,7 @@ def run_predictions(root, references, rows, jobs, alignments, args, *, on_ready=
             for groups in batches.values():
                 for start in range(0, len(groups), batch_size):
                     chunk = groups[start:start + batch_size]
-                    fold_chunk(root, chunk, binary, weights, log, cancelled)
+                    fold_chunk(root, chunk, binary, weights, log, cancelled, devices)
                     for group in chunk:
                         notify(group[0].reference)
             completed = sum("inference" in rows[path][idx] for path in references for idx, _ in indexed)

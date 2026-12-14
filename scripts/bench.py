@@ -5,10 +5,12 @@ import io
 import json
 import logging
 import math
+import os
 import shlex
 import shutil
 import subprocess
 import sys
+import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -21,7 +23,10 @@ from typing import TextIO
 
 if __package__:
     from . import config
+    from .gpu_profile import shape
+    from .gpu_schedule import add_gpu_arguments, device_groups, load_history
     from .bench_batch import BatchCache, run_predictions
+    from .infer_cuda import check_sharded_backends, find_binary
     from .msa_cache import a3m_query, find_cached_alignments
     from .run_report import predictions, write_table
     from .utils import file_sha256, md5_str, scoring_environment
@@ -29,7 +34,10 @@ if __package__:
                            managed_path, register_inputs, result_directory, run_logged_stage)
 else:
     import config
+    from gpu_profile import shape
+    from gpu_schedule import add_gpu_arguments, device_groups, load_history
     from bench_batch import BatchCache, run_predictions
+    from infer_cuda import check_sharded_backends, find_binary
     from msa_cache import a3m_query, find_cached_alignments
     from run_report import predictions, write_table
     from utils import file_sha256, md5_str, scoring_environment
@@ -215,17 +223,35 @@ def score_case(root, path, ref, entries, binary, log, log_lock, cancelled):
 
 
 def run_pipeline(root, refs, rows, jobs, args, binary, interfaces):
-    """Feed one GPU dispatcher from published A3Ms and hand completed cases to DockQ."""
+    """Give each ready case to one GPU group and score it as soon as its lock is released."""
     missing = {path: set(ref.sequences) for path, ref in refs.items()}
     waiting = defaultdict(list)
     for path, seqs in missing.items():
         for seq in seqs:
             waiting[seq].append(path)
     alignments = {}
+    groups = getattr(args, "device_groups", (None,))
     queue = Queue()
     results = {}
     log_lock = Lock()
     cancelled = Event()
+    history = load_history(args, groups) if getattr(args, "gpu_profile", None) else None
+    shapes = {}
+    ready_since = {}
+    plan = []
+    if history:
+        cuda_dir = args.cuda_dir or os.environ.get(config.CUDA_DIR_ENV)
+        for model in dict.fromkeys(job.model for job in jobs):
+            spec = config.MODELS[model]
+            try:
+                executable = find_binary(spec.binary, Path(cuda_dir) if cuda_dir else None)
+                version = executable.stat().st_mtime_ns
+            except OSError:
+                version = None
+            params = {k: v for k, v in spec.inference_defaults.items() if k != "seed"}
+            if args.gpus_per_fold > 1:
+                params["gpus"] = args.gpus_per_fold
+            plan.append((spec.checkpoint, version, params, sum(job.model == model for job in jobs)))
 
     def accept(paths):
         ready = []
@@ -240,43 +266,95 @@ def run_pipeline(root, refs, rows, jobs, args, binary, interfaces):
                 if not missing[ref_path]:
                     ready.append(ref_path)
         if ready:
-            queue.put(ready)
+            if history:
+                for path in ready:
+                    seqs = refs[path].sequences
+                    shapes[path] = shape(seqs, [alignments[s] for s in seqs], plan)
+                    ready_since[path] = time.monotonic()
+            queue.put(("ready", ready))
 
     def submit_score(path):
         if not cancelled.is_set() and any(row["status"] == "predicted" for row in rows[path]):
-            results[path] = scoring.submit(score_case, root, path, refs[path], rows[path], binary, log, log_lock, cancelled)
+            queued = time.monotonic()
 
-    def predict():
-        cache = BatchCache()
-        while True:
-            available = queue.get()
-            if available is None or cancelled.is_set():
-                return
-            # Combine cases that became ready while the preceding CUDA call ran.
-            finished = False
-            while True:
-                try:
-                    more = queue.get_nowait()
-                except Empty:
-                    break
-                if more is None:
-                    finished = True
-                    break
-                available.extend(more)
-            ready = {path: refs[path] for path in sorted(available)}
-            logging.info("Predicting %d complexes (%d model/seed jobs)", len(ready), len(ready) * len(jobs))
+            def score():
+                if history:
+                    logging.info("%s: DockQ queue wait %.3fs", path.name, time.monotonic() - queued)
+                return score_case(root, path, refs[path], rows[path], binary, log, log_lock, cancelled)
+
+            results[path] = scoring.submit(score)
+
+    caches = {group: BatchCache() for group in groups}
+
+    def predict(devices, paths):
+        ready = {path: refs[path] for path in paths}
+        logging.info("Predicting %d complexes (%d model/seed jobs)", len(ready), len(ready) * len(jobs))
+
+        def run():
             run_predictions(root, ready, rows, jobs, alignments, args, on_ready=submit_score,
-                            cache=cache, cancelled=cancelled)
-            if finished:
-                return
+                            cache=caches[devices], cancelled=cancelled, **({"devices": devices} if devices else {}))
+        if history:
+            def computed(_):
+                return all(r.get("inference") in ("native_batch", "individual") for p in paths for r in rows[p])
+            delay = time.monotonic() - min(ready_since[path] for path in paths)
+            history.measure(devices, [shapes[path] for path in paths], run, computed, queue_seconds=delay)
+        else:
+            run()
+
+    def dispatch_ready():
+        idle = list(groups)
+        pending = []
+        active = {}
+        ended = False
+        with ThreadPoolExecutor(len(groups)) as workers:
+            try:
+                while not cancelled.is_set():
+                    events = [queue.get()]
+                    while True:
+                        try:
+                            events.append(queue.get_nowait())
+                        except Empty:
+                            break
+                    for kind, data in events:
+                        if kind == "ready":
+                            pending.extend(data)
+                        elif kind == "done":
+                            idle.append(active.pop(data))
+                            data.result()
+                        else:
+                            ended = True
+                    pending.sort(key=(lambda p: -sum(map(len, refs[p].sequences))) if len(groups) > 1 else None)
+                    while pending and idle and not cancelled.is_set():
+                        limit = (min(args.batch_size, math.ceil(len(pending) / len(idle)))
+                                 if len(groups) > 1 else len(pending))
+                        if history:
+                            choice = history.choose(idle, [shapes[p] for p in pending])
+                            if choice is None:
+                                break
+                            first, group = choice
+                            paths = [p for p in pending if shapes[p] == shapes[pending[first]]][:limit]
+                            selected = set(paths)
+                            pending = [p for p in pending if p not in selected]
+                        else:
+                            group = idle[0]
+                            paths, pending = pending[:limit], pending[limit:]
+                        idle.remove(group)
+                        future = workers.submit(predict, group, paths)
+                        active[future] = group
+                        future.add_done_callback(lambda f: queue.put(("done", f)))
+                    if ended and not pending and not active:
+                        return
+            except BaseException:
+                cancelled.set()
+                raise
 
     log_path = managed_path(root, config.STAGE_LOG_PATTERN.format(stage="dockq"))
     with (
         log_path.open("a", encoding="utf-8") as log,
         ThreadPoolExecutor(args.score_workers) as scoring,
-        ThreadPoolExecutor(1) as gpu,
+        ThreadPoolExecutor(1) as coordinator,
     ):
-        dispatch = gpu.submit(predict)
+        dispatcher = coordinator.submit(dispatch_ready)
         try:
             try:
                 reason = prepare_msa(root, refs, args, accept)
@@ -289,8 +367,8 @@ def run_pipeline(root, refs, rows, jobs, args, binary, interfaces):
                         chains = [chain for chain, seq in zip(ref.chains, ref.sequences) if seq in seqs]
                         fail(rows[path], "msa", f"No MSA for chain(s) {', '.join(chains)}. {reason}")
             finally:
-                queue.put(None)
-            dispatch.result()
+                queue.put(("end", None))
+            dispatcher.result()
             # Write reports in the original reference and job order, regardless of completion order.
             for path in refs:
                 if path in results:
@@ -354,6 +432,7 @@ def main(argv=None):
                         help=f"可重复指定模型，默认 {config.BENCH_DEFAULT_MODEL}")
     add_seed_argument(parser)
     add_seed_batch_size(parser)
+    add_gpu_arguments(parser)
     add_score_workers(parser)
     parser.add_argument("--batch-size", type=int, default=config.BENCH_BATCH_SIZE, metavar="N",
                         help="每个模型和种子一次最多提交多少个复合物，默认 %(default)s")
@@ -378,6 +457,9 @@ def main(argv=None):
     try:
         files = reference_files(args.input)
         jobs = list(predictions(args.model or [config.BENCH_DEFAULT_MODEL], args.seed))
+        args.device_groups = device_groups(args, {job.model for job in jobs})
+        if args.gpus_per_fold > 1:
+            check_sharded_backends({job.model for job in jobs}, args.cuda_dir)
         with result_directory(args.result_dir) as root:
             log = managed_path(root, config.STAGE_LOG_PATTERN.format(stage="bench"))
             logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s",
