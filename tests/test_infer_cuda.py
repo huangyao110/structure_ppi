@@ -50,8 +50,8 @@ ATOM 2 CA GLY B 1 3.8 0.0 0.0
 """)
 else:
     assert out.suffix == ".pdb"
-    first_residue = "UNK" if runner == "cf-af2" else "GLY"
-    cb = "ATOM      2  CB  UNK A   1       0.000   0.000   0.000  1.00 90.00           C\\n" if runner == "cf-af2" else ""
+    first_residue = "GLY"
+    cb = "ATOM      2  N   GLY A   1       0.000   0.000   0.000  1.00 90.00           C\\n" if runner == "cf-af2" else ""
     out.write_text(f"""ATOM      1  CA  {first_residue} A   1       0.000   0.000   0.000  1.00 90.00           C
 {cb}TER
 ATOM      4  CA  GLY B   1       3.800   0.000   0.000  1.00 95.00           C
@@ -450,7 +450,7 @@ def test_run_uses_project_config_for_backend_and_output_layout(tmp_path, monkeyp
     entrypoint = checkout / "main.py"
     shutil.copyfile(ENTRYPOINT, entrypoint)
     names = ("__init__", "config", "utils", "environment", "msa", "msa_cache", "msa_client", "workflow", "run_report",
-             "infer_cuda", "gpu_schedule", "gpu_profile", "calc_ipsae", "ipsae")
+             "infer_cuda", "prediction_io", "gpu_schedule", "gpu_profile", "calc_ipsae", "ipsae")
     for name in names:
         shutil.copyfile(ENTRYPOINT.parent / f"scripts/{name}.py", scripts / f"{name}.py")
     settings = scripts / "config.py"
@@ -780,10 +780,9 @@ def test_run_stops_on_failed_msa_and_records_skipped_steps(tmp_path, msa_server)
         assert not (root / stage).exists()
 
 
-def test_run_trims_both_chains_before_inference(tmp_path, monkeypatch):
+def setup_disopred(tmp_path, monkeypatch):
     from scripts.trim_disorder import DATA_FILES
 
-    root = tmp_path / "results"
     disopred = tmp_path / "tools"
     bins = disopred / "bin"
     bins.mkdir(parents=True)
@@ -809,6 +808,12 @@ Path("profile.chk").write_text('seq-data iupacaa "' + Path("master.fa").read_tex
     for name in ("diso_neu_net", "diso_neighb"):
         make_runner(bins / name, 'print("fixture")')
     make_runner(bins / "combine", read_master + 'for i, aa in enumerate(s, 1): print(i, aa, "." if aa == "G" else "*", 0.5)')
+    return disopred
+
+
+def test_run_trims_both_chains_before_inference(tmp_path, monkeypatch):
+    root = tmp_path / "results"
+    disopred = setup_disopred(tmp_path, monkeypatch)
     make_runner(tmp_path / "cf-af2", FAKE_CUDA + '''
 assert Path("A.a3m").read_text().splitlines()[-1] == "A"
 assert Path("B.a3m").read_text().splitlines()[-1] == "C"

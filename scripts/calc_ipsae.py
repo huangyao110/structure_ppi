@@ -13,11 +13,13 @@ from tqdm import tqdm
 if __package__:
     from . import config
     from .utils import file_sha256, score_sidecars, scoring_environment
+    from .prediction_io import artifact_digests
     from .run_report import EVENT_PREFIX
     from .workflow import add_output_arguments, add_score_workers, nonnegative_float, run_individual_stage
 else:
     import config
     from utils import file_sha256, score_sidecars, scoring_environment
+    from prediction_io import artifact_digests
     from run_report import EVENT_PREFIX
     from workflow import add_output_arguments, add_score_workers, nonnegative_float, run_individual_stage
 
@@ -136,7 +138,8 @@ def score_prediction(pae_file: Path, structure_file: Path, pae_cutoff: float, di
           for path in score_sidecars(pae_file)),
     ])
     details = (output_txt.with_suffix(".pml"), output_txt.with_name(output_txt.stem + "_byres.txt"))
-    if (cache_file.is_file() and cache_file.read_text(encoding="utf-8") == cache_key
+    if (cache_file.is_file() and output_txt.is_file()
+            and cache_file.read_bytes() == (cache_key + "\n" + file_sha256(output_txt)).encode()
             and all(path.is_file() and path.stat().st_size for path in details)):
         scores = cached_scores(output_txt)
         if scores is not None:
@@ -156,7 +159,7 @@ def score_prediction(pae_file: Path, structure_file: Path, pae_cutoff: float, di
         for report in staged.parent.iterdir():
             report.replace(output_txt.parent / report.name)
         staged_key = staged.parent / cache_file.name
-        staged_key.write_text(cache_key, encoding="utf-8")
+        staged_key.write_text(cache_key + "\n" + file_sha256(output_txt), encoding="utf-8")
         staged_key.replace(cache_file)
     return output_txt, scores
 
@@ -175,6 +178,8 @@ def score_sample(path, pae_cutoff, dist_cutoff, details_dir, scorer_digest):
             manifest = path / config.PREDICTION_FILENAME
             if files["json"].name == config.CONFIDENCE_SUMMARY_FILENAME and manifest.is_file():
                 prediction = read_json(manifest)
+                if "artifacts" in prediction and artifact_digests(path) != prediction["artifacts"]:
+                    raise ValueError(f"Prediction artifact checksum mismatch in {path}")
                 if "parameters" in prediction:
                     raw.update(model=prediction["model"], seed=prediction["parameters"]["seed"])
             summary = raw
@@ -260,7 +265,7 @@ def calc_ipsae(
     return data
 
 
-def main(argv=None, *, pool=None, emit=print):
+def main(argv=None, *, pool=None, emit=print, requested=None):
     def error(message):
         if emit is print:
             print(message, file=sys.stderr)
@@ -297,6 +302,11 @@ def main(argv=None, *, pool=None, emit=print):
         fields = ["ipsae", "ipsae_error", "pae_cutoff", "dist_cutoff"]
         reported = scores[fields].astype("string").fillna("").to_dict(orient="index")
         emit(EVENT_PREFIX + json.dumps({"scores": reported}))
+    if requested is not None:
+        historical = scores.loc[~scores.index.isin(requested) & scores["ipsae"].isna()]
+        for name, reason in historical["ipsae_error"].items():
+            emit(f"Warning: historical prediction {name}: {reason}")
+        scores = scores.reindex(list(requested))
     if scores.empty:
         error("score: no predictions to score")
         return 1

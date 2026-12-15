@@ -155,7 +155,7 @@ def ensure_alignments(
     records: list[tuple[str, str]], output: Path, n_cpu: int = 1,
     timeout: int = config.MSA_TIMEOUT, split_depth: int = config.MSA_HASH_DEPTH, *,
     msa_server: str | None = None, combined_log: bool = False, strict: bool = True,
-    msa_dir: Path | None = None, on_ready=None,
+    msa_dir: Path | None = None, on_ready=None, offline=False,
 ) -> dict[str, Path]:
     headers_by_sequence = {}
     for header, sequence in records:
@@ -174,7 +174,9 @@ def ensure_alignments(
             on_ready(alignments.values())
         missing = [sequence for sequence in headers_by_sequence if sequence not in alignments]
         logging.info("MSA cache: %d reused, %d missing", len(alignments), len(missing))
-        if missing:
+        if missing and offline:
+            logging.error("Offline MSA cache miss for %d sequence(s)", len(missing))
+        if missing and not offline:
             with TemporaryDirectory(prefix=config.MSA_WORK_PREFIX, dir=output) as temporary:
                 tasks = []
                 for index, sequence in enumerate(missing, 1):
@@ -201,7 +203,7 @@ def run_msa_parallel(
     fasta_files: list[Path], save_dir: Path, n_cpu: int = 1, timeout: int = config.MSA_TIMEOUT,
     split_depth: int = config.MSA_HASH_DEPTH, *, msa_server: str | None = None,
     combined_log: bool = False,
-    strict: bool = False, msa_dir: Path | None = None, on_ready=None,
+    strict: bool = False, msa_dir: Path | None = None, on_ready=None, offline=False,
 ) -> list[Path]:
     sources = []
     for path in fasta_files:
@@ -215,7 +217,7 @@ def run_msa_parallel(
     records = [(header, sequence) for _, header, sequence in sources]
     alignments = ensure_alignments(records, Path(save_dir), n_cpu, timeout, split_depth,
                                   msa_server=msa_server, combined_log=combined_log, strict=strict,
-                                  msa_dir=msa_dir, on_ready=on_ready)
+                                  msa_dir=msa_dir, on_ready=on_ready, offline=offline)
     for path, header, sequence in sources:
         if sequence in alignments:
             logging.info("%s %s -> %s", path, header, alignments[sequence])
@@ -275,6 +277,7 @@ def main(argv=None):
     parser.add_argument('--depth', type=int, default=config.MSA_HASH_DEPTH,
                        help='统一 hash 分片深度 (默认: %(default)s)')
     parser.add_argument('--msa-server', help='仅使用指定服务。默认优先 ColabFold，失败时切换到 DeepFold plmMSA')
+    parser.add_argument("--msa-offline", action="store_true", help="Use cached alignments only, never submit missing sequences")
     parser.add_argument('--msa-dir', type=Path, help='从共享目录导入已校验的 MSA，只补齐缺失项')
     parser.add_argument('--report-events', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--combined-log', action='store_true', help=argparse.SUPPRESS)
@@ -295,7 +298,7 @@ def main(argv=None):
     options = dict(
         n_cpu=args.cpu, timeout=args.timeout, split_depth=args.depth,
         msa_server=args.msa_server, combined_log=args.combined_log, msa_dir=args.msa_dir,
-        on_ready=report_alignments if args.report_events else None,
+        on_ready=report_alignments if args.report_events else None, offline=args.msa_offline,
     )
     try:
         if args.query is not None:

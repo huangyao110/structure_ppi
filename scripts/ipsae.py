@@ -68,6 +68,8 @@ dist_cutoff =      float(sys.argv[4])
 pae_string = f"{int(pae_cutoff):02d}" if pae_cutoff.is_integer() else str(pae_cutoff)
 dist_string = f"{int(dist_cutoff):02d}" if dist_cutoff.is_integer() else str(dist_cutoff)
 
+plddt_file_path, summary_file_path = score_sidecars(Path(pae_file_path))
+simplefold2 = pae_file_path.endswith("_pae.npz") and plddt_file_path is None
 if pdb_path.endswith(".pdb") and pae_file_path.endswith(".json"):
     pdb_stem=pdb_path.replace(".pdb","")
     af2 =    True
@@ -82,11 +84,11 @@ elif pdb_path.endswith(".cif") and pae_file_path.endswith(".json"):
     boltz =  False
     cif =    True
 
-elif pdb_path.endswith(".cif") and pae_file_path.endswith(".npz"):  # Boltz1/2 in cif format
+elif pdb_path.endswith(".cif") and pae_file_path.endswith(".npz"):
     pdb_stem=pdb_path.replace(".cif","")
     af2 =    False
-    af3 =    False
-    boltz  = True
+    af3 = simplefold2  # Same token mapping as AF3, with pLDDT in the structure
+    boltz = not simplefold2
     cif =    True
 
 elif pdb_path.endswith(".pdb") and pae_file_path.endswith(".npz"):  # Boltz1/2 in pdb format
@@ -434,7 +436,6 @@ for chain1 in unique_chains:
         else:
             chain_pair_type[chain1][chain2]='protein'
 
-plddt_file_path, summary_file_path = score_sidecars(Path(pae_file_path))
 
 # Load AF2, AF3, or BOLTZ data and extract plddt and pae_matrix (and ptm_matrix if available)
 if af2:
@@ -494,6 +495,8 @@ if boltz:
     if os.path.exists(pae_file_path):
         data_pae = np.load(pae_file_path)
         pae_matrix_boltz=np.array(data_pae['pae'])
+        if pae_matrix_boltz.shape != (len(token_mask), len(token_mask)):
+            raise ValueError("Boltz PAE dimensions do not match structure tokens")
         pae_matrix = pae_matrix_boltz[np.ix_(token_array.astype(bool), token_array.astype(bool))]
 
     else:
@@ -523,7 +526,10 @@ if af3:
     #   confidences.json
     #   summary_confidences.json
     #   model1.cif
-    if os.path.exists(pae_file_path):
+    if simplefold2:
+        with np.load(pae_file_path, allow_pickle=False) as archive:
+            data = {key: archive[key] for key in ("pae", "token_chain_ids", "token_res_ids")}
+    elif os.path.exists(pae_file_path):
         with open(pae_file_path, 'r') as file:
             data = json.load(file)
     else:
@@ -534,8 +540,8 @@ if af3:
         atom_plddts=np.array(data['atom_plddts'])
         plddt=atom_plddts[CA_atom_num]  # pull out residue plddts from Calpha atoms
         cb_plddt=atom_plddts[CB_atom_num]  # pull out residue plddts from Cbeta atoms for pDockQ
-    elif "token_plddts" in data:
-        # Native ESMFold2 stores per-atom pLDDT in the structure B factors.
+    elif simplefold2 or "token_plddts" in data:
+        # SimpleFold2 and native ESMFold2 store per-atom pLDDT in the structure B factors.
         plddt = np.array([res['b_factor'] for res in residues], dtype=float)
         cb_plddt = np.array([res['b_factor'] for res in cb_residues], dtype=float)
     else:
@@ -546,18 +552,24 @@ if af3:
     # Modified residues have separate tokens for each atom, so need to pull out Calpha atom as token
     # Skip ligands
     if 'pae' in data:
-        pae_matrix_af3 = np.array(data['pae'])
+        pae_matrix_af3 = np.asarray(data['pae'])
     else:
         print("no PAE data in AF3 json file; quitting")
         sys.exit()
 
     # Native protein-only outputs can give the exact residue order, including UNK.
-    token_positions = list(zip(data.get('token_chain_ids', []), data.get('token_res_ids', [])))
+    token_positions = None
+    if "token_chain_ids" in data or "token_res_ids" in data:
+        token_positions = list(zip(data["token_chain_ids"], data["token_res_ids"], strict=True))
     residue_positions = [(res['chainid'], res['resnum']) for res in residues]
     if pae_matrix_af3.shape == (numres, numres) and token_positions == residue_positions:
         pae_matrix = pae_matrix_af3
     else:
         token_array = np.array(token_mask, dtype=bool)
+        if pae_matrix_af3.shape != (len(token_mask), len(token_mask)):
+            raise ValueError("PAE dimensions do not match structure tokens")
+        if token_positions is not None and [p for p, keep in zip(token_positions, token_mask, strict=True) if keep] != residue_positions:
+            raise ValueError("PAE token order does not match structure residues")
         pae_matrix = pae_matrix_af3[np.ix_(token_array, token_array)]
     # Get iptm matrix from AF3 summary_confidences file
     iptm_af3 = {chain1: {chain2: np.nan for chain2 in unique_chains if chain1 != chain2} for chain1 in unique_chains}
@@ -570,12 +582,21 @@ if af3:
             for nchain1, chain1 in enumerate(unique_chains):
                 for nchain2, chain2 in enumerate(unique_chains):
                     if chain1 == chain2: continue
-                    pair_iptm = af3_chain_pair_iptm_data[nchain1][nchain2]
+                    if simplefold2:
+                        pair_iptm = af3_chain_pair_iptm_data.get(chain1, {}).get(chain2)
+                    else:
+                        pair_iptm = af3_chain_pair_iptm_data[nchain1][nchain2]
                     if pair_iptm is not None:
                         iptm_af3[chain1][chain2] = pair_iptm
     else:
         print("AF3 summary file does not exist: ", summary_file_path)
 
+
+if (pae_matrix.shape != (numres, numres) or not np.isfinite(pae_matrix).all()
+        or (pae_matrix < 0).any()):
+    raise ValueError("Invalid PAE matrix")
+if not np.isfinite(coordinates).all() or not np.isfinite(plddt).all() or not np.isfinite(cb_plddt).all():
+    raise ValueError("Invalid coordinates or pLDDT")
 
 # Release the decoded JSON (including unused contact probabilities) before allocating pair blocks.
 if af2 or af3:
@@ -778,7 +799,9 @@ for chain1 in unique_chains:
         n0res[chain1][chain2]=n0res_byres[chain1][chain2][max_index]
         d0res[chain1][chain2]=d0res_byres[chain1][chain2][max_index]
 
-        # pick maximum value for each chain pair for each iptm/ipsae type
+# File order need not match lexical order. Reduce only after both directions exist.
+for chain1 in unique_chains:
+    for chain2 in unique_chains:
         if chain1 > chain2:
             maxvalue=max(iptm_d0chn_asym[chain1][chain2], iptm_d0chn_asym[chain2][chain1])
             if maxvalue==iptm_d0chn_asym[chain1][chain2]: maxres=iptm_d0chn_asymres[chain1][chain2]

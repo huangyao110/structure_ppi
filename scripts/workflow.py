@@ -179,7 +179,7 @@ def run_stage(stage: str, root: Path, args: list[str], skip_reason: str | None =
 
 def run_logged_stage(stage: str, root: Path, args: list[str], *, log_root: Path | None = None,
                      skip_reason: str | None = None, report: RunReport | None = None,
-                     scoring=None, on_msa=None) -> tuple[int, str]:
+                     scoring=None, on_msa=None, current_jobs=False) -> tuple[int, str]:
     log_path = managed_path(log_root or root, config.STAGE_LOG_PATTERN.format(stage=stage))
     print(f"[{stage}] Logging to {log_path}", flush=True)
     with log_path.open("a", encoding="utf-8", buffering=1) as log:
@@ -229,7 +229,8 @@ def run_logged_stage(stage: str, root: Path, args: list[str], *, log_root: Path 
                         from calc_ipsae import main as score_main
                     if scoring:
                         print(f"Submitted during inference: {len(scoring.pending)}. Elapsed time covers finalization.", file=log)
-                    returncode = score_main(options, pool=scoring, emit=receive)
+                    requested = report.rows if report and (scoring or current_jobs) else None
+                    returncode = score_main(options, pool=scoring, emit=receive, requested=requested)
                 else:
                     command = [sys.executable, "-u", str(SCRIPT_DIR / STAGE_SCRIPTS[stage]), *options]
                     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -313,11 +314,13 @@ def main(argv=None) -> int:
     parser.add_argument("--model", choices=(*config.MODELS, "all"), action="append", required=True)
     add_seed_argument(parser)
     add_seed_batch_size(parser)
+    parser.add_argument("--batch-size", type=positive_int, default=config.BENCH_BATCH_SIZE)
     add_gpu_arguments(parser)
     add_score_workers(parser)
     add_trim_arguments(parser)
     parser.add_argument("--cuda-dir", type=Path, help="Directory with the built colabfold-cuda executables")
     parser.add_argument("--weights-dir", type=Path, help="Override the colabfold-cuda weights cache")
+    parser.add_argument("--msa-offline", action="store_true", help="Use cached alignments only, never submit missing sequences")
     parser.add_argument("--msa-dir", type=Path, help="Read existing alignments from this shared MSA directory")
     parser.add_argument("--msa-server", help="Use only this MSA server (default: ColabFold, then DeepFold plmMSA)")
     parser.add_argument("--msa-cpu", type=int, default=config.MSA_WORKERS, help="Concurrent MSA jobs (default: %(default)s)")
@@ -334,26 +337,38 @@ def main(argv=None) -> int:
         query, target = (args.query.expanduser().resolve(), args.target.expanduser().resolve())
         queries, targets = protein_records(query), protein_records(target)
         jobs = list(predictions(args.model, args.seed))
-        device_groups(args, {job.model for job in jobs})
+        args.device_groups = device_groups(args, {job.model for job in jobs})
         pairs = len(queries) * len(targets)
         unique = len({seq for _, seq in queries + targets})
         model_count = len({job.model for job in jobs})
+        distinct = len({s for _, s in queries}) * len({s for _, s in targets})
         print(f"Plan: {len(queries)} query records x {len(targets)} target records = {pairs} pairs, "
               f"{unique} unique sequences, {model_count} model(s), {len(jobs) // model_count} seed(s) per model, "
-              f"{pairs * len(jobs)} predictions.", flush=True)
+              f"{distinct * len(jobs)} predictions. Unique ordered pairs: {distinct}.", flush=True)
         if args.dry_run:
             return 0
         if args.gpus_per_fold > 1:
             check_sharded_backends({job.model for job in jobs}, args.cuda_dir)
         if pairs != 1:
-            raise ValueError("Multi-record FASTAs support --dry-run planning. Execution requires one query and one target.")
+            if __package__:
+                from .pair_batch import pair_plan, run_pairs, record_plan
+            else:
+                from pair_batch import pair_plan, run_pairs, record_plan
+            with result_directory(args.result_dir) as root:
+                record_plan(root, queries, targets, {"mode": "run", "trim": args.trim_disorder})
+                candidates, _ = pair_plan(root, queries, targets)
+                return run_pairs(root, candidates, jobs, args)
         with result_directory(args.result_dir) as root:
+            if (root / "pair_plan.json").exists():
+                raise ValueError("Batch result directory cannot be used for a single-pair run")
             register_pair(root, (queries[0][1], targets[0][1]))
             report = RunReport.start(root, queries[0][0], targets[0][0], args.trim_disorder, jobs)
             inputs = ["--query", str(query), "--target", str(target)]
             msa = [*inputs, "--cpu", str(args.msa_cpu), "--timeout", str(args.msa_timeout)]
             if args.msa_dir is not None:
                 msa.extend(["--msa-dir", str(args.msa_dir.expanduser().resolve())])
+            if args.msa_offline:
+                msa.append("--msa-offline")
             if args.msa_server is not None:
                 msa.extend(["--msa-server", args.msa_server])
             infer = [*inputs, "--report-partial", "--seed-batch-size", str(args.seed_batch_size)]

@@ -1,0 +1,117 @@
+"""Opt-in real-backend checks. No GPU, checkpoints or downloads required by normal CI."""
+
+import json
+import os
+
+import numpy as np
+import pytest
+
+from scripts import config
+from scripts.utils import file_sha256
+from test_infer_cuda import read_table, run_cli
+
+
+def inputs(root):
+    query, target = (config.DOCTOR_SAMPLE_CHAINS[role] for role in ("query", "target"))
+    (root / "q.fa").write_text(f">query\n{query}\n")
+    (root / "t.fa").write_text(f">short\n{target}\n>longer\n{target * 3}\n")
+    for i, seq in enumerate((query, target, target * 3)):
+        directory = root / "cache" / str(i)
+        directory.mkdir(parents=True)
+        (directory / "0.a3m").write_text(f">sequence\n{seq}\n")
+    return ["-q", "q.fa", "-t", "t.fa", "--msa-offline", "--msa-dir", "cache"]
+
+
+def measured_run(root, command, args, devices, name):
+    out = root / name
+    run = run_cli(root, command, *args, "--devices", devices, "-o", str(out))
+    assert run.returncode == 0, run.stdout + run.stderr
+    metrics = out / ("screen_metrics.json" if command == "screen" else "batch_metrics.json")
+    print(name, metrics.read_text())
+    return out
+
+
+def coordinates(path):
+    from Bio.PDB.MMCIF2Dict import MMCIF2Dict
+
+    table = MMCIF2Dict(str(path))
+    ids = [table["_atom_site." + key] for key in ("label_asym_id", "label_seq_id", "label_atom_id")]
+    xyz = np.array([table["_atom_site.Cartn_" + axis] for axis in "xyz"], dtype=float)
+    return ids, xyz
+
+
+def sf_compare(reference, candidate):
+    original, trial = (read_table(d / "screen.tsv") for d in (reference, candidate))
+    assert len(original) == len(trial) == 2
+    for old, new in zip(original, trial, strict=True):
+        for key in ("pair", "rank", "selected", "status"):
+            assert old[key] == new[key]
+        assert float(old["iptm"]) == pytest.approx(float(new["iptm"]), abs=1e-5)
+        a, b = reference / old["structure"], candidate / new["structure"]
+        ids, coords = coordinates(a)
+        other_ids, other_coords = coordinates(b)
+        assert ids == other_ids
+        np.testing.assert_allclose(coords, other_coords, atol=1e-3, rtol=0)
+        scores = [json.loads(next(p.parent.glob("*_confidences.json")).read_text()) for p in (a, b)]
+        assert scores[0].keys() == scores[1].keys()
+        for field in scores[0]:
+            if isinstance(scores[0][field], (float, int)):
+                assert scores[0][field] == pytest.approx(scores[1][field], abs=1e-5)
+    for path in candidate.rglob("run_metadata.json"):
+        metadata = json.loads(path.read_text())
+        print(path.name, metadata.get("peak_gpu_memory_gib"), [v["timings"] for v in metadata["queries"].values()])
+
+
+def labelled_run(root, devices, model, *options):
+    (root / "proteins.fa").write_text((root / "q.fa").read_text() + (root / "t.fa").read_text())
+    (root / "pairs.tsv").write_text("query\tshort\t1\nquery\tlonger\t0\nquery\tshort\t0\n")
+    run = run_cli(root, "bench", "-i", "pairs.tsv", "--fasta", "proteins.fa", "--model", model,
+                  "--devices", devices, "--msa-dir", "cache", "--msa-offline", "-o", "labelled", *options)
+    assert run.returncode == 0, run.stdout + run.stderr
+    table = read_table(root / "labelled/bench.tsv")
+    assert [r["label"] for r in table] == ["1", "0", "0"]
+    assert list(table[0].values())[3:] == list(table[2].values())[3:]
+    assert len(read_table(root / "labelled/bench_tasks.tsv")) == 2
+    for row in table:
+        for field in ("iptm", "ptm", "mean_plddt", "ipsae", "lis", "pdockq", "pdockq2", "clis", "ilis", "reactifptm"):
+            assert np.isfinite(float(row[f"{model}_{field}"]))
+    return table[:2]
+
+
+@pytest.mark.skipif(not os.getenv("STRUCTPPI_TEST_SF2_PYTHON"), reason="requires full SimpleFold2-3B and PLMs")
+def test_full_sf2_reference_graph_and_parallel(tmp_path):
+    devices = os.getenv("STRUCTPPI_TEST_DEVICES", "0")
+    first = devices.split(",")[0]
+    args = inputs(tmp_path) + ["--simplefold2-python", os.environ["STRUCTPPI_TEST_SF2_PYTHON"],
+                               "--sf-model", "simplefold2_3b", "--top-k", "1", "--offload-plm"]
+    reference = measured_run(tmp_path, "screen", [*args, "--sampler", "reference"], first, "reference")
+    graph = measured_run(tmp_path, "screen", [*args, "--sampler", "cuda-graph"], first, "graph")
+    sf_compare(reference, graph)
+    if devices != first:
+        parallel = measured_run(tmp_path, "screen", args, devices, "parallel")
+        sf_compare(reference, parallel)
+    table = labelled_run(tmp_path, devices, "simplefold2", "--simplefold2-python",
+                         os.environ["STRUCTPPI_TEST_SF2_PYTHON"], "--offload-plm")
+    scores = {r["target"]: float(r["iptm"]) for r in read_table(graph / "screen.tsv")}
+    for row in table:
+        assert float(row["simplefold2_iptm"]) == pytest.approx(scores[row["protein2"]], abs=1e-5)
+
+
+@pytest.mark.skipif(not os.getenv("STRUCTPPI_TEST_AF_CUDA_DIR"), reason="requires native cf-af3 and Boltz-2 weights")
+def test_real_native_batch_and_parallel(tmp_path):
+    devices = os.getenv("STRUCTPPI_TEST_DEVICES", "0")
+    first = devices.split(",")[0]
+    args = inputs(tmp_path) + ["--model", "boltz-2", "--cuda-dir", os.environ["STRUCTPPI_TEST_AF_CUDA_DIR"]]
+    serial = measured_run(tmp_path, "run", [*args, "--batch-size", "1"], first, "serial")
+    batch = measured_run(tmp_path, "run", args, devices, "batch")
+    original, trial = (read_table(d / "pair_tasks.tsv") for d in (serial, batch))
+    assert len(original) == len(trial) == 2
+    for old, new in zip(original, trial, strict=True):
+        for key in ("pair", "job", "seed", "status", "ipsae"):
+            assert old[key] == new[key]
+        a, b = serial / old["structure"], batch / new["structure"]
+        for name in (config.STRUCTURE_CIF, config.CONFIDENCE_FILENAME, config.CONFIDENCE_SUMMARY_FILENAME):
+            assert file_sha256(a.parent / name) == file_sha256(b.parent / name)
+    table = labelled_run(tmp_path, devices, "boltz-2", "--cuda-dir", os.environ["STRUCTPPI_TEST_AF_CUDA_DIR"])
+    for row, task in zip(table, trial, strict=True):
+        assert float(row["boltz-2_ipsae"]) == float(task["ipsae"])

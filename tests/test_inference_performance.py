@@ -154,7 +154,7 @@ def test_shared_cache_is_read_only_and_only_missing_chains_are_fetched(tmp_path)
     shared = tmp_path / "shared"
     shared.mkdir()
     (shared / "0.a3m").write_text(">q\nG\n")
-    make_runner(tmp_path / "cf-af3", FAKE_CUDA.replace('"G:G"', '"G:V"').replace('== "G"', 'in ("G", "V")'))
+    make_runner(tmp_path / "cf-af3", FAKE_CUDA.replace('GLY B', 'VAL B').replace('"G:G"', '"G:V"').replace('== "G"', 'in ("G", "V")'))
     with serve_msa() as server:
         run = run_cli(tmp_path, "run", "-q", "query.fa", "-t", "target.fa", "--model", "boltz-2",
                       "--cuda-dir", ".", "--msa-dir", "shared", "--msa-server", server.url, "-o", "out")

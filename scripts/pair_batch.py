@@ -1,0 +1,181 @@
+"""Unique ordered pairs, resumable batch execution and per-pair run reports."""
+
+import json
+import time
+from dataclasses import dataclass
+from itertools import product
+from pathlib import Path
+
+if __package__:
+    from . import config
+    from .bench_batch import run_predictions
+    from .case_pipeline import prepare_msa, run_cases
+    from .infer_cuda import trimmed_inputs
+    from .run_report import FIELDS, RunReport, write_table
+    from .utils import sha256_str, write_json
+    from .workflow import managed_path, pair_identity, register_inputs, result_directory, run_logged_stage
+else:
+    import config
+    from bench_batch import run_predictions
+    from case_pipeline import prepare_msa, run_cases
+    from infer_cuda import trimmed_inputs
+    from run_report import FIELDS, RunReport, write_table
+    from utils import sha256_str, write_json
+    from workflow import managed_path, pair_identity, register_inputs, result_directory, run_logged_stage
+
+
+def record_plan(root, queries, targets, settings):
+    """Pair ordinals identify input records only within one immutable ordered plan."""
+    path = managed_path(root, "pair_plan.json")
+    plan = {"schema": 1, "settings": settings,
+            "queries": [[key, sha256_str(seq)] for key, seq in queries],
+            "targets": [[key, sha256_str(seq)] for key, seq in targets]}
+    if path.exists():
+        if json.loads(path.read_text()) != plan:
+            raise ValueError(f"Inputs or settings changed in {path}. Choose a new --result-dir.")
+    else:
+        for name in ("pairs", "pairs.tsv", "pair_tasks.tsv", "selected", "simplefold2", "screen.tsv", config.INPUTS_FILENAME,
+                     config.BENCH_RESULTS_FILENAME, config.RESULT_DIRS["infer"]):
+            if managed_path(root, name).exists():
+                raise ValueError(f"Existing results without a matching pair plan in {root}")
+        write_json(path, plan)
+
+
+def pair_plan(root, queries, targets):
+    unique, by_sequence, aliases = {}, {}, {}
+    for i, pair in enumerate(product(queries, targets), 1):
+        name = f"pair_{i:09d}"
+        key = tuple(s for _, s in pair)
+        canonical = by_sequence.setdefault(key, name)
+        if name == canonical:
+            unique[name] = pair
+        else:
+            aliases[name] = (canonical, pair)
+
+    def records():
+        for i, ((q, qs), (t, ts)) in enumerate(product(queries, targets), 1):
+            yield dict(pair=f"pair_{i:09d}", canonical_pair=by_sequence[qs, ts], query=q, target=t)
+    write_table(managed_path(root, "pairs.tsv"), ("pair", "canonical_pair", "query", "target"), records())
+    return unique, aliases
+
+
+@dataclass
+class Pair:
+    sequences: tuple[str, str]
+    case_dir: Path
+    inputs: dict
+    chains = ("query", "target")
+    a3ms: list | None = None
+    trim: dict | None = None
+
+
+def export_pair(root, folder, pair):
+    directory = managed_path(root, folder)
+    directory.mkdir(parents=True, exist_ok=True)
+    for role, (name, sequence) in zip(Pair.chains, pair):
+        path = managed_path(directory, f"{role}.fa")
+        path.write_text(f">{name}\n{sequence}\n", encoding="utf-8")
+    return directory
+
+
+def crop_pair(root, ref, args):
+    case = root / ref.case_dir
+    options = ["-q", str(case / "query.fa"), "-t", str(case / "target.fa"),
+               "--msa-dir", str(root / config.RESULT_DIRS["msa"])]
+    if args.disopred_dir:
+        options.extend(["--disopred-dir", str(args.disopred_dir)])
+    with result_directory(case):
+        code, reason = run_logged_stage("trim", case, options)
+        if code == 130:
+            raise KeyboardInterrupt
+        if code:
+            raise ValueError(reason)
+        ref.sequences, ref.a3ms, ref.trim = trimmed_inputs(case, ref.inputs)
+
+
+def run_pairs(root, pairs, jobs, args, *, selected=False):
+    started = time.monotonic()
+    write_json(managed_path(root, "batch_metrics.json"), {"complete": False, "allocated_gpu_hours": 0})
+    refs, rows, reports = {}, {}, {}
+    trim = getattr(args, "trim_disorder", False)
+    for name, pair in pairs.items():
+        path = Path(name)
+        folder = Path("selected" if selected else "pairs") / name
+        export_pair(root, folder, pair)
+        case = folder / "af" if selected else folder
+        sequences = tuple(seq for _, seq in pair)
+        refs[path] = Pair(sequences, case, pair_identity(sequences))
+        with result_directory(managed_path(root, case)) as directory:
+            register_inputs(directory, refs[path].inputs)
+            reports[path] = RunReport.start(directory, pair[0][0], pair[1][0], trim, jobs)
+        rows[path] = [dict(status="pending", stage="msa", infer_seconds="") for _ in jobs]
+
+    def fail(entries, stage, reason):
+        for row in entries:
+            row.update(status="failed", stage=stage, reason=str(reason))
+
+    def crop(path, alignments):
+        try:
+            crop_pair(root, refs[path], args)
+        except (OSError, ValueError, RuntimeError) as exc:
+            fail(rows[path], "trim", exc)
+            return False
+        return True
+
+    def update(path):
+        report = reports[path]
+        for entry, job in zip(rows[path], jobs):
+            row = report.rows[job.name]
+            if row["status"] != "pending":
+                continue
+            if entry["status"] == "predicted":
+                row.update(stage="infer", status="ready", infer_seconds=entry["infer_seconds"],
+                           inference="reused" if entry["inference"] == "reused" else "computed")
+            else:
+                row.update(stage=entry["stage"], status="failed", reason=entry.get("reason", "Interrupted"))
+
+    def score(path, cancelled):
+        report = reports[path]
+        with result_directory(report.root):
+            update(path)
+            options = ["--score-workers", "1", "--pae-cutoff", str(args.pae_cutoff),
+                       "--dist-cutoff", str(args.dist_cutoff)]
+            code, reason = run_logged_stage("score", report.root, options, report=report, current_jobs=True)
+            if code == 130:
+                raise KeyboardInterrupt
+            if code and all(row["status"] == "ok" for row in report.rows.values()):
+                raise RuntimeError(reason)
+
+    def tasks():
+        for path, report in reports.items():
+            for row in report.rows.values():
+                structure = str(refs[path].case_dir / row["structure"]) if row["structure"] else ""
+                yield {**row, "pair": path.name, "structure": structure}
+
+    table = managed_path(root, "pair_tasks.tsv")
+    write_table(table, ("pair", *FIELDS), tasks())
+    try:
+        run_cases(root, refs, rows, jobs, args, score, fail, prepare=prepare_msa,
+                  predict_cases=run_predictions, transform=crop if trim else None)
+    finally:
+        for path, report in reports.items():
+            if any(row["status"] == "pending" for row in report.rows.values()):
+                with result_directory(report.root):
+                    update(path)
+                    for row in report.rows.values():
+                        if row["status"] == "ready":
+                            row.update(status="interrupted", reason="Scoring interrupted")
+                    report.save()
+        write_table(table, ("pair", *FIELDS), tasks())
+        elapsed = time.monotonic() - started
+        total = len(pairs) * len(jobs)
+        completed = sum(row["status"] == "ok" for row in tasks())
+        reused = sum(row["inference"] == "reused" for row in tasks())
+        fresh = sum(row["status"] == "ok" and row["inference"] == "computed" for row in tasks())
+        devices = sum(len(group) if group else 1 for group in args.device_groups)
+        write_json(managed_path(root, "batch_metrics.json"), dict(
+            pairs=len(pairs), planned=total, completed=completed, complete=total == completed, reused=reused, computed_ok=fresh,
+            wall_seconds=elapsed, devices=devices, allocated_gpu_hours=elapsed * devices / 3600,
+            computed_ok_per_gpu_hour=3600 * fresh / (elapsed * devices) if elapsed else None))
+    print(f"Completed {completed}/{total} predictions with scores. Report: {table}", flush=True)
+    return int(completed != total)

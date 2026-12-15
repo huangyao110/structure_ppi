@@ -1,5 +1,6 @@
 import argparse
 import importlib
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -37,9 +38,14 @@ SUBCOMMANDS = {
         "help": "用 SimpleFold2 初筛双链候选，可提交入围配对至 AF-like 模型",
         "example": "python main.py screen -q queries.fa -t targets.fa -o results/screen --top-k 10 --af-model af2",
     },
+    "evaluate-screen": {
+        "script": "scripts/screen_evaluation.py",
+        "help": "离线评估初筛名额、标注召回率和全量 AF 对照结果",
+        "example": "structppi evaluate-screen -i results/screen --baseline results/direct",
+    },
     "bench": {
         "script": "scripts/bench.py",
-        "help": "从每个 PDB/mmCIF 自动读取蛋白质复合物，批量预测结构并计算 DockQ",
+        "help": "给带标签的蛋白对表格追加模型分数，或对参考 PDB/mmCIF 计算 DockQ",
         "example": "python main.py bench -i references/ --model af2 -o results/bench",
     },
     "msa": {
@@ -136,7 +142,16 @@ def run_subcommand(sub_cmd: str, script_args: list[str]) -> int:
         script_args = script_args[1:]
     if sub_cmd in {"create", "doctor", "update"}:
         return environment.main([sub_cmd, *script_args])
-    if sub_cmd == "screen":
+    screen_with_af = sub_cmd == "screen" and any(a.partition("=")[0] == "--af-model" for a in script_args)
+    if sub_cmd == "bench" or screen_with_af:
+        os.environ.setdefault("SIMPLEFOLD2_PYTHON", sys.executable)
+    if screen_with_af:
+        try:
+            environment.apply_runtime("run")
+        except (OSError, ValueError) as exc:
+            print(f"Environment could not be activated: {exc}", file=sys.stderr)
+            return 1
+    if sub_cmd in {"screen", "evaluate-screen"}:
         package = f"{__package__}.scripts" if __package__ else "scripts"
         return importlib.import_module(f"{package}.{script_path.stem}").main(script_args)
     try:

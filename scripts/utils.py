@@ -2,6 +2,8 @@
 import csv
 import hashlib
 import logging
+import json
+from tempfile import TemporaryDirectory
 import os
 import re
 from pathlib import Path
@@ -56,6 +58,8 @@ def scoring_environment() -> dict[str, str]:
 
 def score_sidecars(pae: Path) -> tuple[Path | None, Path | None]:
     """Resolve the optional pLDDT and summary inputs identically for scoring and caching."""
+    if "_seed_" in pae.name and pae.name.endswith("_pae.npz"):
+        return None, pae.with_name(pae.name.removesuffix("_pae.npz") + "_confidences.json")
     if pae.suffix == ".npz" and "pae" in pae.name:
         return (pae.with_name(pae.name.replace("pae", "plddt", 1)),
                 pae.with_name(pae.name.replace("pae", "confidence", 1)).with_suffix(".json"))
@@ -98,14 +102,18 @@ def fasta_entries(lines: Iterable[str], *, a3m=False) -> Iterable[tuple[str, str
         yield title, "".join(parts)
 
 
+def protein_sequence(raw: str, source: str) -> str:
+    sequence = raw.upper()
+    if not raw.isascii() or not re.fullmatch(r"[ACDEFGHIKLMNPQRSTVWYX]+", sequence):
+        raise ValueError(f"{source} must contain an ungapped protein sequence (standard residues or X)")
+    return sequence
+
+
 def protein_records(path: Path) -> list[tuple[str, str]]:
     records = []
     with path.open() as stream:
         for name, raw in fasta_entries(stream):
-            sequence = raw.upper()
-            if not raw.isascii() or not re.fullmatch(r"[ACDEFGHIKLMNPQRSTVWYX]+", sequence):
-                raise ValueError(f"{path}: record {name!r} must contain an ungapped protein sequence (standard residues or X)")
-            records.append((name, sequence))
+            records.append((name, protein_sequence(raw, f"{path}: record {name!r}")))
     if not records:
         raise ValueError(f"{path} does not contain any FASTA records")
     return records
@@ -238,3 +246,10 @@ if __name__ == "__main__":
     parser.add_argument("-f", "--fasta", type=str, required=True)
     args = parser.parse_args()
     csv2fasta(args.csv, args.fasta)
+
+
+def write_json(path: Path, value) -> None:
+    with TemporaryDirectory(prefix=".json-", dir=path.parent) as tmp:
+        staged = Path(tmp) / path.name
+        staged.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        staged.replace(path)

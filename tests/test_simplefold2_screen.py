@@ -6,6 +6,7 @@ from subprocess import CompletedProcess
 import pytest
 
 from scripts import simplefold2_backend, simplefold2_screen
+from test_pair_batch import fake_cif
 
 
 @pytest.mark.parametrize("missing_confidence", [False, True])
@@ -22,9 +23,6 @@ def test_screen_handoff_requires_complete_ranking(tmp_path, monkeypatch, missing
     downstream = []
 
     def fake_run(command, **kwargs):
-        if "predict" not in command:
-            downstream.append(command)
-            return CompletedProcess(command, 0)
         assert "cuda-graph" in command
         inputs = Path(command[command.index("--input") + 1])
         queries = json.loads(inputs.read_text())["queries"]
@@ -35,11 +33,17 @@ def test_screen_handoff_requires_complete_ranking(tmp_path, monkeypatch, missing
             assert "main_msa_file_paths" not in pair["chains"][1]
             folder = output / name / "seed_42"
             folder.mkdir(parents=True)
-            (folder / f"{name}_seed_42_sample_0.cif").write_text("data_example\n")
+            (folder / f"{name}_seed_42_sample_0.cif").write_text(fake_cif(pair["chains"]))
             if index == 0 or not missing_confidence:
                 (folder / f"{name}_seed_42_confidences.json").write_text(json.dumps({"iptm": 0.3 + index * 0.5}))
         return CompletedProcess(command, 0)
 
+    def capture(root, pairs, jobs, args, *, selected):
+        assert selected and jobs[0].model == "af2"
+        downstream.extend(pairs.values())
+        return 0
+
+    monkeypatch.setattr(simplefold2_screen, "run_pairs", capture)
     monkeypatch.setattr(simplefold2_screen.subprocess, "run", fake_run)
     argv = ["-q", str(query), "-t", str(target), "-o", str(root),
             "--top-k", "1", "--af-model", "af2", "--msa-dir", str(msa)]
@@ -50,10 +54,7 @@ def test_screen_handoff_requires_complete_ranking(tmp_path, monkeypatch, missing
         assert not downstream
     else:
         assert simplefold2_screen.main(argv) == 0
-        command, = downstream
-        downstream_target = Path(command[command.index("--target") + 1])
-        assert downstream_target.read_text() == ">target2\nLMNPQ\n"
-        assert command[command.index("--model") + 1] == "af2"
+        assert downstream == [(("query", "ACDE"), ("target2", "LMNPQ"))]
     with (root / "screen.tsv").open() as stream:
         rows = list(csv.DictReader(stream, delimiter="\t"))
     assert [row["status"] for row in rows] == ["scored", "failed" if missing_confidence else "scored"]

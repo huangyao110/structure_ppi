@@ -116,7 +116,10 @@ def test_batch_cli_reuses_msa_and_isolates_failed_jobs(tmp_path, monkeypatch, do
     (inputs / "bad.cif").write_text("malformed\n")
     model = tmp_path / "model.pdb"
     model.write_text(pdb_pair(("A", "B")))
-    gemmi.read_structure(str(model)).make_mmcif_document().write_file(str(model.with_suffix(".cif")))
+    structure = gemmi.read_structure(str(model))
+    structure.setup_entities()
+    structure.assign_label_seq_id(force=True)
+    structure.make_mmcif_document().write_file(str(model.with_suffix(".cif")))
     runner = '''
 from pathlib import Path
 import shutil
@@ -130,8 +133,13 @@ out = Path(args["--out"])
 if out.suffix == ".cif" and args["--seeds"] == "22":
     sys.exit(8)
 shutil.copyfile(Path(sys.argv[0]).with_name("model" + out.suffix), out)
-for suffix in ("_confidences.json", "_summary_confidences.json"):
-    out.with_name(out.stem + suffix).write_text("{}")
+import json
+n = sum(map(len, seqs))
+data = {"pae": [[1] * n] * n, "token_plddts": [90] * n,
+        "token_chain_ids": [c for c, seq in zip("ABC", seqs) for _ in seq],
+        "token_res_ids": [i + 1 for seq in seqs for i in range(len(seq))]}
+out.with_name(out.stem + "_confidences.json").write_text(json.dumps(data))
+out.with_name(out.stem + "_summary_confidences.json").write_text(json.dumps({"iptm": 0.8}))
 '''
     for name in ("cf-af2", "cf-af3"):
         make_runner(tmp_path / name, runner)
@@ -222,6 +230,7 @@ def test_native_batch_predicts_whole_complexes_and_scores_native_interfaces(tmp_
         for chain, canonical in zip(model[0], "ABC"):
             chain.name = canonical
         model.setup_entities()
+        model.assign_label_seq_id(force=True)
         model.make_mmcif_document().write_file(str(tmp_path / f"model{len(authors)}.cif"))
     if broken_batch:
         (tmp_path / "break-batch").touch()
@@ -254,8 +263,13 @@ for index, (out, fields) in enumerate(jobs):
         out.write_text("incomplete structure")
         sys.exit(7)
     shutil.copyfile(here / f"model{len(seqs)}.cif", out)
-    for suffix in ("_confidences.json", "_summary_confidences.json"):
-        out.with_name(out.stem + suffix).write_text("{}")
+    import json
+    n = sum(map(len, seqs))
+    data = {"pae": [[1] * n] * n, "token_plddts": [90] * n,
+            "token_chain_ids": [c for c, seq in zip("ABC", seqs) for _ in seq],
+            "token_res_ids": [i + 1 for seq in seqs for i in range(len(seq))]}
+    out.with_name(out.stem + "_confidences.json").write_text(json.dumps(data))
+    out.with_name(out.stem + "_summary_confidences.json").write_text(json.dumps({"iptm": 0.8}))
 ''')
     with serve_msa() as server:
         run = run_cli(tmp_path, "bench", "-i", "refs", "-o", "out", "--model", "boltz-2", "--seed", "12",

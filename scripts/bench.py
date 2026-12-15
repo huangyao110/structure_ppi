@@ -1,48 +1,42 @@
-"""Batch-predict the protein complex in each PDB/mmCIF file and score its native interfaces."""
+"""Score labelled protein pairs in a table or benchmark structures against PDB/mmCIF references."""
 
 import argparse
 import io
 import json
 import logging
 import math
-import os
 import shlex
 import shutil
 import subprocess
 import sys
-import time
-from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
-from queue import Empty, Queue
 from statistics import mean
 from tempfile import TemporaryDirectory
-from threading import Event, Lock
+from threading import Lock
 from typing import TextIO
 
 if __package__:
-    from . import config
-    from .gpu_profile import shape
-    from .gpu_schedule import add_gpu_arguments, device_groups, load_history
-    from .bench_batch import BatchCache, run_predictions
-    from .infer_cuda import check_sharded_backends, find_binary
-    from .msa_cache import a3m_query, find_cached_alignments
+    from . import bench_pairs, config
+    from .case_pipeline import prepare_msa, run_cases
+    from .gpu_schedule import add_gpu_arguments, device_groups
+    from .bench_batch import run_predictions
+    from .infer_cuda import check_sharded_backends
     from .run_report import predictions, write_table
-    from .utils import file_sha256, md5_str, scoring_environment
+    from .utils import file_sha256, scoring_environment
     from .workflow import (add_score_workers, add_seed_argument, add_seed_batch_size, complex_identity,
-                           managed_path, register_inputs, result_directory, run_logged_stage)
+                           managed_path, register_inputs, result_directory)
 else:
+    import bench_pairs
     import config
-    from gpu_profile import shape
-    from gpu_schedule import add_gpu_arguments, device_groups, load_history
-    from bench_batch import BatchCache, run_predictions
-    from infer_cuda import check_sharded_backends, find_binary
-    from msa_cache import a3m_query, find_cached_alignments
+    from case_pipeline import prepare_msa, run_cases
+    from gpu_schedule import add_gpu_arguments, device_groups
+    from bench_batch import run_predictions
+    from infer_cuda import check_sharded_backends
     from run_report import predictions, write_table
-    from utils import file_sha256, md5_str, scoring_environment
+    from utils import file_sha256, scoring_environment
     from workflow import (add_score_workers, add_seed_argument, add_seed_batch_size, complex_identity,
-                           managed_path, register_inputs, result_directory, run_logged_stage)
+                           managed_path, register_inputs, result_directory)
 
 
 METRICS = ("DockQ", "fnat", "iRMSD", "LRMSD")
@@ -177,21 +171,6 @@ def prepare_references(root, rows, chains):
     return prepared
 
 
-def prepare_msa(root, refs, args, on_ready):
-    sequences = list(dict.fromkeys(seq for ref in refs.values() for seq in ref.sequences))
-    fasta = managed_path(root, config.BENCH_FASTA_FILENAME)
-    fasta.write_text("".join(f">{md5_str(seq)}\n{seq}\n" for seq in sequences), encoding="utf-8")
-    options = ["-i", str(fasta), "--cpu", str(args.msa_cpu), "--timeout", str(args.msa_timeout)]
-    if args.msa_server:
-        options += ["--msa-server", args.msa_server]
-    if args.msa_dir:
-        options += ["--msa-dir", str(args.msa_dir)]
-    code, reason = run_logged_stage("msa", root, options, on_msa=on_ready)
-    if code == 130:
-        raise KeyboardInterrupt
-    return reason
-
-
 def score_case(root, path, ref, entries, binary, log, log_lock, cancelled):
     """Serialize scores within one case lock, allowing independent cases to run concurrently."""
     details = []
@@ -204,6 +183,7 @@ def score_case(root, path, ref, entries, binary, log, log_lock, cancelled):
                 if cancelled.is_set():
                     break
                 try:
+                    row["stage"] = "dockq"
                     predicted = managed_path(root, row["prediction"])
                     metrics, interfaces = dockq_score(binary, predicted, case / config.BENCH_NATIVE_FILENAME, ref, case_log)
                     row.update(status="ok", **metrics)
@@ -223,158 +203,16 @@ def score_case(root, path, ref, entries, binary, log, log_lock, cancelled):
 
 
 def run_pipeline(root, refs, rows, jobs, args, binary, interfaces):
-    """Give each ready case to one GPU group and score it as soon as its lock is released."""
-    missing = {path: set(ref.sequences) for path, ref in refs.items()}
-    waiting = defaultdict(list)
-    for path, seqs in missing.items():
-        for seq in seqs:
-            waiting[seq].append(path)
-    alignments = {}
-    groups = getattr(args, "device_groups", (None,))
-    queue = Queue()
-    results = {}
-    log_lock = Lock()
-    cancelled = Event()
-    history = load_history(args, groups) if getattr(args, "gpu_profile", None) else None
-    shapes = {}
-    ready_since = {}
-    plan = []
-    if history:
-        cuda_dir = args.cuda_dir or os.environ.get(config.CUDA_DIR_ENV)
-        for model in dict.fromkeys(job.model for job in jobs):
-            spec = config.MODELS[model]
-            try:
-                executable = find_binary(spec.binary, Path(cuda_dir) if cuda_dir else None)
-                version = executable.stat().st_mtime_ns
-            except OSError:
-                version = None
-            params = {k: v for k, v in spec.inference_defaults.items() if k != "seed"}
-            if args.gpus_per_fold > 1:
-                params["gpus"] = args.gpus_per_fold
-            plan.append((spec.checkpoint, version, params, sum(job.model == model for job in jobs)))
-
-    def accept(paths):
-        ready = []
-        for filename in paths:
-            path = Path(filename)
-            seq = (a3m_query(path) or "").upper()
-            if seq not in waiting:
-                continue
-            alignments[seq] = path
-            for ref_path in waiting.pop(seq):
-                missing[ref_path].remove(seq)
-                if not missing[ref_path]:
-                    ready.append(ref_path)
-        if ready:
-            if history:
-                for path in ready:
-                    seqs = refs[path].sequences
-                    shapes[path] = shape(seqs, [alignments[s] for s in seqs], plan)
-                    ready_since[path] = time.monotonic()
-            queue.put(("ready", ready))
-
-    def submit_score(path):
-        if not cancelled.is_set() and any(row["status"] == "predicted" for row in rows[path]):
-            queued = time.monotonic()
-
-            def score():
-                if history:
-                    logging.info("%s: DockQ queue wait %.3fs", path.name, time.monotonic() - queued)
-                return score_case(root, path, refs[path], rows[path], binary, log, log_lock, cancelled)
-
-            results[path] = scoring.submit(score)
-
-    caches = {group: BatchCache() for group in groups}
-
-    def predict(devices, paths):
-        ready = {path: refs[path] for path in paths}
-        logging.info("Predicting %d complexes (%d model/seed jobs)", len(ready), len(ready) * len(jobs))
-
-        def run():
-            run_predictions(root, ready, rows, jobs, alignments, args, on_ready=submit_score,
-                            cache=caches[devices], cancelled=cancelled, **({"devices": devices} if devices else {}))
-        if history:
-            def computed(_):
-                return all(r.get("inference") in ("native_batch", "individual") for p in paths for r in rows[p])
-            delay = time.monotonic() - min(ready_since[path] for path in paths)
-            history.measure(devices, [shapes[path] for path in paths], run, computed, queue_seconds=delay)
-        else:
-            run()
-
-    def dispatch_ready():
-        idle = list(groups)
-        pending = []
-        active = {}
-        ended = False
-        with ThreadPoolExecutor(len(groups)) as workers:
-            try:
-                while not cancelled.is_set():
-                    events = [queue.get()]
-                    while True:
-                        try:
-                            events.append(queue.get_nowait())
-                        except Empty:
-                            break
-                    for kind, data in events:
-                        if kind == "ready":
-                            pending.extend(data)
-                        elif kind == "done":
-                            idle.append(active.pop(data))
-                            data.result()
-                        else:
-                            ended = True
-                    pending.sort(key=(lambda p: -sum(map(len, refs[p].sequences))) if len(groups) > 1 else None)
-                    while pending and idle and not cancelled.is_set():
-                        limit = (min(args.batch_size, math.ceil(len(pending) / len(idle)))
-                                 if len(groups) > 1 else len(pending))
-                        if history:
-                            choice = history.choose(idle, [shapes[p] for p in pending])
-                            if choice is None:
-                                break
-                            first, group = choice
-                            paths = [p for p in pending if shapes[p] == shapes[pending[first]]][:limit]
-                            selected = set(paths)
-                            pending = [p for p in pending if p not in selected]
-                        else:
-                            group = idle[0]
-                            paths, pending = pending[:limit], pending[limit:]
-                        idle.remove(group)
-                        future = workers.submit(predict, group, paths)
-                        active[future] = group
-                        future.add_done_callback(lambda f: queue.put(("done", f)))
-                    if ended and not pending and not active:
-                        return
-            except BaseException:
-                cancelled.set()
-                raise
-
     log_path = managed_path(root, config.STAGE_LOG_PATTERN.format(stage="dockq"))
-    with (
-        log_path.open("a", encoding="utf-8") as log,
-        ThreadPoolExecutor(args.score_workers) as scoring,
-        ThreadPoolExecutor(1) as coordinator,
-    ):
-        dispatcher = coordinator.submit(dispatch_ready)
-        try:
-            try:
-                reason = prepare_msa(root, refs, args, accept)
-                if waiting:
-                    # Recover any alignments published just before a worker exited.
-                    accept(find_cached_alignments(root / config.RESULT_DIRS["msa"], waiting).values())
-                for path, seqs in missing.items():
-                    if seqs:
-                        ref = refs[path]
-                        chains = [chain for chain, seq in zip(ref.chains, ref.sequences) if seq in seqs]
-                        fail(rows[path], "msa", f"No MSA for chain(s) {', '.join(chains)}. {reason}")
-            finally:
-                queue.put(("end", None))
-            dispatcher.result()
-            # Write reports in the original reference and job order, regardless of completion order.
-            for path in refs:
-                if path in results:
-                    interfaces.extend(results[path].result())
-        finally:
-            cancelled.set()
+    log_lock = Lock()
+    with log_path.open("a", encoding="utf-8") as log:
+        def score(path, cancelled):
+            return score_case(root, path, refs[path], rows[path], binary, log, log_lock, cancelled)
+
+        results = run_cases(root, refs, rows, jobs, args, score, fail,
+                            prepare=prepare_msa, predict_cases=run_predictions)
+        for details in results.values():
+            interfaces.extend(details)
 
 
 def write_reports(root, rows, jobs, interfaces):
@@ -425,10 +263,13 @@ def benchmark(root, files, jobs, args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="structppi bench", description=__doc__)
-    parser.add_argument("-i", "--input", type=Path, required=True, help="参考 PDB/mmCIF 文件或包含这些文件的目录")
-    parser.add_argument("-o", "--output", "--result-dir", dest="result_dir", type=Path, required=True, help="基准结果目录")
+    parser.add_argument("-i", "--input", type=Path, required=True,
+                        help="三列表格 TSV/CSV/TXT，或参考 PDB/mmCIF 文件或目录")
+    parser.add_argument("-o", "--output", "--result-dir", dest="result_dir", type=Path, required=True,
+                        help="结果目录，表格模式也可直接指定输出 .tsv 文件")
     parser.add_argument("--chains", nargs="+", metavar="ID", help="可选。仅评估指定的蛋白链，默认读取各文件的全部蛋白链")
-    parser.add_argument("--model", choices=(*config.MODELS, "all"), action="append",
+    parser.add_argument("--model", type=bench_pairs.model_name, choices=(*config.MODELS, bench_pairs.SIMPLEFOLD, "all"),
+                        action="append",
                         help=f"可重复指定模型，默认 {config.BENCH_DEFAULT_MODEL}")
     add_seed_argument(parser)
     add_seed_batch_size(parser)
@@ -436,13 +277,15 @@ def main(argv=None):
     add_score_workers(parser)
     parser.add_argument("--batch-size", type=int, default=config.BENCH_BATCH_SIZE, metavar="N",
                         help="每个模型和种子一次最多提交多少个复合物，默认 %(default)s")
-    parser.add_argument("--msa-dir", type=Path, help="复用已有 A3M，按序列匹配，缺少时自动获取")
+    parser.add_argument("--msa-offline", action="store_true", help="Use cached alignments only, never submit missing sequences")
+    parser.add_argument("--msa-dir", type=Path, help="按序列复用 A3M，表格模式需加 --msa 才联网补齐")
     parser.add_argument("--msa-server", help="指定 ColabFold 兼容服务")
     parser.add_argument("--msa-cpu", type=int, default=config.MSA_WORKERS, help="并发 MSA 任务数")
     parser.add_argument("--msa-timeout", type=int, default=config.MSA_TIMEOUT, help="每条序列每个服务的超时秒数")
     parser.add_argument("--cuda-dir", type=Path, help="colabfold-cuda 可执行文件目录")
     parser.add_argument("--weights-dir", type=Path, help="推理模型的权重目录")
     parser.add_argument("--dockq-bin", type=Path, help="DockQ 2 可执行文件路径，可来自独立环境")
+    bench_pairs.add_arguments(parser)
     args = parser.parse_args(argv)
     if args.chains and len(args.chains) < 2:
         parser.error("--chains requires at least two distinct chain IDs")
@@ -455,6 +298,11 @@ def main(argv=None):
         if not args.msa_dir.is_dir():
             parser.error(f"MSA cache directory does not exist: {args.msa_dir}")
     try:
+        if args.input.suffix.lower() in bench_pairs.TABLE_SUFFIXES and not args.input.expanduser().is_dir():
+            return bench_pairs.benchmark(args, parser)
+        if (args.fasta or args.trim_disorder or args.disopred_dir or args.use_msa is not None
+                or bench_pairs.SIMPLEFOLD in (args.model or [])):
+            parser.error("FASTA IDs, --crop, --msa/--no-msa and simplefold2 require a labelled table")
         files = reference_files(args.input)
         jobs = list(predictions(args.model or [config.BENCH_DEFAULT_MODEL], args.seed))
         args.device_groups = device_groups(args, {job.model for job in jobs})

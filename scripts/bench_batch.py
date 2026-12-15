@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import time
 from collections import defaultdict
 from contextlib import ExitStack
 from dataclasses import dataclass, field
@@ -28,10 +29,11 @@ else:
 class BenchFold(Fold):
     reference: Path
     row: dict
+    locked_case: Path | None = None
 
     def ready(self, root, method):
         structure = self.target / config.STRUCTURE_CIF
-        self.row.update(status="predicted", stage="dockq", inference=method, prediction=str(structure.relative_to(root)))
+        self.row.update(status="predicted", stage="infer", inference=method, prediction=str(structure.relative_to(root)))
 
     def failed(self, error, log):
         self.row.update(status="failed", stage="infer", reason=str(error))
@@ -55,8 +57,9 @@ def pending_folds(root, group, locks, log):
     first = group[0]
     case = first.target.parent.parent
     try:
-        locks.enter_context(result_directory(case))
-        register_inputs(case, first.metadata["inputs"])
+        if case != first.locked_case:
+            locks.enter_context(result_directory(case))
+            register_inputs(case, first.metadata["inputs"])
         first.target.parent.mkdir(exist_ok=True)
     except FOLD_ERRORS as exc:
         for fold in group:
@@ -64,7 +67,7 @@ def pending_folds(root, group, locks, log):
         return []
     for fold in group:
         try:
-            if reuse_prediction(fold.target, fold.metadata, resume=True):
+            if reuse_prediction(fold.target, fold.metadata, True, fold.sequences):
                 fold.ready(root, "reused")
                 print(f"Reused {fold.target}", file=log)
             else:
@@ -89,8 +92,11 @@ def fold_chunk(root, groups, binary, weights, log, cancelled, devices=None):
                              batch[0][0].metadata["model"], len(batch), seeds)
             if cancelled and cancelled.is_set():
                 raise KeyboardInterrupt
+            started = time.monotonic()
             for fold, method, error in dispatch_folds(binary, weights, batch, resume=True, log=log,
                                                       cancelled=cancelled, devices=devices):
+                if "infer_seconds" in fold.row:
+                    fold.row["infer_seconds"] = round(time.monotonic() - started, 3)
                 if error is None:
                     fold.ready(root, method)
                 else:
@@ -98,7 +104,7 @@ def fold_chunk(root, groups, binary, weights, log, cancelled, devices=None):
 
 
 def run_predictions(root, references, rows, jobs, alignments, args, *, on_ready=None, cache=None, cancelled=None,
-                    devices=None):
+                    devices=None, locked_case=None):
     """Dispatch a set of MSA-ready cases. Notify the scorer only after releasing case locks."""
     cuda_dir = args.cuda_dir or os.environ.get(config.CUDA_DIR_ENV)
     cuda_dir = Path(cuda_dir) if cuda_dir else None
@@ -122,8 +128,13 @@ def run_predictions(root, references, rows, jobs, alignments, args, *, on_ready=
             if cancelled and cancelled.is_set():
                 raise KeyboardInterrupt
             indexed = list(items)
+            for path in references:
+                for index, _ in indexed:
+                    row = rows[path][index]
+                    if "log" in row:
+                        row["log"] = log_path.name
             spec = config.MODELS[model]
-            print(f"\nstructppi bench infer\nStart time: {datetime.now().astimezone().isoformat()}\n"
+            print(f"\nstructppi batch infer\nStart time: {datetime.now().astimezone().isoformat()}\n"
                   f"Model: {model}\nWeights: {weights}", file=log)
             for _, job in indexed:
                 params = {**spec.inference_defaults, "seed": job.seed}
@@ -142,17 +153,22 @@ def run_predictions(root, references, rows, jobs, alignments, args, *, on_ready=
             cases = []
             for path, ref in references.items():
                 try:
-                    folder = Path(config.BENCH_CASES_DIR) / path.name / config.RESULT_DIRS["infer"]
-                    a3ms = [alignments[seq] for seq in ref.sequences]
+                    case = getattr(ref, "case_dir", Path(config.BENCH_CASES_DIR) / path.name)
+                    folder = case / config.RESULT_DIRS["infer"]
+                    a3ms = getattr(ref, "a3ms", None)
+                    if a3ms is None:
+                        a3ms = [alignments[seq] for seq in ref.sequences]
                     digests = [cache.digest(p) for p in a3ms]
-                    identity = complex_identity(ref.sequences)
+                    identity = getattr(ref, "inputs", None) or complex_identity(ref.sequences)
                     group = []
                     for index, job in indexed:
                         row = rows[path][index]
                         row["stage"] = "infer"
                         target = managed_path(root, folder / job.name)
                         info = prediction_metadata(model, binary, identity, digests, weights, job.seed, gpu_count)
-                        group.append(BenchFold(ref.sequences, a3ms, target, info, path, row))
+                        if getattr(ref, "trim", None):
+                            info["trim"] = ref.trim
+                        group.append(BenchFold(ref.sequences, a3ms, target, info, path, row, locked_case))
                     if any(f.target.exists() for f in group):
                         with ExitStack() as locks:
                             group = pending_folds(root, group, locks, log)

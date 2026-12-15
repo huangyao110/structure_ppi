@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from scripts import bench, config, gpu_profile, gpu_schedule, simplefold2_screen
+from scripts import bench, case_pipeline, config, gpu_profile, gpu_schedule, simplefold2_screen
 from test_infer_cuda import make_runner, read_table, run_cli
 from test_inference_performance import calls, group_backend, pair_args
 
@@ -41,6 +41,26 @@ def two_gpus(tmp_path, monkeypatch):
                    input=source, text=True, check=True)
     monkeypatch.setenv("LD_LIBRARY_PATH", str(tmp_path) + ":" + os.environ.get("LD_LIBRARY_PATH", ""))
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "5,3")
+
+
+def test_labelled_bench_shares_devices_and_restores_row_order(tmp_path, two_gpus):
+    from test_bench_pairs import apple_backend
+    from test_pair_batch import setup_batch
+
+    setup_batch(tmp_path)
+    apple_backend(tmp_path)
+    (tmp_path / "test.tsv").write_text("G\tC\t1\nG\tA\t0\nG\tC\t0\n")
+    run = run_cli(tmp_path, "bench", "-i", "test.tsv", "-o", "out", "--devices", "1,0", "--cuda-dir", ".",
+                  "--model", "simplefold2", "--model", "boltz-2", "--simplefold2-python", str(tmp_path / "apple"))
+    root = tmp_path / "out"
+    assert run.returncode == 0, run.stderr + (root / "bench_tasks.tsv").read_text()
+    table = read_table(root / "bench.tsv")
+    assert [(r["protein2"], r["label"]) for r in table] == [("C", "1"), ("A", "0"), ("C", "0")]
+    tasks = read_table(root / "bench_tasks.tsv")
+    assert len(tasks) == 4
+    for model in ("simplefold2", "boltz-2"):
+        logs = [(root / row["log"]).read_text() for row in tasks if row["model"] == model]
+        assert all(any(f"CUDA_VISIBLE_DEVICES={device}" in log for log in logs) for device in ("5", "3"))
 
 
 def test_run_device_isolation_batches_and_resume(tmp_path, two_gpus):
@@ -131,7 +151,7 @@ def test_bench_exclusive_cases(tmp_path, monkeypatch, profile):
     refs = {Path(f"{i}.pdb"): SimpleNamespace(sequences=("G", "G")) for i in range(7)}
     args = SimpleNamespace(score_workers=1, batch_size=3, device_groups=(("3",), ("5",)), gpus_per_fold=1,
                            gpu_profile=tmp_path / "history" if profile else None, cuda_dir=None)
-    monkeypatch.setattr(bench, "find_binary", lambda *args: Path(sys.executable))
+    monkeypatch.setattr(case_pipeline, "find_binary", lambda *args: Path(sys.executable))
     monkeypatch.setattr(gpu_schedule, "visible_devices", lambda: ["3", "5"])
     monkeypatch.setattr(gpu_profile, "inventory", lambda _: ({"3": "GPU-A", "5": "GPU-B"}, {}))
     rows = {p: [dict(status="pending")] for p in refs}
@@ -175,7 +195,8 @@ def test_screen_global_top_k_across_shards(tmp_path, monkeypatch, missing):
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "5,3")
     monkeypatch.setattr(gpu_schedule, "cuda_device_count", lambda: 2)
     interpreter = tmp_path / "apple-python"
-    make_runner(interpreter, '''
+    from test_pair_batch import script_cif
+    make_runner(interpreter, script_cif() + '''
 import json, os, sys
 from pathlib import Path
 args = sys.argv[1:]
@@ -187,10 +208,10 @@ def arg(name):
 assert arg("--model") == "/structure" and arg("--confidence-model") == "/confidence"
 out = Path(arg("--out"))
 (out / "device").write_text(os.environ["CUDA_VISIBLE_DEVICES"])
-for name in json.loads(Path(arg("--input")).read_text())["queries"]:
+for name, pair in json.loads(Path(arg("--input")).read_text())["queries"].items():
     seed = out / name / "seed_42"
     seed.mkdir(parents=True)
-    (seed / (name + "_seed_42_sample_0.cif")).write_text("data_test")
+    (seed / (name + "_seed_42_sample_0.cif")).write_text(fake_cif(pair["chains"]))
     if "SKIP_SCORE" in os.environ and name.endswith("1"):
         continue
     (seed / (name + "_seed_42_confidences.json")).write_text(json.dumps({"iptm": int(name[-1]) / 5}))
@@ -198,17 +219,15 @@ for name in json.loads(Path(arg("--input")).read_text())["queries"]:
     root = tmp_path / "out"
     q, t = tmp_path / "q.fa", tmp_path / "t.fa"
     q.write_text(">q\nG\n")
-    t.write_text(">a\nGG\n>b\nAAAAA\n>c\nAAA\n>d\nGG\n")
+    t.write_text(">a\nGG\n>b\nAAAAA\n>c\nAAA\n>d\nGGA\n")
     args = ["-q", str(q), "-t", str(t), "-o", str(root), "--top-k", "2", "--devices", "1,0",
             "--simplefold2-python", str(interpreter), "--af-model", "af2"]
     launched = []
-    gpu_run = gpu_schedule.gpu_run
-    def run(command, devices, cancelled, **kwargs):
-        if "predict" in command:
-            return gpu_run(command, devices, cancelled, **kwargs)
-        launched.append((devices, command))
-        return subprocess.CompletedProcess(command, 0)
-    monkeypatch.setattr(simplefold2_screen, "gpu_run", run)
+    def run(root, pairs, jobs, args, *, selected):
+        assert selected and jobs[0].model == "af2"
+        launched.extend(pairs)
+        return 0
+    monkeypatch.setattr(simplefold2_screen, "run_pairs", run)
     if missing:
         monkeypatch.setenv("SKIP_SCORE", "1")
         with pytest.raises(SystemExit):
@@ -222,3 +241,18 @@ for name in json.loads(Path(arg("--input")).read_text())["queries"]:
     rows = read_table(root / "screen.tsv")
     assert [r["target"] for r in rows if r["selected"] == "1"] == ([] if missing else ["d", "c"])
     assert len(rows) == 4
+
+
+def test_short_batch_splits_seeds_under_one_case_lock(tmp_path, two_gpus):
+    args = (*pair_args(tmp_path), "--model", "boltz-2", "--seed", "2", "4", "--devices", "1,0",
+            "--weights-dir", str(tmp_path / "weights"), "--gpu-profile", "history.jsonl")
+    (tmp_path / "target.fa").write_text(">t1\nG\n>alias\nG\n")
+    group_backend(tmp_path, "cf-af3")
+    marker = tmp_path / "weights" / (config.MODELS["boltz-2"].weight_files[0] + ".raw/done")
+    marker.parent.mkdir(parents=True)
+    marker.touch()
+    result = run_cli(tmp_path, *args)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert sorted(calls(tmp_path)) == [["cf-af3", ["2"]], ["cf-af3", ["4"]]]
+    assert all(r["status"] == "ok" for r in read_table(tmp_path / "out/pair_tasks.tsv"))
+    assert len((tmp_path / "history.jsonl").read_text().splitlines()) == 2

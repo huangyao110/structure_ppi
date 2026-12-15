@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import time
+from uuid import uuid4
 from dataclasses import dataclass
 from contextlib import ExitStack, contextmanager, nullcontext
 from itertools import groupby
@@ -20,8 +21,9 @@ if __package__:
     from . import config
     from .gpu_profile import shape
     from .gpu_schedule import add_gpu_arguments, device_groups, dispatch, gpu_run, load_history
+    from .prediction_io import artifact_digests, validate_prediction, weight_identity
     from .msa_cache import find_cached_alignments
-    from .utils import file_sha256, protein_records
+    from .utils import file_sha256, protein_records, write_json
     from .run_report import predictions, task_event
     from .workflow import (PARTIAL_INFERENCE, add_output_arguments, add_seed_argument, add_seed_batch_size, add_trim_arguments,
                            managed_path, pair_identity, register_pair, result_directory, run_individual_stage, trim_options)
@@ -29,8 +31,9 @@ else:
     import config
     from gpu_profile import shape
     from gpu_schedule import add_gpu_arguments, device_groups, dispatch, gpu_run, load_history
+    from prediction_io import artifact_digests, validate_prediction, weight_identity
     from msa_cache import find_cached_alignments
-    from utils import file_sha256, protein_records
+    from utils import file_sha256, protein_records, write_json
     from run_report import predictions, task_event
     from workflow import (PARTIAL_INFERENCE, add_output_arguments, add_seed_argument, add_seed_batch_size, add_trim_arguments,
                           managed_path, pair_identity, register_pair, result_directory, run_individual_stage, trim_options)
@@ -124,11 +127,6 @@ def find_binary(name: str, checkout: Path | None) -> Path:
     return Path(binary).resolve()
 
 
-def complete_prediction(result: Path) -> bool:
-    files = [result / name for name in (config.STRUCTURE_CIF, *CONFIDENCE_NAMES)]
-    return not result.is_symlink() and all(path.is_file() and path.stat().st_size > 0 for path in files)
-
-
 def prediction_metadata(model, binary, inputs, alignment_digests, weights_dir, seed, gpu_count=1):
     spec = config.MODELS[model]
     parameters = {**spec.inference_defaults, "seed": seed}
@@ -138,23 +136,44 @@ def prediction_metadata(model, binary, inputs, alignment_digests, weights_dir, s
         "model": model, "parameters": parameters, "inputs": inputs,
         "alignments": alignment_digests, "checkpoint": spec.checkpoint, "binary": str(binary),
         "binary_mtime_ns": binary.stat().st_mtime_ns, "weights_dir": str(weights_dir),
+        "weights": weight_identity(model, weights_dir),
     }
 
 
-def reuse_prediction(target: Path, prediction_info: dict, resume: bool) -> bool:
-    if target.exists() or target.is_symlink():
-        info_file = target / config.PREDICTION_FILENAME
-        if resume and complete_prediction(target) and info_file.is_file():
-            previous = json.loads(info_file.read_text(encoding="utf-8"))
-            if previous == prediction_info:
-                print(f"Reused {target.name}: {target}", flush=True)
-                return True
-            if "parameters" not in previous:
-                raise FileExistsError(f"Legacy prediction has no recorded parameters: {target}. "
-                                      "Use --seed N for a separate prediction or choose a new --result-dir.")
-        raise FileExistsError(f"Model output already exists without a matching completed prediction: {target}. "
-                              "Use a new --result-dir for this model.")
-    return False
+def reuse_prediction(target: Path, prediction_info: dict, resume: bool, sequences) -> bool:
+    if not target.exists() and not target.is_symlink():
+        return False
+    info_file = target / config.PREDICTION_FILENAME
+    if resume and not target.is_symlink() and info_file.is_file() and not info_file.is_symlink():
+        previous = json.loads(info_file.read_text(encoding="utf-8"))
+        if not isinstance(previous, dict) or "parameters" not in previous:
+            raise FileExistsError(f"Legacy prediction has no recorded parameters: {target}. "
+                                  "Use --seed N for a separate prediction or choose a new --result-dir.")
+        expected = previous.pop("artifacts", None)
+        weights = previous.pop("weights", None)
+        requested = prediction_info.copy()
+        current = requested.pop("weights")
+        if previous == requested:
+            try:
+                if weights is not None and weights != current:
+                    raise ValueError("checkpoint files changed")
+                digests = artifact_digests(target)
+                if expected is None:
+                    # Older manifests predate publication validation.
+                    validate_prediction(target, sequences)
+                elif digests != expected:
+                    raise ValueError("artifact checksum mismatch")
+            except (OSError, ValueError) as exc:
+                backup = target.with_name(f"{config.PREDICTION_WORK_PREFIX}invalid-{target.name}-{uuid4().hex}")
+                target.rename(backup)
+                print(f"Quarantined {target.name} at {backup}: {exc}", flush=True)
+                return False
+            if expected is None or weights is None:
+                write_json(info_file, {**prediction_info, "artifacts": digests})
+            print(f"Reused {target.name}: {target}", flush=True)
+            return True
+    raise FileExistsError(f"Model output already exists without a matching completed prediction: {target}. "
+                          "Use a new --result-dir for this model.")
 
 
 def model_command(model, binary, weights_dir, parameters):
@@ -177,7 +196,7 @@ def read_pdb(path):
         raise ValueError(f"Invalid PDB: {exc}") from exc
 
 
-def publish_prediction(result: Path, target: Path, prediction_info: dict) -> None:
+def publish_prediction(result: Path, target: Path, prediction_info: dict, sequences) -> None:
     spec = config.MODELS[prediction_info["model"]]
     structure_name = f"{config.STRUCTURE_STEM}.{spec.output_format}"
     for filename in (structure_name, *CONFIDENCE_NAMES):
@@ -193,7 +212,11 @@ def publish_prediction(result: Path, target: Path, prediction_info: dict) -> Non
         writer = MMCIFIO()
         writer.set_structure(structure)
         writer.save(str(result / config.STRUCTURE_CIF))
-    (result / config.PREDICTION_FILENAME).write_text(json.dumps(prediction_info, indent=2) + "\n", encoding="utf-8")
+    validate_prediction(result, sequences)
+    # First use may have downloaded weights since planning.
+    record = {**prediction_info, "artifacts": artifact_digests(result),
+              "weights": weight_identity(prediction_info["model"], Path(prediction_info["weights_dir"]))}
+    (result / config.PREDICTION_FILENAME).write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     result.rename(target)
 
 
@@ -211,51 +234,6 @@ def input_flags(work, folder, chains, alignments):
                 shutil.copyfile(source, work / local)
         flags.append("--a3m=" + ",".join(map(str, paths)))
     return flags
-
-
-def validate_recovery(directory, fold):
-    """A failed process can leave truncated files. Require matching chains and complete confidence data."""
-    from Bio.PDB.MMCIF2Dict import MMCIF2Dict
-    from Bio.SeqUtils import seq1
-
-    spec = config.MODELS[fold.metadata["model"]]
-    structure = directory / f"{config.STRUCTURE_STEM}.{spec.output_format}"
-    try:
-        if spec.output_format == "cif":
-            table = MMCIF2Dict(str(structure))
-            fields = ("label_asym_id", "label_atom_id", "label_comp_id", "Cartn_x", "Cartn_y", "Cartn_z")
-            atoms = zip(*(table["_atom_site." + key] for key in fields), strict=True)
-        else:
-            pdb = read_pdb(structure)
-            atoms = ((chain.id, atom.name, residue.resname, *atom.coord)
-                     for chain in pdb.get_chains() for residue in chain for atom in residue)
-        sequences = {}
-        atom_count = 0
-        for chain, name, residue, x, y, z in atoms:
-            atom_count += 1
-            if not all(math.isfinite(float(v)) for v in (x, y, z)):
-                raise ValueError("nonfinite coordinates")
-            if name == "CA":
-                sequences.setdefault(chain, []).append(seq1(residue))
-        if tuple("".join(seq) for seq in sequences.values()) != fold.sequences:
-            raise ValueError("incomplete or mismatched chains")
-        summary = json.loads((directory / config.CONFIDENCE_SUMMARY_FILENAME).read_text())
-        metrics = [summary[k] for k in ("iptm", "ptm") if isinstance(summary, dict) and summary.get(k) is not None]
-        if not metrics or not all(map(math.isfinite, metrics)):
-            raise ValueError("missing or nonfinite confidence summary")
-        n = sum(map(len, fold.sequences))
-        confidence = json.loads((directory / config.CONFIDENCE_FILENAME).read_text())
-        pae = confidence["pae"]
-        if len(pae) != n or any(len(r) != n or not all(map(math.isfinite, r)) for r in pae):
-            raise ValueError("invalid PAE matrix")
-        if confidence.get("atom_plddts") is not None:
-            plddt, size = confidence["atom_plddts"], atom_count
-        else:
-            plddt, size = confidence["token_plddts"], n
-        if len(plddt) != size or not all(map(math.isfinite, plddt)):
-            raise ValueError("invalid pLDDT values")
-    except (KeyError, TypeError, IndexError, StopIteration, OverflowError) as exc:
-        raise ValueError(f"Invalid partial output: {exc}") from exc
 
 
 def stage_seed_sample(source, result, stem):
@@ -329,9 +307,7 @@ def native_predictions(binary, weights, groups, log=None, *, devices=None, cance
                 if source:
                     stem = f"{config.STRUCTURE_STEM}_seed{fold.seed}_sample0"
                     stage_seed_sample(source, result, stem)
-                if proc.returncode:
-                    validate_recovery(result, fold)
-                publish_prediction(result, fold.target, fold.metadata)
+                publish_prediction(result, fold.target, fold.metadata, fold.sequences)
             except FOLD_ERRORS as exc:
                 print(f"Retrying {fold.target} individually: {exc}", file=log, flush=True)
             else:
@@ -408,7 +384,7 @@ def run_model(
     cancelled=None,
 ) -> Path:
     spec = config.MODELS[model]
-    if reuse_prediction(target, prediction_info, resume):
+    if reuse_prediction(target, prediction_info, resume, chains):
         return target
 
     with TemporaryDirectory(prefix=config.PREDICTION_WORK_PREFIX, dir=target.parent) as temp:
@@ -425,7 +401,7 @@ def run_model(
             raise KeyboardInterrupt
         if completed.returncode != 0:
             raise RuntimeError(f"CUDA runner exit code {completed.returncode}")
-        publish_prediction(result, target, prediction_info)
+        publish_prediction(result, target, prediction_info, chains)
         print(f"Saved {target}", file=log, flush=True)
         return target
 
@@ -472,6 +448,23 @@ def main(argv=None) -> int:
         parser.exit(1, f"infer: {exc}\n")
 
 
+def trimmed_inputs(root, pair):
+    crop = root / config.RESULT_DIRS["trim"]
+    manifest_path = crop / config.TRIM_MANIFEST
+    manifest = json.loads(manifest_path.read_text())
+    if manifest["request"]["inputs"] != pair:
+        raise ValueError("Trim result belongs to a different input pair")
+    regions = manifest["chains"]
+    trim_record = {
+        "method": manifest["request"]["method"], "manifest_sha256": file_sha256(manifest_path),
+        "original_residues": {role: [regions[role]["start"], regions[role]["end"]] for role in pair},
+    }
+    chains = (read_chain(crop / "query/trimmed.fa"), read_chain(crop / "target/trimmed.fa"))
+    alignments = [crop / role / config.A3M_FILENAME for role in pair]
+    print(f"Trimmed inputs (1-based original residue ranges): {trim_record['original_residues']}", flush=True)
+    return chains, alignments, trim_record
+
+
 def infer(args, trim, jobs, groups):
     chains = (read_chain(args.query), read_chain(args.target))
     pair = pair_identity(chains)
@@ -480,23 +473,16 @@ def infer(args, trim, jobs, groups):
         register_pair(args.managed_root, chains)
     trim_record = None
     if trim is not None:
-        crop = args.managed_root / config.RESULT_DIRS["trim"]
-        manifest_path = crop / config.TRIM_MANIFEST
-        manifest = json.loads(manifest_path.read_text())
-        if manifest["request"]["inputs"] != pair:
-            raise ValueError("Trim result belongs to a different input pair")
-        regions = manifest["chains"]
-        trim_record = {
-            "method": manifest["request"]["method"], "manifest_sha256": file_sha256(manifest_path),
-            "original_residues": {role: [regions[role]["start"], regions[role]["end"]] for role in pair},
-        }
-        chains = (read_chain(crop / "query/trimmed.fa"), read_chain(crop / "target/trimmed.fa"))
-        alignments = [crop / role / config.A3M_FILENAME for role in pair]
-        print(f"Trimmed inputs (1-based original residue ranges): {trim_record['original_residues']}", flush=True)
+        chains, alignments, trim_record = trimmed_inputs(args.managed_root, pair)
     else:
         alignments = find_alignments(args.msa_dir, chains) if args.msa_dir is not None else []
     if output.is_dir():
+        active = {job.name for job in jobs}
         for record in output.glob(f"*/{config.PREDICTION_FILENAME}"):
+            if record.parent.name.startswith(config.PREDICTION_WORK_PREFIX):
+                continue
+            if args.managed_root is not None and record.parent.name not in active:
+                continue
             info = json.loads(record.read_text(encoding="utf-8"))
             previous = info.get("inputs") if isinstance(info, dict) else None
             if not isinstance(previous, dict):
@@ -543,7 +529,7 @@ def infer(args, trim, jobs, groups):
                 if trim_record is not None:
                     info["trim"] = trim_record
                 target = output / name
-                if reuse_prediction(target, info, resume):
+                if reuse_prediction(target, info, resume, chains):
                     finish(name, started, reused=True)
                 else:
                     pending.append(Fold(chains, alignments, target, info))

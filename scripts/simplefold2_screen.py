@@ -1,7 +1,6 @@
 """Rank two-chain candidates before running the existing AF-like workflow."""
 
 import argparse
-import csv
 import heapq
 import json
 import math
@@ -10,27 +9,35 @@ import re
 import shutil
 import subprocess
 import sys
-from itertools import product
+import time
 from pathlib import Path
 
 if __package__:
-    from .config import MODELS, MSA_WORKERS, SCORE_WORKERS
     from .gpu_schedule import add_gpu_arguments, device_groups, dispatch, gpu_run
     from .msa_cache import find_cached_alignments
-    from .utils import protein_records
-    from .workflow import managed_path, positive_int, result_directory, seed_value
+    from . import config
+    from .infer_cuda import check_sharded_backends
+    from .pair_batch import export_pair, pair_plan, record_plan, run_pairs
+    from .prediction_io import file_identity, structure_positions
+    from .run_report import predictions, write_table
+    from .utils import file_sha256, protein_records, sha256_str, write_json
+    from .workflow import managed_path, nonnegative_float, positive_int, result_directory, seed_value
 else:
-    from config import MODELS, MSA_WORKERS, SCORE_WORKERS
     from gpu_schedule import add_gpu_arguments, device_groups, dispatch, gpu_run
     from msa_cache import find_cached_alignments
-    from utils import protein_records
-    from workflow import managed_path, positive_int, result_directory, seed_value
+    import config
+    from infer_cuda import check_sharded_backends
+    from pair_batch import export_pair, pair_plan, record_plan, run_pairs
+    from prediction_io import file_identity, structure_positions
+    from run_report import predictions, write_table
+    from utils import file_sha256, protein_records, sha256_str, write_json
+    from workflow import managed_path, nonnegative_float, positive_int, result_directory, seed_value
 
 
-def protein_chain(chain_id, sequence, alignments):
+def protein_chain(chain_id, sequence, alignment):
     chain = {"molecule_type": "protein", "chain_ids": [chain_id], "sequence": sequence}
-    if sequence in alignments:
-        chain["main_msa_file_paths"] = str(alignments[sequence].resolve())
+    if alignment is not None:
+        chain["main_msa_file_paths"] = str(alignment.resolve())
     return chain
 
 
@@ -50,62 +57,63 @@ def read_score(output, name, seed):
 
 
 def run_selected(root, selected, pairs, args):
-    entrypoint = Path(__file__).resolve().parents[1] / "main.py"
-    commands = []
-    for row in selected:
-        name = row["pair"]
-        pair_dir = managed_path(root, Path("selected") / name)
-        pair_dir.mkdir(parents=True)
-        command = [sys.executable, str(entrypoint), "run", "--result-dir", str(pair_dir / "af")]
-        for role, (identifier, sequence) in zip(("query", "target"), pairs[name]):
-            fasta = pair_dir / f"{role}.fa"
-            fasta.write_text(f">{identifier}\n{sequence}\n", encoding="utf-8")
-            command.extend([f"--{role}", str(fasta)])
-        if args.af_model:
-            for model in args.af_model:
-                command.extend(["--model", model])
-            for flag, path in (("--msa-dir", args.msa_dir), ("--cuda-dir", args.cuda_dir),
-                               ("--weights-dir", args.weights_dir)):
-                if path is not None:
-                    command.extend([flag, str(path.expanduser().resolve())])
-            commands.append(command)
-    if not commands:
+    shortlist = {row["pair"]: pairs[row["pair"]] for row in selected}
+    if not args.af_model:
+        for name, pair in shortlist.items():
+            export_pair(root, Path("selected") / name, pair)
         return 0
-    groups = args.device_groups
-    lanes = min(len(groups), len(commands), args.msa_cpu, args.score_workers)
-    # A short shortlist can still use the remaining GPUs across independent AF models.
-    pools = [None] if groups == (None,) else [
-        tuple(device for group in groups[i::lanes] for device in group) for i in range(lanes)]
-
-    def run(command, devices, cancelled):
-        lane = pools.index(devices)
-        msa_workers = args.msa_cpu // lanes + (lane < args.msa_cpu % lanes)
-        score_workers = args.score_workers // lanes + (lane < args.score_workers % lanes)
-        command = [*command, "--msa-cpu", str(msa_workers), "--score-workers", str(score_workers)]
-        if devices:
-            command.extend(["--devices", ",".join(map(str, range(len(devices)))),
-                            "--gpus-per-fold", str(args.gpus_per_fold)])
-        if args.gpu_profile:
-            command.extend(["--gpu-profile", str(args.gpu_profile.expanduser().resolve())])
-        return gpu_run(command, devices, cancelled).returncode
-
-    codes = list(dispatch(pools, commands, run))
-    return next((code for code in codes if code), 0)
+    jobs = list(predictions(args.af_model, args.af_seed))
+    return run_pairs(root, shortlist, jobs, args, selected=True)
 
 
-def predict_shard(output, pairs, alignments, interpreter, args, checkpoints, devices, cancelled):
+def verified_score(root, directory, name, pair, seed):
+    folder = managed_path(root, directory / name)
+    structure, score = read_score(directory, name, seed)
+    confidence = structure.with_name(f"{name}_seed_{seed}_confidences.json")
+    digests = {p.name: file_sha256(managed_path(root, p)) for p in (structure, confidence)}
+    marker = managed_path(folder, ".verified.json")
+    if marker.exists():
+        if json.loads(marker.read_text()) != digests:
+            raise ValueError("SimpleFold2 output checksum mismatch")
+    else:
+        structure_positions(structure, tuple(seq for _, seq in pair))
+        write_json(marker, digests)
+    return dict(pair=name, query=pair[0][0], target=pair[1][0], status="scored", iptm=score,
+                structure=structure.relative_to(root))
+
+
+def recover_scores(root, output, pairs, seed):
+    # Also recover completed candidates if the coordinator died before writing screen.tsv.
+    recovered = {}
+    for path in sorted(output.rglob("pair_*/seed_*/*_confidences.json")):
+        name = path.parent.parent.name
+        if name not in pairs:
+            continue
+        try:
+            recovered[name] = verified_score(root, path.parents[2], name, pairs[name], seed)
+        except (OSError, ValueError):
+            continue
+    return recovered
+
+
+def predict_shard(output, pairs, alignments, interpreter, args, checkpoints, devices, cancelled,
+                  *, seeds, msa_mode, write_pae):
     inputs = output / "queries.json"
-    queries = {
-        name: {"chains": [protein_chain(chain_id, seq, alignments)
-                          for chain_id, (_, seq) in zip(("A", "B"), pair)]}
-        for name, pair in pairs.items()
-    }
+    queries = {}
+    for name, pair in pairs.items():
+        # Two crops can have the same sequence but different aligned homologs.
+        paths = alignments[name] or (None, None)
+        chains = [protein_chain(cid, seq, path)
+                  for cid, (_, seq), path in zip(("A", "B"), pair, paths, strict=True)]
+        queries[name] = {"chains": chains}
     inputs.write_text(json.dumps({"queries": queries}, indent=2) + "\n", encoding="utf-8")
     backend = Path(__file__).with_name("simplefold2_backend.py")
     command = [interpreter, str(backend), args.sampler, "predict", "--input", str(inputs),
                "--out", str(output), "--model", checkpoints[0], "--backend", "torch",
-               "--device", args.device, "--msa-mode", "auto" if args.msa_dir else "single",
-               "--seeds", str(args.seed), "--confidence", "--quiet"]
+               "--device", args.device, "--msa-mode", msa_mode,
+               "--seeds", ",".join(map(str, seeds)), "--confidence", "--quiet"]
+    if write_pae:
+        command.append("--write-pae")
     if checkpoints[1]:
         command.extend(["--confidence-model", checkpoints[1]])
     if args.offload_plm:
@@ -113,7 +121,7 @@ def predict_shard(output, pairs, alignments, interpreter, args, checkpoints, dev
     if args.cache_dir:
         command.extend(["--cache-dir", str(args.cache_dir.expanduser().resolve())])
     log = output / "predict.log"
-    print(f"Screening {len(pairs)} pairs. Progress log: {log}", flush=True)
+    print(f"SimpleFold2 predicting {len(pairs)} pairs. Progress log: {log}", flush=True)
     with log.open("w", encoding="utf-8") as stream:
         stream.write(json.dumps(command) + "\n")
         if devices:
@@ -148,9 +156,7 @@ def offload_replica_limit(checkpoints):
     return max(1, available // budget)
 
 
-def screen(root, pairs, alignments, interpreter, args):
-    output = managed_path(root, "simplefold2")
-    output.mkdir()
+def predict_missing(output, pairs, alignments, interpreter, args, *, seeds, msa_mode, write_pae=False):
     devices = (None,) if args.devices is None else tuple((d,) for group in args.device_groups for d in group)
     count = min(len(devices), len(pairs), args.screen_workers or len(devices))
     checkpoints = [args.sf_model, None]
@@ -181,35 +187,110 @@ def screen(root, pairs, alignments, interpreter, args):
 
     def run(item, group, cancelled):
         folder, shard = item
-        return predict_shard(folder, shard, alignments, interpreter, args, checkpoints, group, cancelled)
+        return predict_shard(folder, shard, alignments, interpreter, args, checkpoints, group, cancelled,
+                             seeds=seeds, msa_mode=msa_mode, write_pae=write_pae)
 
     codes = list(dispatch(devices[:count], zip(folders, shards), run))
 
-    scored, failed = [], []
-    for name, (query, target) in pairs.items():
+    return locations, codes
+
+
+def screen(root, pairs, aliases, alignments, interpreter, args):
+    started = time.monotonic()
+    write_json(managed_path(root, "screen_metrics.json"), dict(complete=False, screen_complete=False))
+    output = managed_path(root, "simplefold2")
+    resume = output.exists()
+    output.mkdir(exist_ok=True)
+    completed = recover_scores(root, output, pairs, args.seed) if resume else {}
+    missing = {k: v for k, v in pairs.items() if k not in completed}
+    codes, failed = [], []
+    if missing:
+        attempt = output
+        if resume:
+            attempt = output / f"retry_{time.time_ns()}"
+            attempt.mkdir()
+        paths = {name: [alignments.get(seq) for _, seq in pair] for name, pair in missing.items()}
+        locations, codes = predict_missing(attempt, missing, paths, interpreter, args, seeds=[args.seed],
+                                           msa_mode="auto" if args.msa_dir else "single")
+    for name, (query, target) in missing.items():
         row = {"pair": name, "query": query[0], "target": target[0]}
         try:
-            structure, score = read_score(locations[name], name, args.seed)
+            completed[name] = verified_score(root, locations[name], name, pairs[name], args.seed)
         except (OSError, ValueError) as exc:
             failed.append({**row, "status": "failed", "reason": str(exc)})
-        else:
-            scored.append({**row, "status": "scored", "iptm": score, "structure": structure.relative_to(root)})
-
+    scored = list(completed.values())
     scored.sort(key=lambda row: (-row["iptm"], row["pair"]))
     selected = scored[:args.top_k] if args.top_k is not None and not failed and not any(codes) else []
     shortlist = {row["pair"] for row in selected}
     for rank, row in enumerate(scored, 1):
         row.update(rank=rank, selected=int(row["pair"] in shortlist))
-    report = root / "screen.tsv"
-    with report.open("x", encoding="utf-8", newline="") as stream:
-        writer = csv.DictWriter(stream, ("rank", "pair", "query", "target", "iptm", "selected", "status",
-                                         "reason", "structure"), delimiter="\t")
-        writer.writeheader()
-        writer.writerows(scored + failed)
-    print(f"Scored {len(scored)}/{len(pairs)}; selected {len(selected)}. Report: {report}", flush=True)
-    if failed or any(codes):
-        raise RuntimeError(f"Incomplete SimpleFold2 results; see predict.log under {output}")
-    return run_selected(root, selected, pairs, args)
+    rows = scored + failed
+    by_name = {row["pair"]: row for row in rows}
+    for row in rows:
+        row["canonical_pair"] = row["pair"]
+        row["inference"] = "computed" if row["pair"] in missing else "reused"
+    for name, (canonical, (query, target)) in aliases.items():
+        rows.append({**by_name[canonical], "pair": name, "query": query[0], "target": target[0],
+                     "selected": 0, "inference": "alias"})
+    report = managed_path(root, "screen.tsv")
+    write_table(report, ("rank", "pair", "query", "target", "iptm", "selected", "status",
+                         "reason", "structure", "canonical_pair", "inference"), rows)
+    print(f"Scored {len(scored)}/{len(pairs)} unique pairs; selected {len(selected)}. Report: {report}", flush=True)
+    elapsed = time.monotonic() - started
+    devices = sum(len(group) if group else 1 for group in args.device_groups) if args.device.startswith("cuda") else 0
+    metrics = dict(records=len(rows), unique_pairs=len(pairs), selected=len(selected), scored=len(scored),
+                   reused=len(pairs) - len(missing), screen_seconds=elapsed, devices=devices,
+                   screen_complete=not failed and not any(codes), af_requested=bool(args.af_model))
+    code = 1
+    try:
+        if not metrics["screen_complete"]:
+            raise RuntimeError(f"Incomplete SimpleFold2 results; retry in the same directory. See logs under {output}")
+        code = run_selected(root, selected, pairs, args)
+        return code
+    finally:
+        wall = time.monotonic() - started
+        gpu_hours = elapsed * devices / 3600
+        if metrics["screen_complete"] and args.af_model:
+            batch = managed_path(root, "batch_metrics.json")
+            if batch.is_file():
+                gpu_hours += json.loads(batch.read_text())["allocated_gpu_hours"]
+        metrics.update(wall_seconds=wall, allocated_gpu_hours=gpu_hours, complete=code == 0)
+        write_json(managed_path(root, "screen_metrics.json"), metrics)
+
+
+def add_predictor_arguments(parser):
+    parser.add_argument("--sf-model", default="simplefold2_3b", help="Apple checkpoint name or absolute model directory")
+    parser.add_argument("--simplefold2-python", default=os.environ.get("SIMPLEFOLD2_PYTHON", sys.executable),
+                        help="Python from the environment where Apple SimpleFold2 is installed")
+    parser.add_argument("--sampler", choices=("reference", "cuda-graph"), default="cuda-graph")
+    parser.add_argument("--device", default="cuda", help="PyTorch device (such as cuda:0)")
+    parser.add_argument("--screen-workers", type=positive_int, help="Maximum concurrent SimpleFold2 replicas")
+    parser.add_argument("--offload-plm", action="store_true", help="Trade throughput for lower peak GPU memory")
+    parser.add_argument("--cache-dir", type=Path, help="Apple SimpleFold2 weights cache")
+
+
+def predictor_python(args, parser):
+    if args.devices is not None and args.device not in ("cuda", "cuda:0"):
+        parser.error("--devices runs each SimpleFold2 replica on its local cuda:0")
+    if args.sampler == "cuda-graph" and not re.fullmatch(r"cuda(?::[0-9]+)?", args.device):
+        parser.error("--sampler cuda-graph requires --device cuda or cuda:N")
+    interpreter = shutil.which(os.path.expanduser(args.simplefold2_python))
+    if not interpreter:
+        parser.error(f"Cannot execute SimpleFold2 Python: {args.simplefold2_python}")
+    return interpreter
+
+
+def predictor_settings(args, interpreter):
+    checkpoint = Path(args.sf_model).expanduser()
+    cache = args.cache_dir or Path(os.environ.get("SIMPLEFOLD2_CACHE") or "~/.cache/simplefold2")
+    settings = dict(model=args.sf_model, sampler=args.sampler,
+                    cache=str(cache.expanduser().resolve()), device_type=args.device.split(":")[0],
+                    interpreter=file_identity(Path(interpreter)),
+                    backend=file_sha256(Path(__file__).with_name("simplefold2_backend.py")))
+    if checkpoint.is_dir():
+        settings["checkpoint"] = [file_identity(p) for p in sorted(checkpoint.iterdir())
+                                  if p.suffix in (".safetensors", ".yaml", ".json")]
+    return settings
 
 
 def main(argv=None):
@@ -218,36 +299,35 @@ def main(argv=None):
     parser.add_argument("-t", "--target", type=Path, required=True)
     parser.add_argument("-o", "--result-dir", type=Path, required=True)
     parser.add_argument("--top-k", type=positive_int, help="Export the top K pairs across both FASTAs")
-    parser.add_argument("--af-model", choices=tuple(MODELS), action="append", help="Run this model on exported pairs")
-    parser.add_argument("--sf-model", default="simplefold2_3b", help="Apple checkpoint name or absolute model directory")
-    parser.add_argument("--simplefold2-python", default=os.environ.get("SIMPLEFOLD2_PYTHON", sys.executable),
-                        help="Python from the environment where Apple SimpleFold2 is installed")
-    parser.add_argument("--sampler", choices=("reference", "cuda-graph"), default="cuda-graph")
-    parser.add_argument("--device", default="cuda", help="PyTorch device (such as cuda:0)")
+    parser.add_argument("--af-model", choices=tuple(config.MODELS), action="append", help="Run this model on exported pairs")
+    parser.add_argument("--af-seed", action="extend", nargs="+", type=seed_value, help="Seeds for AF reruns")
+    parser.add_argument("--batch-size", type=positive_int, default=config.BENCH_BATCH_SIZE)
+    parser.add_argument("--seed-batch-size", type=positive_int, default=config.SEED_BATCH_SIZE)
+    parser.add_argument("--pae-cutoff", type=nonnegative_float, default=config.SCORE_PAE_CUTOFF)
+    parser.add_argument("--dist-cutoff", type=nonnegative_float, default=config.SCORE_DISTANCE_CUTOFF)
+    parser.add_argument("--msa-server", help="Use only this MSA server for AF reruns")
+    parser.add_argument("--msa-timeout", type=positive_int, default=config.MSA_TIMEOUT)
+    add_predictor_arguments(parser)
     add_gpu_arguments(parser)
-    parser.add_argument("--screen-workers", type=positive_int, help="Maximum concurrent SimpleFold2 replicas")
-    parser.add_argument("--msa-cpu", type=positive_int, default=MSA_WORKERS, help="Shared MSA concurrency for AF reruns")
-    parser.add_argument("--score-workers", type=positive_int, default=SCORE_WORKERS, help="Shared AF scoring concurrency")
+    parser.add_argument("--msa-cpu", type=positive_int, default=config.MSA_WORKERS, help="Shared MSA concurrency for AF reruns")
+    parser.add_argument("--score-workers", type=positive_int, default=config.SCORE_WORKERS, help="Shared AF scoring concurrency")
     parser.add_argument("--seed", type=seed_value, default=42)
-    parser.add_argument("--offload-plm", action="store_true", help="Trade throughput for lower peak GPU memory")
-    parser.add_argument("--cache-dir", type=Path, help="Apple SimpleFold2 weights cache")
+    parser.add_argument("--msa-offline", action="store_true", help="Use cached alignments only, never submit missing sequences")
     parser.add_argument("--msa-dir", type=Path, help="Optional local structppi A3M cache")
     parser.add_argument("--cuda-dir", type=Path, help="colabfold-cuda executables for --af-model")
     parser.add_argument("--weights-dir", type=Path, help="colabfold-cuda weights cache for --af-model")
     args = parser.parse_args(argv)
-    if args.devices is not None and args.device not in ("cuda", "cuda:0"):
-        parser.error("--devices runs each SimpleFold2 replica on its local cuda:0")
     if args.af_model and args.top_k is None:
         parser.error("--af-model requires --top-k")
+    if args.af_seed and not args.af_model:
+        parser.error("--af-seed requires --af-model")
     if args.gpu_profile and not args.af_model:
         parser.error("screen uses --gpu-profile for the --af-model stage")
-    if args.sampler == "cuda-graph" and not re.fullmatch(r"cuda(?::[0-9]+)?", args.device):
-        parser.error("--sampler cuda-graph requires --device cuda or cuda:N")
-    interpreter = shutil.which(os.path.expanduser(args.simplefold2_python))
-    if not interpreter:
-        parser.error(f"Cannot execute SimpleFold2 Python: {args.simplefold2_python}")
+    interpreter = predictor_python(args, parser)
     try:
         args.device_groups = device_groups(args, args.af_model or [])
+        if args.gpus_per_fold > 1:
+            check_sharded_backends(args.af_model, args.cuda_dir)
         queries = protein_records(args.query.expanduser())
         targets = protein_records(args.target.expanduser())
         alignments = {}
@@ -256,12 +336,12 @@ def main(argv=None):
             if not msa_dir.is_dir():
                 raise ValueError(f"MSA directory does not exist: {msa_dir}")
             alignments = find_cached_alignments(msa_dir, (sequence for _, sequence in queries + targets))
-        pairs = {f"pair_{index:09d}": pair for index, pair in enumerate(product(queries, targets), 1)}
+        settings = dict(predictor_settings(args, interpreter), mode="screen", seed=args.seed, top_k=args.top_k,
+                        alignments={sha256_str(seq): file_sha256(path) for seq, path in alignments.items()})
         with result_directory(args.result_dir) as root:
-            for name in ("simplefold2", "screen.tsv", "selected"):
-                if managed_path(root, name).exists():
-                    raise ValueError(f"{root / name} already exists. Choose a new --result-dir.")
-            return screen(root, pairs, alignments, interpreter, args)
+            record_plan(root, queries, targets, settings)
+            pairs, aliases = pair_plan(root, queries, targets)
+            return screen(root, pairs, aliases, alignments, interpreter, args)
     except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"screen: {exc}\n")
 
