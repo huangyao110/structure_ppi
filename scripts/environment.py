@@ -21,11 +21,12 @@ from tempfile import NamedTemporaryFile, mkdtemp
 
 
 if __package__:
-    from . import cli_options as cli, config, managed_tools
+    from . import cli_options as cli, config, crop_tools, managed_tools
     from .msa_client import server_urls
 else:
     import cli_options as cli
     import config
+    import crop_tools
     import managed_tools
     from msa_client import server_urls
 
@@ -622,6 +623,19 @@ def doctor(args: argparse.Namespace, settings: dict | None = None) -> int:
     except ValueError as exc:
         report("MSA HTTP client", False, str(exc))
 
+    prepare_crop = getattr(args, "with_crop", False)
+    try:
+        crop = crop_tools.resolve(args.env_dir or environment_dir(), prepare=prepare_crop)
+        crop.validate()
+        print(f"[OK] Crop (--crop): DISOPRED3 {crop.home}, dso_lib {crop.library}, PSI-BLAST {crop.psiblast}")
+    except crop_tools.NotPrepared as exc:
+        print(f"[INFO] Crop (--crop): {exc} will be installed on first use.")
+    except (OSError, RuntimeError, ValueError) as exc:
+        if prepare_crop:
+            report("Crop (--crop)", False, str(exc))
+        else:
+            print(f"[WARN] Optional crop (--crop) unavailable: {exc}")
+
     cuda_dir = configured_path(args.cuda_dir or os.environ.get(config.CUDA_DIR_ENV) or settings.get("cuda_dir"))
     backend = getattr(args, "backend", None) or settings.get("esm_backend", "cuda")
     use_python = backend == "python" and "esmfold2" in models
@@ -734,7 +748,7 @@ def main(argv: list[str] | None = None) -> int:
             parser.exit(1, f"update: {exc}\n")
         return 0
     description = ("创建并验证本地运行环境" if action == "create" else
-                   "检查依赖并运行样例。只检查环境时可加 --quick")
+                   "检查本地依赖和可选裁剪组件，默认再运行 GPU 推理和评分样例")
     command = "doctor create" if action == "create" else action
     parser = argparse.ArgumentParser(prog=f"structppi {command}", description=description)
     parser.add_argument("--env-dir", type=Path, metavar="DIR", help="指定受管环境目录")
@@ -746,7 +760,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--esm-python", help=argparse.SUPPRESS)
     parser.add_argument("--with-esm-python", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--weights-dir", type=Path, metavar="DIR", help="模型权重目录")
-    if action == "doctor":
+    if action == "create":
+        parser.add_argument("--with-crop", action="store_true", help="提前准备裁剪组件，默认在首次裁剪时准备")
+    else:
         cli.add_sf2_version(parser)
         parser.add_argument("--esm-model", help=argparse.SUPPRESS)
         parser.add_argument("--esmc", help=argparse.SUPPRESS)
@@ -755,7 +771,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.add_argument("--offload-plm", action="store_true", help=argparse.SUPPRESS)
         parser.add_argument("--cache-dir", type=Path, help=argparse.SUPPRESS)
         mode = parser.add_mutually_exclusive_group()
-        mode.add_argument("--quick", action="store_true", help="仅检查本地依赖和缓存")
+        mode.add_argument("--quick", action="store_true", help="完成本地检查后退出，跳过样例推理和权重下载")
         mode.add_argument("--live-msa", action="store_true", help="将样例序列提交到 MSA 服务器生成比对")
         parser.add_argument("-o", "--output", "--result-dir", dest="result_dir", type=Path, metavar="DIR",
                             default=Path(config.DOCTOR_RESULTS_DIR), help="存放样例和日志的目录，默认 %(default)s")

@@ -33,6 +33,17 @@ def test_public_commands_and_compatibility(tmp_path):
     assert "--crop" not in successful(tmp_path, "bench", "structure", "--help")
 
 
+@pytest.mark.parametrize("route", [("run",), ("infer",), ("trim",), ("bench", "pairs")])
+def test_crop_no_longer_accepts_a_tool_directory(tmp_path, route):
+    assert "--disopred-dir" not in successful(tmp_path, *route, "--help")
+    inputs = ["-i", "input.tsv"] if route[0] == "bench" else ["-q", "q.fa", "-t", "t.fa"]
+    if route[0] != "trim":
+        inputs += ["--model", "af2", "--crop"]
+    result = run_cli(tmp_path, *route, *inputs, "-o", "out", "--disopred-dir", "tools")
+    assert result.returncode == 2 and "unrecognized arguments: --disopred-dir" in result.stderr
+    assert not (tmp_path / "out").exists()
+
+
 @pytest.mark.parametrize("command", [("run",), ("infer",), ("screen",), ("bench", "pairs"), ("doctor",)])
 def test_prediction_help_is_model_focused(tmp_path, command):
     help_text = successful(tmp_path, *command, "--help")

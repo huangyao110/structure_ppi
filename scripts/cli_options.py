@@ -194,9 +194,8 @@ def add_crop_options(parser):
         "--trim-disorder",
         dest="trim_disorder",
         action="store_true",
-        help="根据 MSA 用 DISOPRED3 裁剪无序末端",
+        help="根据 MSA 裁剪无序末端，首次使用时自动准备 DISOPRED3 和 PSI-BLAST",
     )
-    parser.add_argument("--disopred-dir", type=Path, metavar="DIR", help="DISOPRED 安装目录")
 
 
 def add_scoring(parser, *, cutoffs=True):

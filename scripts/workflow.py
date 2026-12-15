@@ -40,8 +40,6 @@ def trim_options(args: argparse.Namespace, *, use_local_msa=False) -> list[str] 
     if not args.trim_disorder:
         return None
     options = ["-q", str(args.query.expanduser().resolve()), "-t", str(args.target.expanduser().resolve())]
-    if args.disopred_dir:
-        options.extend(["--disopred-dir", str(args.disopred_dir)])
     if not use_local_msa and getattr(args, "msa_dir", None):
         options.extend(["--msa-dir", str(args.msa_dir)])
     return options

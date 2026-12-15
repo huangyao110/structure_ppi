@@ -121,7 +121,7 @@ def execute(root, output, records, pairs, jobs, models, args):
         ref = refs[path]
         try:
             export_pair(root, ref.case_dir, zip(Pair.chains, ref.sequences))
-            crop_pair(root, ref, args)
+            crop_pair(root, ref)
         except ERRORS as exc:
             fail(tasks[path], "trim", exc)
             return False
@@ -164,8 +164,6 @@ def execute(root, output, records, pairs, jobs, models, args):
 def benchmark(args, parser):
     if args.chains or args.dockq_bin:
         parser.error("--chains and --dockq-bin require PDB/mmCIF references")
-    if args.disopred_dir and not args.trim_disorder:
-        parser.error("--disopred-dir requires --crop")
     if args.use_msa is False and args.msa_server:
         parser.error("--no-msa conflicts with --msa-server")
     allow_search = bool(args.use_msa or args.msa_server)

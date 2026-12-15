@@ -456,7 +456,7 @@ def test_run_uses_project_config_for_backend_and_output_layout(tmp_path, monkeyp
     scripts.mkdir(parents=True)
     entrypoint = checkout / "main.py"
     shutil.copyfile(ENTRYPOINT, entrypoint)
-    names = ("__init__", "config", "cli_options", "utils", "environment", "msa", "msa_cache", "msa_client",
+    names = ("__init__", "config", "cli_options", "utils", "environment", "crop_tools", "msa", "msa_cache", "msa_client",
              "workflow", "run_report", "infer_cuda", "simplefold2_runner", "managed_tools", "sf2_native",
              "esmfold2_runner", "prediction_io", "gpu_schedule", "gpu_profile", "calc_ipsae", "ipsae")
     for name in names:
@@ -726,7 +726,7 @@ def test_run_collects_outputs_and_step_logs_in_one_directory(tmp_path, msa_serve
     make_runner(tmp_path / "cf-af2", FAKE_CUDA)
     run = run_cli(
         tmp_path, "run", "-q", "query.fa", "-t", "target.fa", "--model", "af2",
-        "--cuda-dir", ".", "--disopred-dir", "unused-and-missing", "-o", "case results",
+        "--cuda-dir", ".", "-o", "case results",
     )
     assert run.returncode == 0, run.stdout + run.stderr
     root = tmp_path / "case results"
@@ -789,7 +789,7 @@ def test_run_stops_on_failed_msa_and_records_skipped_steps(tmp_path, msa_server)
 
 
 def setup_disopred(tmp_path, monkeypatch):
-    from scripts.trim_disorder import DATA_FILES
+    from scripts.crop_tools import DATA_FILES
 
     disopred = tmp_path / "tools"
     bins = disopred / "bin"
@@ -797,10 +797,11 @@ def setup_disopred(tmp_path, monkeypatch):
     data = disopred / "data"
     data.mkdir()
     (disopred / "dso_lib").mkdir()
-    (disopred / "dso_lib/fixture.dso").touch()
+    (disopred / "dso_lib/fixture.dso").write_text("fixture")
     for name in DATA_FILES:
         (data / name).write_text("fixture")
     monkeypatch.setenv("PATH", str(bins) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("DISOPRED_HOME", str(disopred))
     monkeypatch.delenv("DSO_LIB_PATH", raising=False)
     monkeypatch.setenv("STRUCTPPI_ENV_DIR", str(tmp_path / "runtime"))
     make_runner(bins / "psiblast", """import sys
@@ -821,7 +822,7 @@ Path("profile.chk").write_text('seq-data iupacaa "' + Path("master.fa").read_tex
 
 def test_run_trims_both_chains_before_inference(tmp_path, monkeypatch):
     root = tmp_path / "results"
-    disopred = setup_disopred(tmp_path, monkeypatch)
+    setup_disopred(tmp_path, monkeypatch)
     make_runner(tmp_path / "cf-af2", FAKE_CUDA + '''
 assert Path("A.a3m").read_text().splitlines()[-1] == "A"
 assert Path("B.a3m").read_text().splitlines()[-1] == "C"
@@ -832,7 +833,7 @@ assert Path("B.a3m").read_text().splitlines()[-1] == "C"
         (tmp_path / f"{role}.fa").write_text(f">{role}\n{chain}\n")
         path.write_text(f">{role}\n{chain}\n>hit\n{chain.replace('G', hit)}\n")
     inputs = ("-q", "query.fa", "-t", "target.fa", "--model", "af2", "--cuda-dir", ".", "--result-dir", "results")
-    args = (*inputs, "--trim-disorder", "--disopred-dir", str(disopred))
+    args = (*inputs, "--crop")
     run = run_cli(tmp_path, "run", *args)
     assert run.returncode == 0, run.stdout + run.stderr
     assert "Status: OK" in (root / "trim.log").read_text()
@@ -843,7 +844,7 @@ assert Path("B.a3m").read_text().splitlines()[-1] == "C"
     resumed = run_cli(tmp_path, "infer", *args)
     assert resumed.returncode == 0 and "Reused af2" in resumed.stdout
     assert "Reused DISOPRED3" in (root / "trim.log").read_text()
-    full = run_cli(tmp_path, "infer", *inputs, "--disopred-dir", str(tmp_path / "absent"))
+    full = run_cli(tmp_path, "infer", *inputs)
     assert full.returncode and "different trimming" in full.stdout
     mapping = root / "trim/trim.json"
     original_mapping = mapping.read_text()

@@ -38,6 +38,7 @@ include = [
     "/scripts/gpu_profile.py",
     "/scripts/environment.py",
     "/scripts/managed_tools.py",
+    "/scripts/crop_tools.py",
     "/scripts/sf2_native.py",
     "/scripts/sf2_batch.py",
     "/scripts/native/*",

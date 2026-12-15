@@ -78,12 +78,10 @@ def export_pair(root, folder, pair):
     return directory
 
 
-def crop_pair(root, ref, args):
+def crop_pair(root, ref):
     case = root / ref.case_dir
     options = ["-q", str(case / "query.fa"), "-t", str(case / "target.fa"),
                "--msa-dir", str(root / config.RESULT_DIRS["msa"])]
-    if args.disopred_dir:
-        options.extend(["--disopred-dir", str(args.disopred_dir)])
     with result_directory(case):
         code, reason = run_logged_stage("trim", case, options)
         if code == 130:
@@ -116,7 +114,7 @@ def run_pairs(root, pairs, jobs, args, *, selected=False):
 
     def crop(path, alignments):
         try:
-            crop_pair(root, refs[path], args)
+            crop_pair(root, refs[path])
         except (OSError, ValueError, RuntimeError) as exc:
             fail(rows[path], "trim", exc)
             return False

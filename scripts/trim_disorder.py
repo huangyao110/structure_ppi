@@ -1,7 +1,6 @@
 """Predict per-chain intrinsic disorder from cached A3Ms and trim contiguous termini."""
 
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -16,21 +15,20 @@ from tempfile import TemporaryDirectory
 from Bio.SeqIO.FastaIO import SimpleFastaParser
 
 if __package__:
-    from . import config
+    from . import config, crop_tools, environment
     from .infer_cuda import find_alignments, read_chain
     from .utils import file_sha256
     from .workflow import add_output_arguments, pair_identity, register_pair, run_individual_stage
 else:
     import config
+    import crop_tools
+    import environment
     from infer_cuda import find_alignments, read_chain
     from utils import file_sha256
     from workflow import add_output_arguments, pair_identity, register_pair, run_individual_stage
 
 
 ROLES = ("query", "target")
-BINARIES = ("chkparse", "disopred2", "diso_neu_net", "diso_neighb", "combine")
-DATA_FILES = ("Nweights.dat", "Mweights.dat", "Cweights.dat", "2weights.dat", "linScale.dat",
-              "weights.dat.nmr_nonpdb", "weights_comb.dat", "dso.lst")
 STRIP_INSERTIONS = str.maketrans("", "", ascii_lowercase + ".")
 ARTIFACTS = ("disorder.diso", "trimmed.fa", config.A3M_FILENAME)
 
@@ -75,20 +73,18 @@ def prepare_checkpoint(path: Path, sequence: str) -> None:
                         encoding="ascii")
 
 
-def predict(sequence: str, alignment: Path, directory: Path, home: Path, library: Path, psiblast: Path) -> int:
-    # DISOPRED2 uses two seven-position terminal windows. The combiner reads four-digit positions.
-    if not 14 <= len(sequence) <= 9999:
-        raise ValueError(f"DISOPRED3 requires 14–9999 input residues in this adapter, got {len(sequence)}")
+def predict(sequence: str, alignment: Path, directory: Path, tools: crop_tools.CropTools) -> int:
     with TemporaryDirectory(dir=directory) as tmp:
         work = Path(tmp)
         count = write_profile_alignment(alignment, sequence, work / "aligned.fa")
         (work / "master.fa").write_text(f">master\n{sequence}\n", encoding="ascii")
-        subprocess.run([psiblast, "-in_msa", "aligned.fa", "-subject", "master.fa", "-num_iterations", "1",
-                        "-out_pssm", "profile.chk", "-out", "search.txt"], cwd=work, check=True)
+        subprocess.run([tools.psiblast, "-in_msa", "aligned.fa", "-subject", "master.fa", "-num_iterations", "1",
+                        "-out_pssm", "profile.chk", "-out", "search.txt"], cwd=work, check=True,
+                       env={**os.environ, "BLAST_USAGE_REPORT": "false"})
         prepare_checkpoint(work / "profile.chk", sequence)
-        data = home / "data"
-        bins = home / "bin"
-        env = {**os.environ, "DSO_LIB_PATH": str(library) + os.sep}
+        data = tools.home / "data"
+        bins = tools.home / "bin"
+        env = {**os.environ, "DSO_LIB_PATH": str(tools.library) + os.sep}
         with (work / "profile.mtx").open("w") as mtx:
             subprocess.run([bins / "chkparse", "profile.chk"], cwd=work, stdout=mtx, check=True)
         with (work / "profile.mtx").open() as mtx:
@@ -135,40 +131,25 @@ def crop_alignment(source: Path, dest: Path, sequence: str, start: int, end: int
             out.write(f">{header}\n{row[left:right]}\n")
 
 
-def library_fingerprint(library: Path, listing: Path) -> str:
-    digest = hashlib.sha256()
-    for name in listing.read_text().split():
-        if not name.startswith("#"):
-            entry = (library / f"{name}.dso").stat()
-            digest.update(f"{name} {entry.st_size} {entry.st_mtime_ns}\n".encode())
-    return digest.hexdigest()
-
-
-def trim_pair(chains: tuple[str, str], alignments: list[Path], output: Path, installation: Path | None) -> None:
-    installation = installation or os.environ.get(config.DISOPRED_HOME_ENV)
-    if not installation:
-        raise ValueError("Set DISOPRED_HOME or use --disopred-dir with a DISOPRED3 installation")
-    home = Path(installation).expanduser().resolve()
-    library = Path(os.environ.get("DSO_LIB_PATH") or home / "dso_lib").expanduser().resolve()
-    if not library.is_dir():
-        raise FileNotFoundError(f"DISOPRED3 reference library missing: {library} (set DSO_LIB_PATH)")
-    executable = shutil.which("psiblast")
-    if not executable:
-        raise FileNotFoundError("psiblast executable missing; install NCBI BLAST+ in the active environment")
-    psiblast = Path(executable).resolve()
-    programs = [home / "bin" / name for name in BINARIES] + [psiblast]
-    for program in programs:
-        if not program.is_file() or not os.access(program, os.X_OK):
-            raise FileNotFoundError(f"Cannot execute {program}")
+def trim_pair(chains: tuple[str, str], alignments: list[Path], output: Path) -> None:
+    # Fail before fetching tools when the input cannot produce a profile.
+    for role, chain, source in zip(ROLES, chains, alignments):
+        # DISOPRED2 uses two seven-position terminal windows. The combiner reads four-digit positions.
+        if not 14 <= len(chain) <= 9999:
+            raise ValueError(f"{role}: DISOPRED3 requires 14–9999 input residues in this adapter, got {len(chain)}")
+        if not any(row != chain and row.strip("-") for _, _, row in alignment_rows(source, chain)):
+            raise ValueError(f"{role}: {source} needs a homologous row distinct from the query to build a profile")
+    tools = crop_tools.resolve(environment.environment_dir(), prepare=True)
+    fingerprint = tools.validate()
     source_digests = {role: file_sha256(path) for role, path in zip(ROLES, alignments)}
     request = {
         "method": "DISOPRED3-from-A3M", "policy": "continuous-termini-v1", "disopred2_fpr": config.DISOPRED_FPR,
         "max_profile_rows": config.DISOPRED_PROFILE_ROWS,
         "inputs": pair_identity(chains), "source_a3m": source_digests,
-        "installation": str(home), "library": str(library),
-        "library_fingerprint": library_fingerprint(library, home / "data/dso.lst"),
-        "programs": {str(path): path.stat().st_mtime_ns for path in programs},
-        "data": {name: file_sha256(home / "data" / name) for name in DATA_FILES},
+        "installation": str(tools.home), "library": str(tools.library),
+        "library_fingerprint": fingerprint,
+        "programs": {str(path): path.stat().st_mtime_ns for path in tools.programs},
+        "data": {name: file_sha256(tools.home / "data" / name) for name in crop_tools.DATA_FILES},
     }
     if output.exists():
         manifest = json.loads((output / config.TRIM_MANIFEST).read_text())
@@ -198,7 +179,7 @@ def trim_pair(chains: tuple[str, str], alignments: list[Path], output: Path, ins
                     shutil.copyfile(staged / "query/disorder.diso", directory / "disorder.diso")
                     rows = regions["query"]["profile_rows"]
                 else:
-                    rows = predict(chain, alignment, directory, home, library, psiblast)
+                    rows = predict(chain, alignment, directory, tools)
                 start, end = retained_range(directory / "disorder.diso", chain)
                 (directory / "trimmed.fa").write_text(f">{role}\n{chain[start - 1:end]}\n", encoding="ascii")
                 crop_alignment(alignment, directory / config.A3M_FILENAME, chain, start, end)
@@ -219,7 +200,6 @@ def main(argv=None) -> int:
     parser.add_argument("-q", "--query", type=Path, required=True)
     parser.add_argument("-t", "--target", type=Path, required=True)
     parser.add_argument("--msa-dir", type=Path)
-    parser.add_argument("--disopred-dir", type=Path, help="DISOPRED installation (default: DISOPRED_HOME)")
     add_output_arguments(parser, "New directory for both trimmed chains and residue ranges")
     parser.add_argument("--managed-root", type=Path, help=argparse.SUPPRESS)
     argv = sys.argv[1:] if argv is None else argv
@@ -232,8 +212,8 @@ def main(argv=None) -> int:
         chains = (read_chain(args.query), read_chain(args.target))
         if args.managed_root is not None:
             register_pair(args.managed_root, chains)
-        trim_pair(chains, find_alignments(args.msa_dir, chains), args.output.resolve(), args.disopred_dir)
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+        trim_pair(chains, find_alignments(args.msa_dir, chains), args.output.resolve())
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         parser.exit(1, f"trim: {exc}\n")
     return 0
 

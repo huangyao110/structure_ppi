@@ -305,7 +305,7 @@ def main(argv=None):
         parser.add_argument("--dockq-bin", type=Path, help="DockQ 2 可执行文件路径，可来自独立环境")
     if mode != "structure":
         bench_pairs.add_arguments(parser)
-    parser.set_defaults(chains=None, dockq_bin=None, fasta=None, trim_disorder=False, disopred_dir=None)
+    parser.set_defaults(chains=None, dockq_bin=None, fasta=None, trim_disorder=False)
     args = cli.parse_prediction_args(parser, argv)
     if args.chains and len(args.chains) < 2:
         parser.error("--chains requires at least two distinct chain IDs")
@@ -319,7 +319,7 @@ def main(argv=None):
             parser.error("bench structure expects PDB/mmCIF files. Use bench pairs for a table.")
         if mode == "pairs" or (mode is None and table):
             return bench_pairs.benchmark(args, parser)
-        if args.fasta or args.trim_disorder or args.disopred_dir:
+        if args.fasta or args.trim_disorder:
             parser.error("FASTA IDs and --crop require a labelled table")
         args.no_msa = args.use_msa is False
         if args.no_msa and args.msa_server:

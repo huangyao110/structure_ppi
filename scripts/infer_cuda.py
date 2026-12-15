@@ -458,7 +458,7 @@ def main(argv=None) -> int:
     if args.result_dir is not None:
         return run_individual_stage("infer", sys.argv[1:] if argv is None else argv, trim)
     if trim is not None and args.managed_root is None:
-        parser.error("Use --result-dir with --trim-disorder so the original inputs and residue mapping are recorded")
+        parser.error("Use --result-dir with --crop so the original inputs and residue mapping are recorded")
     try:
         with result_directory(args.output) if args.devices is not None else nullcontext():
             return infer(args, trim, jobs, groups)

@@ -166,7 +166,7 @@ def test_msa_is_opt_in_shared_and_partial_failures_are_blank(tmp_path):
 
 
 def test_crop_shared_across_backends_and_sequence_only_after_crop(tmp_path, monkeypatch):
-    tools = setup_disopred(tmp_path, monkeypatch)
+    setup_disopred(tmp_path, monkeypatch)
     apple_backend(tmp_path)
     sequences = ["AAAAAAAGAAAAAAA", "CCCCCCGCCCCCCCC"]
     (tmp_path / "data.tsv").write_text("\t".join([*sequences, "1"]) + "\n")
@@ -177,7 +177,7 @@ def test_crop_shared_across_backends_and_sequence_only_after_crop(tmp_path, monk
     for mode in ("msa", "no-msa"):
         make_runner(tmp_path / "cf-af2", FAKE_CUDA + f'\nassert ("--a3m" in flags) == {mode == "msa"}\n')
         run = run_cli(tmp_path, "bench", "-i", "data.tsv", "-o", mode, "--model", "af2", "--model", "simplefold2",
-                      "--simplefold2-python", str(tmp_path / "apple"), "--crop", "--disopred-dir", str(tools),
+                      "--simplefold2-python", str(tmp_path / "apple"), "--crop",
                       "--cuda-dir", ".", "--msa-dir", "cache", "--msa-offline", "--" + mode)
         assert run.returncode == 0, run.stderr + (tmp_path / mode / "bench_tasks.tsv").read_text()
         case = tmp_path / mode / "pairs/pair_000000001"

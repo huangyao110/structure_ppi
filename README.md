@@ -15,7 +15,7 @@ python -m pip install "git+https://github.com/huangyao110/structure_ppi.git@main
 structppi doctor --quick
 ```
 
-ESMFold2 的推理程序随包安装。首次运行 SimpleFold2 或使用 DockQ 评分时，StructPPI 会按需准备依赖，首次使用各模型时还会下载缺少的权重。请为第一次运行留出网络、磁盘空间和准备时间。`doctor --quick` 和 `run --dry-run` 不下载权重。要实际检查 GPU 推理，可以运行 `structppi doctor --model af2`。
+ESMFold2 的推理程序随包安装。首次使用 SimpleFold2、DockQ 评分或末端裁剪时，StructPPI 会按需准备相应的依赖，首次使用各模型时还会下载缺少的权重。请为第一次运行留出网络、磁盘空间和准备时间。`doctor` 和 `doctor --quick` 都会检查本地依赖、裁剪组件和权重缓存。加上 `--quick` 后，检查结束即退出，跳过权重下载、样例推理和评分。`run --dry-run` 只预览任务。
 
 `doctor` 自带两条短肽和对应的 A3M，首次运行会下载缺少的模型权重。看到 `Sample inference and scoring passed for af2`，就可以在 `doctor-results/sample-*/` 查看这次 GPU 推理的结构和评分。
 
@@ -322,11 +322,11 @@ structppi export --pairs pairs.tsv --fasta proteins.fa --msa-dir results/shared/
 
 ### 可选的无序末端裁剪
 
-默认使用两条全长序列运行 `msa → infer → score`。要研究去掉预测无序末端后的复合物，在 `run` 或 `infer --result-dir` 中加入 `--crop`（兼容 `--trim-disorder`）。只有选用此功能时才需要安装 DISOPRED3 和 NCBI BLAST+。
+默认使用两条全长序列运行 `msa → infer → score`。要研究去掉预测无序末端后的复合物，在 `run` 或 `infer --result-dir` 中加入 `--crop`（兼容 `--trim-disorder`）。首次使用 `--crop` 或 `trim` 时，StructPPI 自动准备缺少的 DISOPRED3、参考库 `dso_lib` 和 PSI-BLAST，后续直接复用。
 
 ```bash
 structppi run -q query.fa -t target.fa --model af2 \
-  --crop --disopred-dir /path/to/disopred -o results/pair-ab-trimmed
+  --crop -o results/pair-ab-trimmed
 ```
 
 裁剪在 MSA 完成后、推理开始前运行。缓存的 A3M 提供每个位置的进化信息。流程从比对中提取与查询残基对应的列，用 `psiblast -in_msa` 计算位置特异性评分矩阵（PSSM），再调用 DISOPRED3 的三个分类器和组合模型。默认取前 1024 条不同的有效对齐行（含查询）构建 profile，结构推理使用按保留区间裁剪的完整 A3M。这样可以省去本地 UniRef 数据库和第二次同源搜索。上游示例推荐 UniRef90，使用其他来源的比对可能改变预测边界。[DISOPRED3](https://github.com/psipred/disopred) · [上游 BLAST+ 流程](https://github.com/psipred/disopred/blob/d4eb64cd16500d09c3743e16b637feac1be8f8e3/BLAST%2B/run_disopred_plus.pl) · [NCBI 对外部 MSA 的说明](https://www.ncbi.nlm.nih.gov/books/NBK569852/)
@@ -343,7 +343,6 @@ structppi run -q query.fa -t target.fa --model af2 \
 已有 MSA 时，可以先单独检查两条链的裁剪结果。下例复用全长预测的缓存。随后运行 `infer` 时传入相同参数和 `--crop`，即可使用已校验的裁剪结果。
 
 ```bash
-export DISOPRED_HOME=/path/to/disopred
 structppi trim -q query.fa -t target.fa --msa-dir results/pair-ab/msa \
   --result-dir results/pair-ab-trimmed
 structppi infer -q query.fa -t target.fa --model af2 --crop \
@@ -351,19 +350,15 @@ structppi infer -q query.fa -t target.fa --model af2 --crop \
 ```
 
 <details>
-<summary>安装可选依赖</summary>
+<summary>检查裁剪组件、提前下载和复用已有安装</summary>
 
-在激活的 Conda 环境中安装 BLAST+，并按上游许可获取 DISOPRED3 和它的近邻参考库 `dso_lib`。项目通过外部可执行文件调用 DISOPRED3。[上游安装说明和使用条款](https://github.com/psipred/disopred#readme)
+两种 `doctor` 检查都会报告 `Crop (--crop)` 的本地状态。缺少可选组件时会提示首次使用时安装，已有安装异常时会显示警告。两种检查都不会下载裁剪组件，也不会影响全长预测。
 
-```bash
-conda install -c conda-forge -c bioconda blast
-git clone https://github.com/psipred/disopred.git
-export DISOPRED_HOME="$PWD/disopred"
-curl -fL https://bioinf.cs.ucl.ac.uk/downloads/DISOPRED/dso_lib.tar.gz -o dso_lib.tar.gz
-tar -xzf dso_lib.tar.gz -C "$DISOPRED_HOME"
-```
+在联网机器上创建受管环境时，可用 `structppi doctor create --with-crop` 同时准备裁剪组件。显式要求安装而准备失败时，命令会返回非零状态。离线使用前请先备好所需的工具、权重和比对。`--msa-offline` 只限制比对检索。
 
-若自带的 Linux 二进制与本机不兼容，可在刚克隆的 DISOPRED 目录按上游说明编译 `src/`。安装目录应包含 `bin/` 和 `data/`。近邻参考库位于其他目录时，设置 `DSO_LIB_PATH` 指向含 `.dso` 文件的目录。此适配器支持 14 至 9999 个残基的输入链。
+- 缓存默认位于 `~/.local/share/structppi-tools/tools/crop/`。首次安装用 `curl` 从上游下载并核对 SHA-256。Linux x86_64 使用预编译程序，Linux aarch64 需要 `make`、`gcc` 和 `g++` 编译 DISOPRED3。
+- 已有安装可用 `DISOPRED_HOME` 指向含 `bin/` 和 `data/` 的根目录。`DSO_LIB_PATH` 可指定参考库，默认先查找安装目录中的 `dso_lib/`。系统 `PATH` 中的 `psiblast` 会优先使用。
+- 适配器支持 14 至 9999 个残基的输入链。使用前请查看 [DISOPRED3 使用条款](https://github.com/psipred/disopred/blob/d4eb64cd16500d09c3743e16b637feac1be8f8e3/LICENSE)。本地裁剪时关闭 [BLAST+ 用量报告](https://www.ncbi.nlm.nih.gov/sites/books/NBK569851/)。
 
 </details>
 
@@ -411,10 +406,10 @@ GSVTQANLSTGQVA	GSVTQANLSTGQVA	0
 # 直接输入序列，使用本地模型，输出 results/scores.tsv
 structppi bench pairs -i pairs.tsv -o results/scores.tsv --model af2 boltz-2
 
-# 使用 ID、共享比对、末端裁剪和多卡推理。裁剪需先配置 DISOPRED3
+# 使用 ID、共享比对、末端裁剪和多卡推理
 structppi bench pairs -i labelled.csv --fasta proteins.fa -o results/labelled \
   --model simplefold2 boltz-2 af2 --seed 11 22 33 \
-  --msa-dir results/shared/msa --msa-offline --crop --disopred-dir /path/to/disopred \
+  --msa-dir results/shared/msa --msa-offline --crop \
   --devices 0,1
 ```
 
