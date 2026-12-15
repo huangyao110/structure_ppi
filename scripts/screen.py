@@ -79,7 +79,8 @@ def rank_predictions(root, pairs, alignments, args):
             fail([row], "score", exc)
 
     if refs:
-        run_cases(root, refs, tasks, jobs, options, score, fail, prepare=None, predict_cases=run_predictions)
+        run_cases(root, refs, tasks, jobs, options, score, fail, prepare=None, predict_cases=run_predictions,
+                  label="Screen")
     scored, failed, fresh = [], [], set()
     for path, (task,) in tasks.items():
         query, target = pairs[path.name]

@@ -4,9 +4,11 @@ import json
 import logging
 import time
 from collections import defaultdict
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 from itertools import groupby
 from pathlib import Path
 
@@ -29,13 +31,18 @@ class BenchFold(Fold):
     reference: Path
     row: dict
     locked_case: Path | None = None
+    on_result: Callable | None = None
 
     def ready(self, root, method):
         structure = self.target / config.STRUCTURE_CIF
         self.row.update(status="predicted", stage="infer", inference=method, prediction=str(structure.relative_to(root)))
+        if self.on_result:
+            self.on_result(reused=method == "reused")
 
     def failed(self, error, log):
         self.row.update(status="failed", stage="infer", reason=str(error))
+        if self.on_result:
+            self.on_result(failed=True)
         print(f"{self.reference.name}: {error}", file=log)
 
 
@@ -111,7 +118,7 @@ def case_alignments(ref, alignments, args):
 
 
 def run_predictions(root, references, rows, jobs, alignments, args, *, on_ready=None, cache=None, cancelled=None,
-                    devices=None, locked_case=None):
+                    devices=None, locked_case=None, progress=None):
     """Dispatch a set of MSA-ready cases. Notify the scorer only after releasing case locks."""
     seed_limit = getattr(args, "seed_batch_size", config.SEED_BATCH_SIZE)
     cache = cache or BatchCache()
@@ -131,6 +138,8 @@ def run_predictions(root, references, rows, jobs, alignments, args, *, on_ready=
         for model, items in groupby(enumerate(jobs), key=lambda item: item[1].model):
             if cancelled and cancelled.is_set():
                 raise KeyboardInterrupt
+            if progress:
+                progress.start(model)
             indexed = list(items)
             for path in references:
                 for index, _ in indexed:
@@ -146,6 +155,8 @@ def run_predictions(root, references, rows, jobs, alignments, args, *, on_ready=
                 for path in references:
                     for index, _ in indexed:
                         rows[path][index].update(status="failed", stage="infer", reason=str(exc))
+                    if progress:
+                        progress.observe(rows[path])
                     notify(path)
                 logging.error("%s: %s", model, exc)
                 print(f"Failed: {exc}\nEnd time: {datetime.now().astimezone().isoformat()}", file=log)
@@ -171,7 +182,8 @@ def run_predictions(root, references, rows, jobs, alignments, args, *, on_ready=
                         info = prediction_metadata(model, runner, identity, digests, job.seed, gpu_count)
                         if getattr(ref, "trim", None):
                             info["trim"] = ref.trim
-                        group.append(BenchFold(ref.sequences, a3ms, target, info, path, row, locked_case))
+                        on_result = partial(progress.finish, id(row)) if progress and progress.active else None
+                        group.append(BenchFold(ref.sequences, a3ms, target, info, path, row, locked_case, on_result))
                     if any(f.target.exists() for f in group):
                         with ExitStack() as locks:
                             group = pending_folds(root, group, locks, log)
@@ -180,6 +192,8 @@ def run_predictions(root, references, rows, jobs, alignments, args, *, on_ready=
                 except FOLD_ERRORS as exc:
                     for index, _ in indexed:
                         rows[path][index].update(status="failed", stage="infer", reason=str(exc))
+                    if progress:
+                        progress.observe(rows[path])
                     print(f"{path.name}: {exc}", file=log)
                 notify(path)
 

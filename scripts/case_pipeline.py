@@ -18,6 +18,7 @@ if __package__:
     from .gpu_schedule import load_history
     from .infer_cuda import profile_signature
     from .msa_cache import a3m_query, find_cached_alignments
+    from .progress import InferenceProgress
     from .utils import md5_str
     from .workflow import complex_identity, managed_path, register_inputs, result_directory, run_logged_stage
 else:
@@ -27,6 +28,7 @@ else:
     from gpu_schedule import load_history
     from infer_cuda import profile_signature
     from msa_cache import a3m_query, find_cached_alignments
+    from progress import InferenceProgress
     from utils import md5_str
     from workflow import complex_identity, managed_path, register_inputs, result_directory, run_logged_stage
 
@@ -106,7 +108,8 @@ def prepare_cases(root, refs, rows, args, fail, prepare, transform, alignments, 
             fail(rows[path], "msa", f"No MSA for chain(s) {', '.join(chains)}. {reason}")
 
 
-def run_cases(root, refs, rows, jobs, args, score_case, fail, *, prepare, predict_cases, transform=None):
+def run_cases(root, refs, rows, jobs, args, score_case, fail, *, prepare, predict_cases, transform=None,
+              label="Inference"):
     """Give each ready case to one GPU group and score it as soon as its lock is released."""
     alignments = {}
     groups = getattr(args, "device_groups", (None,))
@@ -162,7 +165,7 @@ def run_cases(root, refs, rows, jobs, args, score_case, fail, *, prepare, predic
 
             def run():
                 predict_cases(root, {path: ref}, {path: entries}, subset, alignments, args, cache=caches[group],
-                              cancelled=cancelled, devices=group, locked_case=case)
+                              cancelled=cancelled, devices=group, locked_case=case, progress=progress)
 
             if history:
                 key = json.loads(shapes[path])
@@ -194,7 +197,8 @@ def run_cases(root, refs, rows, jobs, args, score_case, fail, *, prepare, predic
 
         def run():
             predict_cases(root, ready, rows, jobs, alignments, args, on_ready=submit_score,
-                            cache=caches[devices], cancelled=cancelled, **({"devices": devices} if devices else {}))
+                          cache=caches[devices], cancelled=cancelled, progress=progress,
+                          **({"devices": devices} if devices else {}))
         if history:
             def computed(_):
                 return all(r.get("inference") in ("native_batch", "individual") for p in paths for r in rows[p])
@@ -253,6 +257,7 @@ def run_cases(root, refs, rows, jobs, args, score_case, fail, *, prepare, predic
                 raise
 
     with (
+        InferenceProgress(sum(map(len, rows.values())), label) as progress,
         ThreadPoolExecutor(args.score_workers) as scoring,
         ThreadPoolExecutor(1) as coordinator,
     ):
@@ -263,6 +268,8 @@ def run_cases(root, refs, rows, jobs, args, score_case, fail, *, prepare, predic
             finally:
                 queue.put(("end", None))
             dispatcher.result()
+            # Cases rejected by reference, MSA or crop checks never reach a GPU worker.
+            progress.observe(row for entries in rows.values() for row in entries if row["status"] == "failed")
             # Write reports in the original reference and job order, regardless of completion order.
             return {path: results[path].result() for path in refs if path in results}
         finally:

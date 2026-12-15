@@ -43,10 +43,11 @@ def two_gpus(tmp_path, monkeypatch):
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "5,3")
 
 
-def test_labelled_bench_shares_devices_and_restores_row_order(tmp_path, two_gpus):
+def test_labelled_bench_shares_devices_and_restores_row_order(tmp_path, two_gpus, monkeypatch):
     from test_bench_pairs import apple_backend
     from test_pair_batch import setup_batch
 
+    monkeypatch.setenv("STRUCTPPI_PROGRESS", "1")
     setup_batch(tmp_path)
     apple_backend(tmp_path)
     (tmp_path / "test.tsv").write_text("G\tC\t1\nG\tA\t0\nG\tC\t0\n")
@@ -54,6 +55,7 @@ def test_labelled_bench_shares_devices_and_restores_row_order(tmp_path, two_gpus
                   "--model", "simplefold2", "--model", "boltz-2", "--simplefold2-python", str(tmp_path / "apple"))
     root = tmp_path / "out"
     assert run.returncode == 0, run.stderr + (root / "bench_tasks.tsv").read_text()
+    assert "4/4" in run.stderr and "Inference:" not in (root / "bench.log").read_text()
     table = read_table(root / "bench.tsv")
     assert [(r["protein2"], r["label"]) for r in table] == [("C", "1"), ("A", "0"), ("C", "0")]
     tasks = read_table(root / "bench_tasks.tsv")
@@ -265,7 +267,8 @@ for name, pair in json.loads(Path(arg("--input")).read_text())["queries"].items(
     assert len(rows) == 4
 
 
-def test_short_batch_splits_seeds_under_one_case_lock(tmp_path, two_gpus):
+def test_short_batch_splits_seeds_under_one_case_lock(tmp_path, two_gpus, monkeypatch):
+    monkeypatch.setenv("STRUCTPPI_PROGRESS", "1")
     args = (*pair_args(tmp_path), "--model", "boltz-2", "--seed", "2", "4", "--devices", "1,0",
             "--weights-dir", str(tmp_path / "weights"), "--gpu-profile", "history.jsonl")
     (tmp_path / "target.fa").write_text(">t1\nG\n>alias\nG\n")
@@ -276,5 +279,6 @@ def test_short_batch_splits_seeds_under_one_case_lock(tmp_path, two_gpus):
     result = run_cli(tmp_path, *args)
     assert result.returncode == 0, result.stdout + result.stderr
     assert sorted(calls(tmp_path)) == [["cf-af3", ["2"]], ["cf-af3", ["4"]]]
+    assert "2/2" in result.stderr
     assert all(r["status"] == "ok" for r in read_table(tmp_path / "out/pair_tasks.tsv"))
     assert len((tmp_path / "history.jsonl").read_text().splitlines()) == 2

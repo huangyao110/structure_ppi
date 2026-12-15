@@ -230,6 +230,12 @@ structppi run -q query.fa -t target.fa \
 
 ## 结果与日志
 
+在终端运行 `run`、`infer`、`bench pairs` 或 `bench structure` 时，`tqdm` 进度条会显示已处理任务数、总数、耗时、速度和预计剩余时间。每个输入、模型与随机种子的组合算一个任务。重复的蛋白对只计一次，多张 GPU 共用一条进度条。`screen` 的初筛和复筛分别显示 `Screen` 和 `Refine`。
+
+缓存命中和失败都计入已处理数，分别标为 `reused` 和 `failed`。SimpleFold2 在每个候选的本批种子全部完成后更新进度，部分模型会在整批返回后一起更新。进度达到 100% 时，结果校验或后台评分可能仍在进行，请以命令最终状态和结果表为准。
+
+进度条写入标准错误，重定向到文件时默认关闭。设置 `STRUCTPPI_PROGRESS=1` 可强制显示，设置 `STRUCTPPI_PROGRESS=0` 可关闭。直接运行 `infer -o DIR` 时，若终端正在显示进度条，底层程序的详细输出写入 `DIR/infer.log`，显式指定 GPU 时沿用分卡日志。
+
 快速开始中的 AF2 预测会生成以下文件。
 
 ```text

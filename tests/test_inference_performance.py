@@ -215,7 +215,7 @@ def test_bench_stages_overlap_and_preserve_order(tmp_path, monkeypatch):
                 assert starting.wait(5), "the first score was blocked on an unrelated MSA"
         return ""
 
-    def predict(root, ready, rows, jobs, alignments, args, *, on_ready, cache, cancelled):
+    def predict(root, ready, rows, jobs, alignments, args, *, on_ready, cache, cancelled, progress):
         for path in ready:
             rows[path][0].update(status="predicted", prediction=path.name)
             on_ready(path)

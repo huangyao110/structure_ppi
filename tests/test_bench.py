@@ -106,6 +106,7 @@ def test_dockq_homomer_chain_swap_and_absent_interface(tmp_path, dockq):
 def test_batch_cli_reuses_msa_and_isolates_failed_jobs(tmp_path, monkeypatch, dockq):
     gemmi = pytest.importorskip("gemmi")
     monkeypatch.setenv("STRUCTPPI_ENV_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setenv("STRUCTPPI_PROGRESS", "1")
     inputs = tmp_path / "refs"
     inputs.mkdir()
     source = inputs / "pair.pdb"
@@ -148,6 +149,7 @@ out.with_name(out.stem + "_summary_confidences.json").write_text(json.dumps({"ip
     with serve_msa() as server:
         result = run_cli(tmp_path, *args, "--msa-server", server.url)
         assert result.returncode == 1, result.stderr
+        assert any("12/12" in line and "failed=6" in line for line in result.stderr.splitlines())
         assert sorted(server.submitted) == ["AGL", "YSL"]
         for log in ("bench", "msa", "infer", "dockq"):
             assert (tmp_path / "out" / f"{log}.log").is_file()
@@ -175,6 +177,7 @@ out.with_name(out.stem + "_summary_confidences.json").write_text(json.dumps({"ip
         rescored = run_cli(tmp_path, "bench", "-i", "refs/pair.pdb", "-o", "out", "--seed", "11",
                            "--cuda-dir", ".", "--dockq-bin", dockq, "--msa-server", server.url)
         assert rescored.returncode == 1 and "Reused af2_seed-11" in rescored.stdout
+        assert any("1/1" in line and "reused=1" in line and "failed=" not in line for line in rescored.stderr.splitlines())
         row, = read_table(tmp_path / "out/bench.tsv")
         assert row["stage"] == "dockq" and row["status"] == "failed" and not row["DockQ"]
         assert "interfaces" in row["reason"]

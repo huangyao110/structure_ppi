@@ -55,7 +55,8 @@ def test_multirecord_run_offline_and_recovery(tmp_path):
     assert json.loads((root / "batch_metrics.json").read_text())["reused"] == 4
 
 
-def test_screen_resume_aliases_and_shared_msa(tmp_path):
+def test_screen_resume_aliases_and_shared_msa(tmp_path, monkeypatch):
+    monkeypatch.setenv("STRUCTPPI_PROGRESS", "1")
     args = ["screen", *setup_batch(tmp_path), "--simplefold2-python", str(tmp_path / "apple"),
             "--top-k", "2", "--af-model", "boltz-2"]
     make_runner(tmp_path / "apple", script_cif() + '''
@@ -79,6 +80,7 @@ for name, pair in queries.items():
         args += ["--msa-server", server.url]
         first = run_cli(tmp_path, *args)
         assert first.returncode == 1 and not server.submitted
+        assert "failed=1" in first.stderr and "Refine:" not in first.stderr
         assert not any(r["selected"] == "1" for r in read_table(root / "screen.tsv"))
         (tmp_path / "recover").touch()
         run = run_cli(tmp_path, *args)
@@ -90,6 +92,8 @@ for name, pair in queries.items():
         assert all((root / "selected" / r["pair"] / "af/summary.tsv").exists() for r in rows[:2])
         retry = run_cli(tmp_path, *args, "--msa-offline")
         assert retry.returncode == 0, retry.stdout + retry.stderr
+        for phase in ("Screen:", "Refine:"):
+            assert any(phase in line and "2/2" in line and "reused=2" in line for line in retry.stderr.splitlines())
         assert all(r["inference"] == "reused" for r in read_table(root / "pair_tasks.tsv"))
         assert (tmp_path / "requests").read_text().splitlines() == ["pair_000000001 pair_000000003", "pair_000000003"]
         (root / rows[0]["structure"]).write_text("broken")

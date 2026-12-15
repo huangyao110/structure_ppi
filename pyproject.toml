@@ -58,6 +58,7 @@ include = [
     "/scripts/ipsae.py",
     "/scripts/workflow.py",
     "/scripts/run_report.py",
+    "/scripts/progress.py",
     "/scripts/simplefold2_backend.py",
     "/scripts/simplefold2_runner.py",
     "/scripts/simplefold2_screen.py",

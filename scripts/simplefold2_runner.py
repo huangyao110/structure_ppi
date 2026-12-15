@@ -7,9 +7,10 @@ import re
 import shlex
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import BoundedSemaphore, Lock
+from threading import BoundedSemaphore, Event, Lock, Thread
 from zipfile import BadZipFile
 
 if __package__:
@@ -188,11 +189,50 @@ def log_timings(output, args, log):
         print(f"SimpleFold2 timing metadata unavailable: {exc}", file=log, flush=True)
 
 
-def predict(output, records, interpreter, args, checkpoints, devices, cancelled, *, seeds, msa_mode, write_pae, log):
+@contextmanager
+def watch_queries(folder, records, on_query):
+    """SimpleFold2 updates its metadata after finishing all seeds for each query."""
+    if on_query is None or len(records) < 2:
+        yield
+        return
+    stop = Event()
+
+    def watch():
+        metadata = folder / "run_metadata.json"
+        last = None
+        seen = set()
+        while not stop.wait(0.5):
+            try:
+                stamp = metadata.stat().st_mtime_ns
+                if last == stamp:
+                    continue
+                queries = json.loads(metadata.read_text(encoding="utf-8"))["queries"]
+            except (OSError, KeyError, TypeError, ValueError):
+                # The worker rewrites this file in place. Retry incomplete reads.
+                continue
+            last = stamp
+            if isinstance(queries, dict):
+                for name in queries.keys() - seen:
+                    if name in records:
+                        on_query(name)
+                        seen.add(name)
+
+    thread = Thread(target=watch, name="simplefold2-progress", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join()
+
+
+def predict(output, records, interpreter, args, checkpoints, devices, cancelled, *, seeds, msa_mode, write_pae, log,
+            on_query=None):
     inputs = write_queries(output, records)
     command = prediction_command(interpreter, args, inputs, checkpoints, seeds, msa_mode, write_pae)
     print(shlex.join(command), file=log, flush=True)
-    result = gpu_run(command, devices, cancelled, stdout=log, stderr=subprocess.STDOUT if log else None)
+    with watch_queries(output, records, on_query):
+        result = gpu_run(command, devices, cancelled, stdout=log, stderr=subprocess.STDOUT if log else None)
     if result.returncode in (-2, 130):
         raise KeyboardInterrupt
     log_timings(output, args, log)
@@ -269,6 +309,13 @@ class SimpleFold2Runner:
             if not re.fullmatch(r"pair_[0-9]+", name) or name in records:
                 name = f"query_{i:09d}"
             records[name] = (first.sequences, first.alignments)
+        by_query = dict(zip(records, groups, strict=True))
+
+        def report_query(name):
+            for fold in by_query[name]:
+                fold.on_result()
+
+        on_query = report_query if getattr(groups[0][0], "on_result", None) else None
         mode = "provided" if groups[0][0].alignments else "single"
         method = "native_batch" if len(groups) * len(seeds) > 1 else "individual"
         pending = {fold.target: fold for group in groups for fold in group}
@@ -280,8 +327,8 @@ class SimpleFold2Runner:
                     if cancelled.is_set():
                         raise KeyboardInterrupt
                     code = predict(work, records, self.interpreter, self.args, self.checkpoints, devices, cancelled,
-                                   seeds=seeds, msa_mode=mode, write_pae=True, log=log)
-                for name, group in zip(records, groups, strict=True):
+                                   seeds=seeds, msa_mode=mode, write_pae=True, log=log, on_query=on_query)
+                for name, group in by_query.items():
                     for fold in group:
                         if cancelled.is_set():
                             raise KeyboardInterrupt

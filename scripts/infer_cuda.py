@@ -21,6 +21,7 @@ if __package__:
     from . import cli_options as cli, config, simplefold2_runner
     from .gpu_profile import shape
     from .gpu_schedule import device_groups, dispatch, gpu_run, load_history
+    from .progress import InferenceProgress, console
     from .prediction_io import artifact_digests, publish_prediction, validate_prediction, weight_identity
     from .msa_cache import find_cached_alignments
     from .utils import file_sha256, protein_records, write_json
@@ -33,6 +34,7 @@ else:
     import simplefold2_runner
     from gpu_profile import shape
     from gpu_schedule import device_groups, dispatch, gpu_run, load_history
+    from progress import InferenceProgress, console
     from prediction_io import artifact_digests, publish_prediction, validate_prediction, weight_identity
     from msa_cache import find_cached_alignments
     from utils import file_sha256, protein_records, write_json
@@ -236,11 +238,11 @@ def reuse_prediction(target: Path, prediction_info: dict, resume: bool, sequence
             except (OSError, ValueError) as exc:
                 backup = target.with_name(f"{config.PREDICTION_WORK_PREFIX}invalid-{target.name}-{uuid4().hex}")
                 target.rename(backup)
-                print(f"Quarantined {target.name} at {backup}: {exc}", flush=True)
+                console(f"Quarantined {target.name} at {backup}: {exc}")
                 return False
             if expected is None or weights is None:
                 write_json(info_file, {**prediction_info, "artifacts": digests})
-            print(f"Reused {target.name}: {target}", flush=True)
+            console(f"Reused {target.name}: {target}", detail=resume)
             return True
     raise FileExistsError(f"Model output already exists without a matching completed prediction: {target}. "
                           "Use a new --result-dir for this model.")
@@ -456,12 +458,15 @@ def main(argv=None) -> int:
         parser.error(str(exc))
     trim = trim_options(args)
     if args.result_dir is not None:
-        return run_individual_stage("infer", sys.argv[1:] if argv is None else argv, trim)
+        return run_individual_stage("infer", sys.argv[1:] if argv is None else argv, trim, job_count=len(jobs))
     if trim is not None and args.managed_root is None:
         parser.error("Use --result-dir with --crop so the original inputs and residue mapping are recorded")
     try:
-        with result_directory(args.output) if args.devices is not None else nullcontext():
-            return infer(args, trim, jobs, groups)
+        with (
+            result_directory(args.output) if args.devices is not None else nullcontext(),
+            InferenceProgress(len(jobs), disabled=args.report_events or args.managed_root is not None) as progress,
+        ):
+            return infer(args, trim, jobs, groups, progress)
     except FOLD_ERRORS as exc:
         parser.exit(1, f"infer: {exc}\n")
 
@@ -483,7 +488,7 @@ def trimmed_inputs(root, pair):
     return chains, alignments, trim_record
 
 
-def infer(args, trim, jobs, groups):
+def infer(args, trim, jobs, groups, progress):
     chains = (read_chain(args.query), read_chain(args.target))
     pair = pair_identity(chains)
     output = args.output.resolve()
@@ -517,6 +522,12 @@ def infer(args, trim, jobs, groups):
     output.mkdir(parents=True, exist_ok=True)
 
     succeeded = 0
+    # A direct 'infer -o' has no parent process to capture native stdout/stderr.
+    # Keep backend output off the terminal while rendering the bar.
+    terminal_log = None
+    if progress.active and args.devices is None and sys.stdout.isatty():
+        terminal_log = managed_path(output, config.STAGE_LOG_PATTERN.format(stage="infer"))
+        console(f"[infer] Logging to {terminal_log}")
     resume = args.managed_root is not None
     capabilities = {}
     runners = {}
@@ -533,7 +544,8 @@ def infer(args, trim, jobs, groups):
                 succeeded += 1
             else:
                 task_event(args.report_events, name, "failed", reason=str(error), infer_seconds=elapsed)
-                print(f"infer: {name}: {error}", file=sys.stderr)
+                console(f"infer: {name}: {error}", file=sys.stderr)
+            progress.finish(name, reused=reused, failed=error is not None)
 
     for model, group in groupby(jobs, key=lambda job: job.model):
         pending = []
@@ -542,8 +554,8 @@ def infer(args, trim, jobs, groups):
             try:
                 runner = resolve_backend(model, args, runners)
                 info = prediction_metadata(model, runner, pair, alignment_digests, seed, args.gpus_per_fold)
-                print(f"Inference parameters for {name} ({info['checkpoint']}): {json.dumps(info['parameters'])}", flush=True)
-                print(f"Weights directory: {info['weights_dir']}", flush=True)
+                console(f"Inference parameters for {name} ({info['checkpoint']}): {json.dumps(info['parameters'])}")
+                console(f"Weights directory: {info['weights_dir']}")
                 if trim_record is not None:
                     info["trim"] = trim_record
                 target = output / name
@@ -569,14 +581,15 @@ def infer(args, trim, jobs, groups):
 
     def start(item, devices):
         with report_lock:
+            progress.start(item[1][0].target.name)
             for fold in item[1]:
                 task_event(args.report_events, fold.target.name, "running")
 
     def execute(item, devices, cancelled):
         runner, chunk = item
         started = time.monotonic()
-        stream = nullcontext(None) if devices is None else managed_path(
-            output, f"gpu-{groups.index(devices)}.log").open("a", encoding="utf-8", buffering=1)
+        path = terminal_log if devices is None else managed_path(output, f"gpu-{groups.index(devices)}.log")
+        stream = path.open("a", encoding="utf-8", buffering=1) if path else nullcontext(None)
         with stream as log:
             if devices:
                 print(f"CUDA_VISIBLE_DEVICES={','.join(devices)} jobs={[f.target.name for f in chunk]}", file=log)

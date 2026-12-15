@@ -8,12 +8,14 @@ if __package__:
     from . import simplefold2_runner as sf
     from .gpu_schedule import dispatch
     from .prediction_io import structure_positions
+    from .progress import InferenceProgress, console
     from .utils import file_sha256, write_json
     from .workflow import managed_path
 else:
     import simplefold2_runner as sf
     from gpu_schedule import dispatch
     from prediction_io import structure_positions
+    from progress import InferenceProgress, console
     from utils import file_sha256, write_json
     from workflow import managed_path
 
@@ -34,7 +36,7 @@ def verified_score(root, directory, name, pair, seed):
                 structure=structure.relative_to(root))
 
 
-def recover_scores(root, output, pairs, seed):
+def recover_scores(root, output, pairs, seed, progress):
     # Also recover completed candidates if the coordinator died before writing screen.tsv.
     recovered = {}
     for path in sorted(output.rglob("pair_*/seed_*/*_confidences.json")):
@@ -43,12 +45,13 @@ def recover_scores(root, output, pairs, seed):
             continue
         try:
             recovered[name] = verified_score(root, path.parents[2], name, pairs[name], seed)
+            progress.finish(name, reused=True)
         except (OSError, ValueError):
             continue
     return recovered
 
 
-def predict_missing(output, pairs, alignments, interpreter, args, *, seeds, msa_mode):
+def predict_missing(output, pairs, alignments, interpreter, args, *, seeds, msa_mode, progress):
     devices = (None,) if args.devices is None else tuple((d,) for group in args.device_groups for d in group)
     count = min(len(devices), len(pairs), args.screen_workers or len(devices))
     checkpoints = [args.sf_model, None]
@@ -56,7 +59,7 @@ def predict_missing(output, pairs, alignments, interpreter, args, *, seeds, msa_
         checkpoints = sf.prepare_checkpoints(interpreter, args, output)
         if args.offload_plm:
             count = min(count, sf.offload_replica_limit(checkpoints))
-            print(f"Using {count} SimpleFold2 replica(s) with PLM offload", flush=True)
+            console(f"Using {count} SimpleFold2 replica(s) with PLM offload")
     shards = [{} for _ in range(count)]
     if count == 1:
         shards[0] = pairs
@@ -77,13 +80,14 @@ def predict_missing(output, pairs, alignments, interpreter, args, *, seeds, msa_
         folder, shard = item
         records = {name: (tuple(seq for _, seq in pair), alignments[name]) for name, pair in shard.items()}
         log = folder / "predict.log"
-        print(f"SimpleFold2 predicting {len(shard)} pairs. Progress log: {log}", flush=True)
+        console(f"SimpleFold2 predicting {len(shard)} pairs. Progress log: {log}")
         with log.open("w", encoding="utf-8") as stream:
             if group:
                 print(f"CUDA_VISIBLE_DEVICES={','.join(group)}", file=stream)
             try:
                 return sf.predict(folder, records, interpreter, args, checkpoints, group, cancelled,
-                                  seeds=seeds, msa_mode=msa_mode, write_pae=False, log=stream)
+                                  seeds=seeds, msa_mode=msa_mode, write_pae=False, log=stream,
+                                  on_query=progress.finish if progress.active else None)
             except OSError as exc:
                 print(f"Cannot start predictor: {exc}", file=stream)
                 return 1
@@ -94,26 +98,35 @@ def predict_missing(output, pairs, alignments, interpreter, args, *, seeds, msa_
 
 
 def rank(root, pairs, alignments, interpreter, args):
+    with InferenceProgress(len(pairs), "Screen") as progress:
+        return _rank(root, pairs, alignments, interpreter, args, progress)
+
+
+def _rank(root, pairs, alignments, interpreter, args, progress):
     output = managed_path(root, "simplefold2")
     resume = output.exists()
     output.mkdir(exist_ok=True)
-    completed = recover_scores(root, output, pairs, args.seed) if resume else {}
+    completed = recover_scores(root, output, pairs, args.seed, progress) if resume else {}
     missing = {k: v for k, v in pairs.items() if k not in completed}
     codes, failed = [], []
+
     if missing:
+        progress.start("simplefold2")
         attempt = output
         if resume:
             attempt = output / f"retry_{time.time_ns()}"
             attempt.mkdir()
         paths = {name: [alignments.get(seq) for _, seq in pair] for name, pair in missing.items()}
         locations, codes = predict_missing(attempt, missing, paths, interpreter, args, seeds=[args.seed],
-                                           msa_mode="auto" if args.msa_dir and not args.no_msa else "single")
+                                           msa_mode="auto" if args.msa_dir and not args.no_msa else "single",
+                                           progress=progress)
     for name, (query, target) in missing.items():
         row = {"pair": name, "query": query[0], "target": target[0]}
         try:
             completed[name] = verified_score(root, locations[name], name, pairs[name], args.seed)
         except (OSError, ValueError) as exc:
             failed.append({**row, "status": "failed", "reason": str(exc)})
+        progress.finish(name, failed=name not in completed)
     return list(completed.values()), failed, set(missing), not any(codes)
 
 

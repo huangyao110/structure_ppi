@@ -17,11 +17,13 @@ from tempfile import TemporaryDirectory
 if __package__:
     from . import cli_options as cli, config
     from .gpu_schedule import device_groups
+    from .progress import InferenceProgress, console
     from .run_report import EVENT_PREFIX, RunReport, predictions
 else:
     import cli_options as cli
     import config
     from gpu_schedule import device_groups
+    from progress import InferenceProgress, console
     from run_report import EVENT_PREFIX, RunReport, predictions
 
 
@@ -135,9 +137,9 @@ def run_stage(stage: str, root: Path, args: list[str], skip_reason: str | None =
 
 def run_logged_stage(stage: str, root: Path, args: list[str], *, log_root: Path | None = None,
                      skip_reason: str | None = None, report: RunReport | None = None,
-                     scoring=None, on_msa=None, current_jobs=False) -> tuple[int, str]:
+                     scoring=None, on_msa=None, current_jobs=False, progress=None, batch=False) -> tuple[int, str]:
     log_path = managed_path(log_root or root, config.STAGE_LOG_PATTERN.format(stage=stage))
-    print(f"[{stage}] Logging to {log_path}", flush=True)
+    console(f"[{stage}] Logging to {log_path}", detail=batch)
     with log_path.open("a", encoding="utf-8", buffering=1) as log:
         if log.tell():
             print(file=log)
@@ -151,7 +153,8 @@ def run_logged_stage(stage: str, root: Path, args: list[str], *, log_root: Path 
             report.begin(stage)
         try:
             options = stage_arguments(stage, root, args)
-            if (report and stage in ("score", "infer")) or on_msa:
+            events = (report and stage in ("score", "infer")) or on_msa or (progress and progress.active)
+            if events:
                 options.append("--report-events")
             print(f"Options in effect:\n  {shlex.join(options)}\nWorking directory: {Path.cwd()}\n", file=log, flush=True)
             if skip_reason is not None:
@@ -161,10 +164,12 @@ def run_logged_stage(stage: str, root: Path, args: list[str], *, log_root: Path 
             else:
                 def receive(line):
                     nonlocal scored_rows, reason
-                    if line.startswith(EVENT_PREFIX) and (report or on_msa):
+                    if events and line.startswith(EVENT_PREFIX):
                         payload = line[len(EVENT_PREFIX):]
                         if stage == "infer":
-                            row = report.inference_event(payload)
+                            row = report.inference_event(payload) if report else json.loads(payload)
+                            if progress:
+                                progress.event(row)
                             if scoring and row["status"] == "ready":
                                 scoring.submit(root / config.RESULT_DIRS["infer"] / row["job"])
                         elif stage == "score":
@@ -176,7 +181,7 @@ def run_logged_stage(stage: str, root: Path, args: list[str], *, log_root: Path 
                     if line.startswith(f"{stage}:"):
                         reason = line.strip()
                     if line.startswith((f"{stage}:", "Running ", "Reused ", "Wrote ")):
-                        print(line, flush=True)
+                        console(line, detail=(batch or stage == "infer") and not line.startswith(f"{stage}:"))
 
                 if stage == "score":
                     if __package__:
@@ -221,28 +226,31 @@ def run_logged_stage(stage: str, root: Path, args: list[str], *, log_root: Path 
         reason = f"{stage} exited with code {code} ({log_path.name})"
     if report and skip_reason is None:
         report.finish(stage, code, reason, scored_rows)
-    print(f"[{stage}] {status}", flush=True)
+    console(f"[{stage}] {status}", detail=batch and status == "OK")
     return code, reason
 
 
 def run_inference(root: Path, args: list[str], trim: list[str] | None, skip_reason: str | None = None,
-                  report: RunReport | None = None, *, scoring=None) -> int:
+                  report: RunReport | None = None, *, scoring=None, job_count=0) -> int:
     if trim is not None:
         code = run_stage("trim", root, trim, skip_reason, report)
         if code:
             run_stage("infer", root, args, f"The trim step exited with code {code}.")
             return code
-    return run_stage("infer", root, args, skip_reason, report, scoring=scoring)
+    total = len(report.rows) if report else job_count
+    with InferenceProgress(total, disabled=skip_reason is not None) as progress:
+        return run_logged_stage("infer", root, args, skip_reason=skip_reason, report=report,
+                                scoring=scoring, progress=progress)[0]
 
 
-def run_individual_stage(stage: str, args: list[str], trim: list[str] | None = None) -> int:
+def run_individual_stage(stage: str, args: list[str], trim: list[str] | None = None, *, job_count=0) -> int:
     parser = argparse.ArgumentParser(prog=f"structppi {stage}", add_help=False, allow_abbrev=False)
     parser.add_argument("--result-dir", type=Path, required=True)
     options, forwarded = parser.parse_known_args(args)
     try:
         with result_directory(options.result_dir) as root:
             if stage == "infer":
-                return run_inference(root, forwarded, trim)
+                return run_inference(root, forwarded, trim, job_count=job_count)
             report = RunReport.load(root) if stage == "score" else None
             code = run_stage(stage, root, forwarded, report=report)
             if report:

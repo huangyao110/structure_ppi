@@ -83,7 +83,7 @@ def crop_pair(root, ref):
     options = ["-q", str(case / "query.fa"), "-t", str(case / "target.fa"),
                "--msa-dir", str(root / config.RESULT_DIRS["msa"])]
     with result_directory(case):
-        code, reason = run_logged_stage("trim", case, options)
+        code, reason = run_logged_stage("trim", case, options, batch=True)
         if code == 130:
             raise KeyboardInterrupt
         if code:
@@ -138,7 +138,8 @@ def run_pairs(root, pairs, jobs, args, *, selected=False):
             update(path)
             options = ["--score-workers", "1", "--pae-cutoff", str(args.pae_cutoff),
                        "--dist-cutoff", str(args.dist_cutoff)]
-            code, reason = run_logged_stage("score", report.root, options, report=report, current_jobs=True)
+            code, reason = run_logged_stage("score", report.root, options, report=report, current_jobs=True,
+                                            batch=True)
             if code == 130:
                 raise KeyboardInterrupt
             if code and all(row["status"] == "ok" for row in report.rows.values()):
@@ -155,7 +156,8 @@ def run_pairs(root, pairs, jobs, args, *, selected=False):
     try:
         prepare = prepare_msa if trim or not getattr(args, "no_msa", False) else None
         run_cases(root, refs, rows, jobs, args, score, fail, prepare=prepare,
-                  predict_cases=run_predictions, transform=crop if trim else None)
+                  predict_cases=run_predictions, transform=crop if trim else None,
+                  label="Refine" if selected else "Inference")
     finally:
         for path, report in reports.items():
             if any(row["status"] == "pending" for row in report.rows.values()):
