@@ -6,7 +6,7 @@ and consumes that cache. Splitting the runs keeps the 6B language model and the
 structure trunk off the GPU at the same time.
 
 The folded outputs are written in the Boltz/ipSAE directory layout so that
-``main.py ipsae`` can score them with zero changes:
+``main.py score`` can score them with zero changes:
 
     <out>/<name>/<name>.cif
     <out>/<name>/pae_<name>.npz        # key "pae"   [n_token, n_token]  (required)
@@ -16,18 +16,19 @@ The folded outputs are written in the Boltz/ipSAE directory layout so that
 import hashlib
 import json
 import logging
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Iterator, List, Optional
+from typing import Any, Iterator, Optional
 
 import numpy as np
 
 if __package__:
     from . import config
+    from .utils import chain_label
 else:
     import config
+    from utils import chain_label
 
 logger = logging.getLogger(__name__)
 
@@ -72,24 +73,6 @@ def record_cache(marker, key, paths):
         staged.replace(marker)
 
 
-def _local_helpers():
-    """Import project-local helpers lazily (they pull in biopython/pandas).
-
-    Done inside callers so the pure ipSAE-layout writers below stay importable
-    in a minimal environment (numpy only), which the unit tests rely on.
-    """
-    try:
-        from .utils import md5_str, safe_id
-        from .to_proteinx_input import collect_a3m_mappings, read_fasta_sequences
-    except ImportError:
-        _here = Path(__file__).resolve().parent
-        if str(_here) not in sys.path:
-            sys.path.insert(0, str(_here))
-        from utils import md5_str, safe_id
-        from to_proteinx_input import collect_a3m_mappings, read_fasta_sequences
-    return md5_str, safe_id, collect_a3m_mappings, read_fasta_sequences
-
-
 def import_esm():
     """Load the existing Transformers backend or the public Biohub backend."""
     try:
@@ -107,7 +90,7 @@ def import_esm():
     except ImportError as exc:  # pragma: no cover - environment dependent
         raise ImportError(
             "ESMFold2 requires the Biohub 'esm' package in a compatible Python environment. "
-            "Run `python main.py create --with-esm-python` or provide an existing environment with `--esm-python`.\n"
+            "Run `python main.py doctor create --with-esm-python` or provide an existing environment with `--esm-python`.\n"
             f"Underlying import error: {exc}"
         ) from exc
 
@@ -142,6 +125,11 @@ class ComplexSpec:
     target_seq: str
     query_msa: Optional[Path]
     target_msa: Optional[Path]
+    extra_chains: tuple = ()
+
+    @property
+    def chains(self):
+        return ((self.query_seq, self.query_msa), (self.target_seq, self.target_msa), *self.extra_chains)
 
 
 def iter_pairs(
@@ -157,57 +145,28 @@ def iter_pairs(
     when it does not (the user wants missing-MSA pairs folded, not skipped).
     With ``use_msa=False`` no MSA is attached regardless of availability.
     """
-    md5_str, safe_id, collect_a3m_mappings, read_fasta_sequences = _local_helpers()
-    a3m_map = {}
-    if use_msa:
-        if a3m_dir is None:
-            raise ValueError("--msa requested but no --a3m-dir was provided")
-        a3m_map = collect_a3m_mappings(Path(a3m_dir))
-        logger.info("Found %d MSA entries", len(a3m_map))
+    if __package__:
+        from .msa_cache import find_cached_alignments
+        from .utils import protein_records, safe_id
+    else:
+        from msa_cache import find_cached_alignments
+        from utils import protein_records, safe_id
 
-    queries = read_fasta_sequences(Path(query_file))
-    targets = read_fasta_sequences(Path(target_file))
-    if not queries or not targets:
-        raise ValueError("Query or target FASTA is empty")
-
-    def msa_for(seq: str) -> Optional[Path]:
-        if not use_msa:
-            return None
-        path = a3m_map.get(md5_str(seq))
-        if path is None:
-            return None
-        a3m = Path(path) / config.A3M_FILENAME
-        return a3m if a3m.exists() else None
-
+    queries = protein_records(Path(query_file))
+    targets = protein_records(Path(target_file))
+    if use_msa and a3m_dir is None:
+        raise ValueError("--msa requested but no --a3m-dir was provided")
+    paths = find_cached_alignments(Path(a3m_dir), (s for _, s in queries + targets)) if use_msa else {}
     pair_count = 0
-    for query in queries:
-        q_seq = str(query.seq)
-        q_msa = msa_for(q_seq)
-        for target in targets:
-            t_seq = str(target.seq)
+    for query_id, q_seq in queries:
+        for target_id, t_seq in targets:
             pair_count += 1
-            t_msa = msa_for(t_seq)
-            name = f"complex_{pair_count:04d}_{safe_id(query.id)}_{safe_id(target.id)}"
-            if use_msa and (q_msa is None or t_msa is None):
-                logger.warning(
-                    "%s: missing MSA (query=%s target=%s); folding single-sequence",
-                    name,
-                    q_msa is not None,
-                    t_msa is not None,
-                )
-            yield ComplexSpec(
-                name=name,
-                query_id=str(query.id),
-                target_id=str(target.id),
-                query_seq=q_seq,
-                target_seq=t_seq,
-                query_msa=q_msa,
-                target_msa=t_msa,
-            )
+            name = f"complex_{pair_count:04d}_{safe_id(query_id)}_{safe_id(target_id)}"
+            yield ComplexSpec(name, query_id, target_id, q_seq, t_seq, paths.get(q_seq), paths.get(t_seq))
 
 
 def build_spi(spec: ComplexSpec, api: dict, max_msa_sequences: int = config.ESMFOLD2_MAX_MSA_SEQUENCES):
-    """Build a two-chain ``StructurePredictionInput`` (chains A and B)."""
+    """Preserve the input chain order, copies and chain-specific alignments."""
     ProteinInput = api["ProteinInput"]
     StructurePredictionInput = api["StructurePredictionInput"]
     MSA = api["MSA"]
@@ -223,10 +182,7 @@ def build_spi(spec: ComplexSpec, api: dict, max_msa_sequences: int = config.ESMF
         return ProteinInput(id=chain_id, sequence=seq, msa=msa)
 
     return StructurePredictionInput(
-        sequences=[
-            make_chain("A", spec.query_seq, spec.query_msa),
-            make_chain("B", spec.target_seq, spec.target_msa),
-        ]
+        sequences=[make_chain(chain_label(i), seq, msa) for i, (seq, msa) in enumerate(spec.chains)]
     )
 
 
@@ -341,7 +297,7 @@ def _to_numpy(value):
     if value is None:
         return None
     if hasattr(value, "detach"):
-        value = value.detach().cpu().numpy()
+        value = value.detach().float().cpu().numpy()
     return np.asarray(value)
 
 

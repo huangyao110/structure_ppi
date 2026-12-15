@@ -115,3 +115,21 @@ def test_real_native_batch_and_parallel(tmp_path):
     table = labelled_run(tmp_path, devices, "boltz-2", "--cuda-dir", os.environ["STRUCTPPI_TEST_AF_CUDA_DIR"])
     for row, task in zip(table, trial, strict=True):
         assert float(row["boltz-2_ipsae"]) == float(task["ipsae"])
+
+
+@pytest.mark.skipif(not os.getenv("STRUCTPPI_TEST_ESM_PYTHON"), reason="requires ESMFold2 Python and ESMC weights")
+def test_python_esmfold2_embedding_reuse_and_scores(tmp_path):
+    for name, seq in config.DOCTOR_SAMPLE_CHAINS.items():
+        (tmp_path / f"{name}.fa").write_text(f">{name}\n{seq}\n")
+    opts = ["--model", "esmfold2", "--backend", "python", "--esm-python", os.environ["STRUCTPPI_TEST_ESM_PYTHON"],
+            "--esm-cache-dir", "embeddings", "--no-msa"]
+    pair = ["-q", "query.fa", "-t", "target.fa"]
+    run = run_cli(tmp_path, "run", *pair, *opts, "--seed", "1", "2", "-o", "direct")
+    assert run.returncode == 0, run.stdout + run.stderr
+    cached, = (tmp_path / "embeddings").glob("*.pt")
+    stamp = cached.stat().st_mtime_ns
+    run = run_cli(tmp_path, "screen", *pair, *opts, "--seed", "1", "--top-k", "1", "-o", "ranking")
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert cached.stat().st_mtime_ns == stamp and "skip (cached)" in (tmp_path / "ranking/infer.log").read_text()
+    raw = json.loads((tmp_path / "direct/infer/esmfold2_seed-1/fold_summary_confidences.json").read_text())
+    assert float(read_table(tmp_path / "ranking/screen.tsv")[0]["iptm"]) == pytest.approx(raw["iptm"], abs=1e-5)

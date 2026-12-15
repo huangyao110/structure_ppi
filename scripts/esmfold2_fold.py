@@ -3,10 +3,11 @@
 Loads the model with ``load_esmc=False`` (the 6B PLM stays off the GPU), reads
 each stage-1 ``.pt`` cache, runs the structure trunk with the cached
 ``lm_hidden_states``, and writes the Boltz/ipSAE directory layout that
-``main.py ipsae`` scores directly.
+``main.py score`` scores directly.
 """
 import argparse
 import logging
+import random
 import sys
 from contextlib import nullcontext
 from pathlib import Path
@@ -58,21 +59,23 @@ def run_fold(
     lm_dropout: float,
     chunk_size: int | None,
     overwrite: bool,
+    *,
+    jobs=None,
 ) -> int:
     embed_dir = Path(embed_dir)
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    cache_files = sorted(embed_dir.glob(f"*{config.EMBED_CACHE_SUFFIX}"))
-    if not cache_files:
+    if jobs is None:
+        jobs = [(path, path.stem, seed) for path in sorted(embed_dir.glob(f"*{config.EMBED_CACHE_SUFFIX}"))]
+    if not jobs:
         logger.error("No embedding caches (*%s) found in %s", config.EMBED_CACHE_SUFFIX, embed_dir)
         return 1
 
-    logger.info("Folding %d complexes -> %s", len(cache_files), output_dir)
+    logger.info("Folding %d complexes -> %s", len(jobs), output_dir)
     model = None
     done = 0
-    for cache_path in cache_files:
-        name = cache_path.stem
+    for cache_path, name, seed in jobs:
         target = output_dir / name
         required = [target / pattern.format(name=name) for pattern in
                     (config.BOLTZ_STRUCTURE_PATTERN, config.BOLTZ_PAE_PATTERN)]
@@ -99,7 +102,7 @@ def run_fold(
             if chunk_size is not None:
                 model.set_chunk_size(chunk_size)
                 logger.info("chunk_size set to %d", chunk_size)
-            builder = make_builder(api, ccd_cache or model_path)
+            builder = make_builder(api, ccd_cache or (model_path if Path(model_path).is_dir() else None))
         output = result = payload = features = chain_infos = lm_hidden_states = None
         failed = False
         try:
@@ -109,6 +112,10 @@ def run_fold(
             lm_hidden_states = payload["lm_hidden_states"]
 
             if seed is not None:
+                import numpy as np
+
+                random.seed(seed)
+                np.random.seed(seed % 2**32)
                 torch.manual_seed(seed)
                 if torch.cuda.is_available():
                     torch.cuda.manual_seed_all(seed)
@@ -156,8 +163,8 @@ def run_fold(
         if failed and torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    logger.info("Stage 2 complete: %d/%d complexes folded", done, len(cache_files))
-    return int(done != len(cache_files))
+    logger.info("Stage 2 complete: %d/%d complexes folded", done, len(jobs))
+    return int(done != len(jobs))
 
 
 def main() -> int:

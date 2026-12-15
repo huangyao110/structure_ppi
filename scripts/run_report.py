@@ -26,8 +26,7 @@ class Prediction(NamedTuple):
 
 
 def predictions(models, seeds):
-    selected = config.MODELS if "all" in models else dict.fromkeys(models)
-    for model in selected:
+    for model in config.selected_models(models):
         for seed in dict.fromkeys(seeds or [None]):
             if seed is None:
                 yield Prediction(model, model, config.MODELS[model].inference_defaults["seed"])

@@ -155,7 +155,8 @@ def run_pairs(root, pairs, jobs, args, *, selected=False):
     table = managed_path(root, "pair_tasks.tsv")
     write_table(table, ("pair", *FIELDS), tasks())
     try:
-        run_cases(root, refs, rows, jobs, args, score, fail, prepare=prepare_msa,
+        prepare = prepare_msa if trim or not getattr(args, "no_msa", False) else None
+        run_cases(root, refs, rows, jobs, args, score, fail, prepare=prepare,
                   predict_cases=run_predictions, transform=crop if trim else None)
     finally:
         for path, report in reports.items():

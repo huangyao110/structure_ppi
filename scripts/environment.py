@@ -28,9 +28,13 @@ else:
 
 
 PROJECT_DIR = Path(__file__).resolve().parents[1]
-CUDA_BINARIES = tuple(sorted({model.binary for model in config.MODELS.values()}))
+CUDA_BINARIES = tuple(sorted({model.binary for model in config.MODELS.values() if model.binary}))
 ESMFOLD2_PYTHON = ".".join(map(str, config.ESMFOLD2_PYTHON_VERSION))
 CORE_PROBE = "import Bio, numpy, pandas, tqdm, matplotlib, seaborn"
+SIMPLEFOLD2_PROBE = (
+    "import torch; from simplefold2 import cli; from simplefold2.confidence import scorer; "
+    "from simplefold2.model import sampler, sf2; assert torch.cuda.is_available(), 'PyTorch CUDA unavailable'"
+)
 ESM_PROBE = (
     f"import sys; assert sys.version_info[:2] == {config.ESMFOLD2_PYTHON_VERSION}, 'Python {ESMFOLD2_PYTHON} required'; "
     "from scripts.esmfold2_common import import_esm; a = import_esm(); "
@@ -52,17 +56,25 @@ def read_runtime(root: Path) -> dict:
         settings = json.loads((root / config.RUNTIME_FILENAME).read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
-    keys = ("python", "cuda_dir")
+    python_models = {config.SIMPLEFOLD2}
+    if isinstance(settings, dict) and settings.get("esm_backend") == "python":
+        python_models.add("esmfold2")
+    models = settings.get("models") if isinstance(settings, dict) else None
+    python_only = isinstance(models, list) and all(isinstance(m, str) and m in python_models for m in models)
+    keys = ("python",) if python_only and "cuda_dir" not in settings else ("python", "cuda_dir")
     if not isinstance(settings, dict) or any(
         not isinstance(settings.get(key), str) or not Path(settings[key]).is_absolute() for key in keys
     ):
         raise ValueError(f"Invalid environment configuration: {root / config.RUNTIME_FILENAME}")
     if "esm_python" in settings and (not isinstance(settings["esm_python"], str) or not Path(settings["esm_python"]).is_absolute()):
         raise ValueError(f"Invalid ESMFold2 interpreter: {root / config.RUNTIME_FILENAME}")
+    if "simplefold2_python" in settings and (not isinstance(settings["simplefold2_python"], str)
+                                          or not Path(settings["simplefold2_python"]).is_absolute()):
+        raise ValueError(f"Invalid SimpleFold2 interpreter: {root / config.RUNTIME_FILENAME}")
     if "models" in settings:
         models = settings["models"]
         if not isinstance(models, list) or not models or any(not isinstance(model, str) or model not in config.MODELS for model in models):
-            raise ValueError(f"Invalid CUDA models: {root / config.RUNTIME_FILENAME}")
+            raise ValueError(f"Invalid models: {root / config.RUNTIME_FILENAME}")
     return settings
 
 
@@ -92,7 +104,13 @@ def apply_runtime(command: str) -> None:
     if not settings:
         return
     interpreter = settings.get("esm_python") if command.startswith("esmfold2-") else settings["python"]
-    os.environ.setdefault(config.CUDA_DIR_ENV, settings["cuda_dir"])
+    if "cuda_dir" in settings:
+        os.environ.setdefault(config.CUDA_DIR_ENV, settings["cuda_dir"])
+    if command in ("infer", "run", "bench", "screen"):
+        if "esm_backend" in settings:
+            os.environ.setdefault("STRUCTPPI_ESM_BACKEND", settings["esm_backend"])
+        os.environ.setdefault("ESMFOLD2_PYTHON", settings.get("esm_python", sys.executable))
+        os.environ.setdefault("SIMPLEFOLD2_PYTHON", settings.get("simplefold2_python", sys.executable))
     if interpreter and Path(sys.executable).absolute() != Path(interpreter):
         flags = ["-B"] if sys.dont_write_bytecode else []
         os.execv(interpreter, [interpreter, *flags, str(PROJECT_DIR / "main.py"), *sys.argv[1:]])
@@ -444,11 +462,13 @@ def find_cuda_backend(explicit: str | None, settings: dict, root: Path, binaries
 
 
 def selected_models(requested: list[str] | None) -> tuple[str, ...]:
-    return tuple(config.MODELS) if not requested or "all" in requested else tuple(dict.fromkeys(requested))
+    if not requested:
+        return tuple(name for name, spec in config.MODELS.items() if spec.binary)
+    return config.selected_models(requested)
 
 
-def selected_binaries(models: tuple[str, ...]) -> tuple[str, ...]:
-    needed = {config.MODELS[model].binary for model in models}
+def selected_binaries(models: tuple[str, ...], backend="cuda") -> tuple[str, ...]:
+    needed = {config.MODELS[model].binary for model in models if model != "esmfold2" or backend != "python"}
     return tuple(binary for binary in CUDA_BINARIES if binary in needed)
 
 
@@ -472,15 +492,25 @@ def create(args: argparse.Namespace) -> int:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         previous = read_runtime(root)
         models = selected_models(args.model)
-        binaries = selected_binaries(models)
-        cuda_dir = find_cuda_backend(args.cuda_dir, previous, root, binaries)
-        nvcc = cuda_build_compiler(root) if cuda_dir is None else None
+        binaries = selected_binaries(models, args.backend)
+        cuda_dir = find_cuda_backend(args.cuda_dir, previous, root, binaries) if binaries else None
+        nvcc = cuda_build_compiler(root) if binaries and cuda_dir is None else None
         python = install_venv(root / "venv", Path(sys.executable), config.CORE_PACKAGES, CORE_PROBE)
         if nvcc is not None:
             cuda_dir = build_cuda(root / "colabfold-cuda", nvcc, binaries)
-        settings = dict(python=str(python), cuda_dir=str(cuda_dir))
-        settings["models"] = list(models)
-        if args.with_esm_python or args.esm_python or args.model is None:
+        settings = dict(python=str(python), models=list(models))
+        if cuda_dir is not None:
+            settings["cuda_dir"] = str(cuda_dir)
+        if config.SIMPLEFOLD2 in models:
+            interpreter = simplefold2_python(args, previous)
+            if not interpreter:
+                raise RuntimeError("Cannot execute SimpleFold2 Python. Provide --simplefold2-python.")
+            settings["simplefold2_python"] = str(interpreter)
+        elif "simplefold2_python" in previous:
+            settings["simplefold2_python"] = previous["simplefold2_python"]
+        if args.backend == "python":
+            settings["esm_backend"] = "python"
+        if args.with_esm_python or args.esm_python or args.model is None or args.backend == "python":
             settings["esm_python"] = str(choose_esm(args.esm_python, previous, root))
         elif "esm_python" in previous:
             settings["esm_python"] = previous["esm_python"]
@@ -507,8 +537,14 @@ def cuda_driver() -> tuple[bool, str]:
         return False, str(exc)
 
 
+def simplefold2_python(args, settings):
+    requested = (getattr(args, "simplefold2_python", None) or os.getenv("SIMPLEFOLD2_PYTHON")
+                 or settings.get("simplefold2_python") or sys.executable)
+    return executable(requested)
+
+
 def run_doctor_sample(python: Path, models: tuple[str, ...], weights: Path,
-                      cuda_dir: Path | None, results: Path, live_msa: bool) -> None:
+                      cuda_dir: Path | None, results: Path, live_msa: bool, extra=()) -> None:
     results = results.expanduser().resolve()
     results.mkdir(parents=True, exist_ok=True)
     root = Path(mkdtemp(prefix="sample-", dir=results))
@@ -517,6 +553,7 @@ def run_doctor_sample(python: Path, models: tuple[str, ...], weights: Path,
           "[INFO] Using local sample alignments.", flush=True)
     print("[INFO] Missing weights will be downloaded by the inference backend.", flush=True)
     command = [python, Path(__file__).with_name("workflow.py"), "--result-dir", root, "--weights-dir", weights]
+    command.extend(extra)
     if cuda_dir is not None:
         command.extend(["--cuda-dir", cuda_dir])
     for model in models:
@@ -570,13 +607,16 @@ def doctor(args: argparse.Namespace, settings: dict | None = None) -> int:
         report("MSA HTTP client", False, str(exc))
 
     cuda_dir = configured_path(args.cuda_dir or os.environ.get(config.CUDA_DIR_ENV) or settings.get("cuda_dir"))
-    for name in selected_binaries(models):
+    backend = getattr(args, "backend", None) or settings.get("esm_backend", "cuda")
+    use_python = backend == "python" and "esmfold2" in models
+    binaries = selected_binaries(models, backend)
+    for name in binaries:
         binary = executable(cuda_dir / name if cuda_dir else name)
         check_command(name, [binary, "--help"] if binary else None,
                       "Install the project with python -m pip install . or provide --cuda-dir")
     device_ok, message = cuda_driver()
     report("CUDA driver", device_ok, message)
-    if device_ok and cuda_dir is not None and cuda_dir == pip_backend():
+    if binaries and device_ok and cuda_dir is not None and cuda_dir == pip_backend():
         supported = driver_cuda_version()
         report("LocalFold wheel driver compatibility", supported >= (13, 0),
                f"driver supports CUDA {supported[0]}.{supported[1]}; the wheel requires CUDA 13 or newer (NVIDIA driver 580+)")
@@ -585,29 +625,54 @@ def doctor(args: argparse.Namespace, settings: dict | None = None) -> int:
         for name, driver, cc, available, total in gpus:
             print(f"[INFO] GPU: {name}, driver {driver}, compute capability {cc}, {available}/{total} MiB free")
     report("NVIDIA GPU", gpu_ok, "supported GPU detected" if gpu_ok else message)
-    for name in ("curl", "gzip"):
-        path = executable(name)
-        report(name, path is not None, str(path) if path else "required for CUDA weight downloads")
-    zstd = ctypes.util.find_library("zstd")
-    try:
-        if zstd is None:
-            raise OSError("install the libzstd runtime library")
-        ctypes.CDLL(zstd)
-        report("libzstd", True, zstd)
-    except OSError as exc:
-        report("libzstd", False, str(exc))
+    if binaries:
+        for name in ("curl", "gzip"):
+            path = executable(name)
+            report(name, path is not None, str(path) if path else "required for CUDA weight downloads")
+        zstd = ctypes.util.find_library("zstd")
+        try:
+            if zstd is None:
+                raise OSError("install the libzstd runtime library")
+            ctypes.CDLL(zstd)
+            report("libzstd", True, zstd)
+        except OSError as exc:
+            report("libzstd", False, str(exc))
 
-    if args.with_esm_python or args.esm_python or (args.model is None and "esm_python" in settings):
-        esm_path = args.esm_python or settings.get("esm_python")
+    extra = []
+    if config.SIMPLEFOLD2 in models:
+        sf_python = simplefold2_python(args, settings)
+        check_command("Apple SimpleFold2", [sf_python, "-B", "-c", SIMPLEFOLD2_PROBE] if sf_python else None,
+                      "Set --simplefold2-python to an environment with Apple SimpleFold2 and PyTorch")
+        extra.extend(["--simplefold2-python", sf_python])
+        if getattr(args, "offload_plm", False):
+            extra.append("--offload-plm")
+        if getattr(args, "cache_dir", None):
+            extra.extend(["--cache-dir", args.cache_dir])
+
+    if use_python or args.with_esm_python or args.esm_python or (args.model is None and "esm_python" in settings):
+        esm_path = args.esm_python or os.environ.get("ESMFOLD2_PYTHON") or settings.get("esm_python")
         esm_python = executable(esm_path) if esm_path else python
         check_command("Python ESMFold2", [esm_python, "-B", "-c", ESM_PROBE] if esm_python else None,
-                      "Run create --with-esm-python or provide --esm-python")
+                      "Run doctor create --with-esm-python or provide --esm-python")
+        if use_python and esm_python:
+            extra.extend(["--backend", "python", "--esm-python", esm_python])
+            for name in ("esm_model", "esmc", "ccd", "esm_cache_dir"):
+                if value := getattr(args, name, None):
+                    extra.extend(["--" + name.replace("_", "-"), value])
 
     weights = (args.weights_dir or config.WEIGHTS_DIR).expanduser().resolve()
-    ancestor = next(path for path in (weights, *weights.parents) if path.is_dir())
-    print(f"[INFO] Weights cache: {weights}, {shutil.disk_usage(ancestor).free / (1024 ** 3):.1f} GiB free")
+    if binaries:
+        ancestor = next(path for path in (weights, *weights.parents) if path.is_dir())
+        print(f"[INFO] Weights cache: {weights}, {shutil.disk_usage(ancestor).free / (1024 ** 3):.1f} GiB free")
     for model in models:
         files = config.MODELS[model].weight_files
+        if model == "esmfold2" and use_python:
+            print("[INFO] Python ESMFold2 verifies its checkpoints at inference.")
+            continue
+        if model == config.SIMPLEFOLD2:
+            cache = getattr(args, "cache_dir", None) or Path(os.getenv("SIMPLEFOLD2_CACHE") or "~/.cache/simplefold2")
+            print(f"[INFO] SimpleFold2 cache: {cache.expanduser()}. Apple verifies weights at inference.")
+            continue
         cached = all((weights / filename).is_file() and (weights / filename).stat().st_size > 0 for filename in files)
         if cached:
             print(f"[OK] {model}: weight files found")
@@ -617,7 +682,7 @@ def doctor(args: argparse.Namespace, settings: dict | None = None) -> int:
         print(f"Environment check failed: {', '.join(failed)}", file=sys.stderr)
         return 1
     if run_sample:
-        run_doctor_sample(python, models, weights, cuda_dir, args.result_dir, args.live_msa)
+        run_doctor_sample(python, models, weights, cuda_dir, args.result_dir, args.live_msa, extra)
     else:
         print("Local dependency checks passed. Run doctor without --quick for a GPU sample.")
     return 0
@@ -626,6 +691,8 @@ def doctor(args: argparse.Namespace, settings: dict | None = None) -> int:
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     action = args.pop(0)
+    if action == "doctor" and args[:1] == ["create"]:
+        action = args.pop(0)
     if action in config.CREATE_ALIASES:
         action = "create"
     if action == "update":
@@ -640,24 +707,37 @@ def main(argv: list[str] | None = None) -> int:
             parser.exit(1, f"update: {exc}\n")
         return 0
     description = "Create a local runtime and verify it before saving the configuration." if action == "create" else (
-        "Verify dependencies, fetch missing weights and run a small inference and scoring sample."
+        "Verify the runtime and run a sample. Use doctor create to prepare a managed environment."
     )
-    parser = argparse.ArgumentParser(prog=f"{Path(sys.argv[0]).name} {action}", description=description)
+    command = "doctor create" if action == "create" else action
+    parser = argparse.ArgumentParser(prog=f"structppi {command}", description=description)
     parser.add_argument("--env-dir", type=Path, help="Use a legacy managed environment from this directory")
     parser.add_argument("--cuda-dir", help="Use an existing built colabfold-cuda checkout")
-    model_default = "all CUDA models and Python ESMFold2" if action == "create" else "saved models for a managed runtime, otherwise AF2"
-    parser.add_argument("--model", choices=(*config.MODELS, "all"), action="append",
-                        help=f"Select CUDA models (repeatable). Default: {model_default}")
+    model_default = "colabfold-cuda models and Python ESMFold2" if action == "create" else "saved models for a managed runtime, otherwise AF2"
+    config.add_model_argument(parser, default=model_default)
+    parser.add_argument("--simplefold2-python", help="Python with Apple SimpleFold2 and CUDA-enabled PyTorch")
+    parser.add_argument("--backend", choices=("cuda", "python"), help="Select the ESMFold2 backend")
     parser.add_argument("--esm-python", help=f"Use an existing Python {ESMFOLD2_PYTHON} ESMFold2 environment")
     parser.add_argument("--with-esm-python", action="store_true", help="Include the standalone Python ESMFold2 environment")
     parser.add_argument("--weights-dir", type=Path, help="Directory for model weights (reused across runs)")
     if action == "doctor":
+        parser.add_argument("--esm-model", help="ESMFold2 Python checkpoint")
+        parser.add_argument("--esmc", help="ESMC checkpoint for the sample")
+        parser.add_argument("--ccd", help="Directory containing ccd.pkl")
+        parser.add_argument("--esm-cache-dir", help="Trusted local ESMFold2 embedding cache")
+        parser.add_argument("--offload-plm", action="store_true", help="Offload SimpleFold2 PLMs for the sample")
+        parser.add_argument("--cache-dir", type=Path, help="SimpleFold2 cache for the sample")
         mode = parser.add_mutually_exclusive_group()
         mode.add_argument("--quick", action="store_true", help="Check local dependencies and cache status only")
         mode.add_argument("--live-msa", action="store_true", help="Generate sample alignments on the configured MSA server")
         parser.add_argument("--result-dir", type=Path, default=Path(config.DOCTOR_RESULTS_DIR),
                             help="Parent directory for a fresh sample and its stage logs (default: %(default)s)")
     options = parser.parse_args(args)
+    if options.backend == "python":
+        if options.model is None:
+            options.model = ["esmfold2"]
+        if "esmfold2" not in config.selected_models(options.model):
+            parser.error("--backend python requires esmfold2")
     if options.env_dir is not None:
         options.env_dir = options.env_dir.expanduser().resolve()
     elif action == "create":

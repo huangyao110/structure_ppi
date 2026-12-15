@@ -8,7 +8,6 @@ from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from tqdm import tqdm
 
 if __package__:
     from . import config
@@ -236,6 +235,7 @@ def calc_ipsae(
         for path in result_dirs:
             scoring.submit(path)
         import pandas as pd
+        from tqdm import tqdm
 
         for path in tqdm(result_dirs, "Calculating ipsae", disable=emit is not print):
             summary, scores, error = scoring.pending.pop(path).result()

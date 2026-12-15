@@ -18,9 +18,9 @@ else:
 def add_gpu_arguments(parser):
     parser.add_argument("--devices", metavar="0,1,...", help="Logical indices within CUDA_VISIBLE_DEVICES")
     parser.add_argument("--gpus-per-fold", type=int, default=1, metavar="N",
-                        help="Devices per native AF-like prediction (default: 1)")
+                        help="Devices per prediction for boltz-2, mol-1 and esmfold2 (default: 1)")
     parser.add_argument("--gpu-profile", type=Path, metavar="JSONL",
-                        help="Use and extend native batch timing and sampled memory history")
+                        help="Use and extend batch timing and sampled memory history")
 
 
 def cuda_device_count():
@@ -52,6 +52,8 @@ def visible_devices():
 
 def device_groups(args, models=()):
     width = args.gpus_per_fold
+    if width > 1 and "esmfold2" in models and getattr(args, "backend", None) == "python":
+        raise ValueError("Python ESMFold2 supports one GPU per fold. Use --devices for independent folds.")
     if width < 1:
         raise ValueError("--gpus-per-fold must be positive")
     if width > 16:

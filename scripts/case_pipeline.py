@@ -4,9 +4,8 @@ import heapq
 import logging
 import math
 import json
-import os
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from queue import Empty, Queue
@@ -14,19 +13,19 @@ from threading import Event
 
 if __package__:
     from . import config
-    from .bench_batch import BatchCache
+    from .bench_batch import BatchCache, case_alignments
     from .gpu_profile import shape
     from .gpu_schedule import load_history
-    from .infer_cuda import find_binary
+    from .infer_cuda import profile_signature
     from .msa_cache import a3m_query, find_cached_alignments
     from .utils import md5_str
     from .workflow import complex_identity, managed_path, register_inputs, result_directory, run_logged_stage
 else:
     import config
-    from bench_batch import BatchCache
+    from bench_batch import BatchCache, case_alignments
     from gpu_profile import shape
     from gpu_schedule import load_history
-    from infer_cuda import find_binary
+    from infer_cuda import profile_signature
     from msa_cache import a3m_query, find_cached_alignments
     from utils import md5_str
     from workflow import complex_identity, managed_path, register_inputs, result_directory, run_logged_stage
@@ -120,29 +119,18 @@ def run_cases(root, refs, rows, jobs, args, score_case, fail, *, prepare, predic
     history = load_history(args, groups) if getattr(args, "gpu_profile", None) else None
     shapes = {}
     ready_since = {}
+    runners = {}
     plan = []
     if history:
-        cuda_dir = args.cuda_dir or os.environ.get(config.CUDA_DIR_ENV)
-        for model in dict.fromkeys(job.model for job in jobs):
-            spec = config.MODELS[model]
-            try:
-                executable = find_binary(spec.binary, Path(cuda_dir) if cuda_dir else None)
-                version = executable.stat().st_mtime_ns
-            except OSError:
-                version = None
-            params = {k: v for k, v in spec.inference_defaults.items() if k != "seed"}
-            if args.gpus_per_fold > 1:
-                params["gpus"] = args.gpus_per_fold
-            plan.append((spec.checkpoint, version, params, sum(job.model == model for job in jobs)))
+        counts = Counter(job.model for job in jobs)
+        plan = [profile_signature(model, args, runners, count) for model, count in counts.items()]
 
     def enqueue(ready):
         if ready:
             if history:
                 for path in ready:
                     seqs = refs[path].sequences
-                    a3ms = getattr(refs[path], "a3ms", None)
-                    if a3ms is None:
-                        a3ms = [alignments[s] for s in seqs]
+                    a3ms = case_alignments(refs[path], alignments, args)
                     shapes[path] = shape(seqs, a3ms, plan)
                     ready_since[path] = time.monotonic()
             queue.put(("ready", ready))
@@ -158,7 +146,7 @@ def run_cases(root, refs, rows, jobs, args, score_case, fail, *, prepare, predic
 
             results[path] = scoring.submit(score)
 
-    caches = {group: BatchCache() for group in groups}
+    caches = {group: BatchCache(runners=runners) for group in groups}
 
     def split_case(path, devices):
         ref = refs[path]
@@ -178,9 +166,9 @@ def run_cases(root, refs, rows, jobs, args, score_case, fail, *, prepare, predic
 
             if history:
                 key = json.loads(shapes[path])
-                counts = {job.model: sum(j.model == job.model for j in subset) for job in subset}
-                key["models"] = [[*item[:-1], counts[model]] for model, item in zip(
-                    dict.fromkeys(j.model for j in jobs), plan) if model in counts]
+                subset_counts = Counter(job.model for job in subset)
+                key["models"] = [[*item[:-1], subset_counts[model]] for model, item in zip(counts, plan, strict=True)
+                                 if model in subset_counts]
                 history.measure(group, [json.dumps(key, sort_keys=True)], run,
                                 lambda _: all(r.get("inference") in ("native_batch", "individual") for r in entries),
                                 queue_seconds=time.monotonic() - ready_since[path])

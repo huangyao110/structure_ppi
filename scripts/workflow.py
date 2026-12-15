@@ -50,6 +50,33 @@ def seed_value(value: str) -> int:
     return seed
 
 
+def add_backend_arguments(parser):
+    if __package__:
+        from . import esmfold2_runner, simplefold2_runner
+    else:
+        import esmfold2_runner
+        import simplefold2_runner
+    parser.add_argument("--device", default="cuda", help="PyTorch device for Python backends")
+    simplefold2_runner.add_predictor_arguments(parser.add_argument_group("SimpleFold2"))
+    esmfold2_runner.add_arguments(parser)
+
+
+def parse_model_arguments(parser, argv):
+    args = parser.parse_args(argv)
+    models = [args.model] if isinstance(args.model, str) else (args.model or [])
+    selected = config.selected_models([*models, *(getattr(args, "refine_model", None) or [])])
+    if args.backend is None:
+        args.backend = os.getenv("STRUCTPPI_ESM_BACKEND", "cuda") if "esmfold2" in selected else "cuda"
+    if args.backend == "python":
+        if "esmfold2" not in selected:
+            parser.error("--backend python requires --model esmfold2 or --refine-model esmfold2")
+        if args.devices is not None and args.device not in ("cuda", "cuda:0"):
+            parser.error("--devices runs each ESMFold2 replica on its local cuda:0")
+        if args.lm_dropout > 1:
+            parser.error("--lm-dropout must be between 0 and 1")
+    return args
+
+
 def add_seed_argument(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--seed", action="extend", nargs="+", type=seed_value, metavar="N",
                         help="One or more random seeds per model (repeatable). Default: each model's configured seed")
@@ -162,7 +189,7 @@ def stage_arguments(stage: str, root: Path, args: list[str]) -> list[str]:
     if stage == "msa":
         return [*args, "--output", str(output), "--combined-log", "--managed-root", str(root)]
     if stage in ("trim", "infer"):
-        has_msa = any(option.partition("=")[0] in ("--msa-dir", "-a3m") for option in args)
+        has_msa = any(option.partition("=")[0] in ("--msa-dir", "-a3m", "--no-msa") for option in args)
         msa = [] if has_msa else ["--msa-dir", str(managed_path(root, config.RESULT_DIRS["msa"]))]
         return [*msa, *args, "--output", str(output), "--managed-root", str(root)]
     return [
@@ -298,10 +325,13 @@ def run_individual_stage(stage: str, args: list[str], trim: list[str] | None = N
 
 def main(argv=None) -> int:
     if __package__:
+        from . import esmfold2_runner, simplefold2_runner
         from .calc_ipsae import ScorePool
         from .infer_cuda import check_sharded_backends
         from .utils import protein_records
     else:
+        import esmfold2_runner
+        import simplefold2_runner
         from calc_ipsae import ScorePool
         from infer_cuda import check_sharded_backends
         from utils import protein_records
@@ -311,7 +341,9 @@ def main(argv=None) -> int:
     parser.add_argument("-t", "--target", type=Path, required=True)
     parser.add_argument("-o", "--output", "--result-dir", dest="result_dir", type=Path)
     parser.add_argument("--dry-run", action="store_true", help="Count input records, unique sequences, candidate pairs and prediction jobs")
-    parser.add_argument("--model", choices=(*config.MODELS, "all"), action="append", required=True)
+    config.add_model_argument(parser, required=True)
+    add_backend_arguments(parser)
+    parser.add_argument("--no-msa", action="store_true", help="Run inference with sequences only")
     add_seed_argument(parser)
     add_seed_batch_size(parser)
     parser.add_argument("--batch-size", type=positive_int, default=config.BENCH_BATCH_SIZE)
@@ -327,7 +359,11 @@ def main(argv=None) -> int:
     parser.add_argument("--msa-timeout", type=int, default=config.MSA_TIMEOUT, help="MSA timeout per sequence per server in seconds (default: %(default)s)")
     parser.add_argument("--pae-cutoff", type=nonnegative_float, default=config.SCORE_PAE_CUTOFF, help="ipSAE PAE cutoff (default: %(default)s)")
     parser.add_argument("--dist-cutoff", type=nonnegative_float, default=config.SCORE_DISTANCE_CUTOFF, help="ipSAE distance cutoff (default: %(default)s)")
-    args = parser.parse_args(argv)
+    args = parse_model_arguments(parser, argv)
+    if args.no_msa and args.msa_server:
+        parser.error("--no-msa conflicts with --msa-server")
+    if args.no_msa:
+        args.msa_offline = True
     if args.result_dir is None and not args.dry_run:
         parser.error("--result-dir is required to run the workflow")
     if args.msa_cpu < 1 or args.msa_timeout < 1:
@@ -355,7 +391,10 @@ def main(argv=None) -> int:
             else:
                 from pair_batch import pair_plan, run_pairs, record_plan
             with result_directory(args.result_dir) as root:
-                record_plan(root, queries, targets, {"mode": "run", "trim": args.trim_disorder})
+                settings = {"mode": "run", "trim": args.trim_disorder}
+                if args.no_msa:
+                    settings["msa"] = False
+                record_plan(root, queries, targets, settings)
                 candidates, _ = pair_plan(root, queries, targets)
                 return run_pairs(root, candidates, jobs, args)
         with result_directory(args.result_dir) as root:
@@ -372,6 +411,11 @@ def main(argv=None) -> int:
             if args.msa_server is not None:
                 msa.extend(["--msa-server", args.msa_server])
             infer = [*inputs, "--report-partial", "--seed-batch-size", str(args.seed_batch_size)]
+            if args.no_msa:
+                infer.append("--no-msa")
+            if any(job.model == config.SIMPLEFOLD2 for job in jobs):
+                infer.extend(simplefold2_runner.forwarded_options(args))
+            infer.extend(esmfold2_runner.forwarded_options(args))
             if args.devices is not None:
                 infer.extend(["--devices", args.devices, "--gpus-per-fold", str(args.gpus_per_fold)])
             if args.gpu_profile:
@@ -389,7 +433,9 @@ def main(argv=None) -> int:
             score = ["--pae-cutoff", str(args.pae_cutoff), "--dist-cutoff", str(args.dist_cutoff),
                      "--score-workers", str(args.score_workers)]
 
-            msa_code = run_stage("msa", root, msa, report=report)
+            msa_code = 0
+            if not args.no_msa or trim is not None:
+                msa_code = run_stage("msa", root, msa, report=report)
             if msa_code:
                 reason = f"The msa step exited with code {msa_code}."
                 run_inference(root, infer, trim, skip_reason=reason)

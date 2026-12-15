@@ -102,6 +102,16 @@ def fasta_entries(lines: Iterable[str], *, a3m=False) -> Iterable[tuple[str, str
         yield title, "".join(parts)
 
 
+def chain_label(index: int) -> str:
+    """Convert a zero-based chain index to A … Z, AA … AZ, etc."""
+    label = ""
+    index += 1
+    while index > 0:
+        index, letter = divmod(index - 1, 26)
+        label = chr(ord("A") + letter) + label
+    return label
+
+
 def protein_sequence(raw: str, source: str) -> str:
     sequence = raw.upper()
     if not raw.isascii() or not re.fullmatch(r"[ACDEFGHIKLMNPQRSTVWYX]+", sequence):

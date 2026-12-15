@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 PROJECT_URL = "https://github.com/huangyao110/structure_ppi"
 UPDATE_BRANCH = "main"
 
@@ -47,27 +47,32 @@ DOCTOR_SAMPLE_CHAINS = {"query": "AEKLAEELAKKLAE", "target": "GSVTQANLSTGQVA"}
 class Model:
     version: str
     source: str
-    binary: str
+    binary: str | None
     checkpoint: str
     output_format: str
     weight_files: tuple[str, ...]
     inference_defaults: dict[str, int]
+    backend: str = "colabfold-cuda"
+    score_fields: tuple[str, ...] = ()
 
 
 AF3_BUNDLE = "https://huggingface.co/sokrypton/af3-any-model/tree"
 AF3_INFERENCE_DEFAULTS = {"seed": 42, "recycles": 3, "steps": 200, "samples": 1}
+RANKING_FIELDS = ("ranking_score", "has_clash", "fraction_disordered")
+SIMPLEFOLD2 = "simplefold2"
+DEFAULT_SCREEN_MODEL = SIMPLEFOLD2
 MODELS = {
     "opendde-v2": Model(
         "OpenDDE 2.0.0 (Aureka)",
         f"{AF3_BUNDLE}/73fab36883c193147799069fe40ce9d3b7eb0b10/opendde",
         "cf-af3", "opendde_v2", "cif", ("af3am-opendde_v2/opendde_v2.int8.bin.zst",),
-        {**AF3_INFERENCE_DEFAULTS},
+        {**AF3_INFERENCE_DEFAULTS}, score_fields=RANKING_FIELDS,
     ),
     "mol-1": Model(
         "Mol-1 (Molence Bio)",
         f"{AF3_BUNDLE}/1b41e3337b861081c321420c3f4a40ff9e2a6044/mol1",
         "cf-af3", "mol1", "cif", ("af3am-mol1/mol1.int8.bin.zst",),
-        {**AF3_INFERENCE_DEFAULTS},
+        {**AF3_INFERENCE_DEFAULTS}, score_fields=RANKING_FIELDS,
     ),
     "af2": Model(
         "AlphaFold-Multimer v3 (Google DeepMind)",
@@ -87,9 +92,30 @@ MODELS = {
         "Boltz-2",
         f"{AF3_BUNDLE}/ba282d31e471ec044458e8653dcbbe22150ff346/boltz2",
         "cf-af3", "boltz2", "cif", ("af3am-boltz2/boltz2.int8.bin.zst",),
-        {**AF3_INFERENCE_DEFAULTS},
+        {**AF3_INFERENCE_DEFAULTS}, score_fields=RANKING_FIELDS,
+    ),
+    SIMPLEFOLD2: Model(
+        "SimpleFold2 (Apple)",
+        "https://github.com/apple-aiml-research/ml-simplefold",
+        None, "simplefold2_3b", "cif", (), {"seed": 42}, backend="simplefold2",
+        score_fields=RANKING_FIELDS + ("gpde", "complex_iplddt", "complex_ipde"),
     ),
 }
+
+
+def model_name(value: str) -> str:
+    key = value.lower()
+    return SIMPLEFOLD2 if key in ("simplefoldv2", "simplefold-v2", "sf2") else key
+
+
+def selected_models(models):
+    names = tuple(dict.fromkeys(map(model_name, models)))
+    return tuple(MODELS) if "all" in names else names
+
+
+def add_model_argument(parser, *, required=False, default=None):
+    parser.add_argument("--model", choices=(*MODELS, "all"), type=model_name, action="append", required=required,
+                        help="Choose a model, repeat the flag, or use all" + (f" (default: {default})" if default else ""))
 
 
 # Paths relative to --result-dir and filenames shared by writers and readers
@@ -137,6 +163,7 @@ SCORE_DISTANCE_CUTOFF = 10
 # Standalone Python ESMFold2 commands and their Boltz-compatible output layout
 ESMFOLD2_REQUIREMENT = "esm==3.4.1.post1"
 ESMFOLD2_PYTHON_VERSION = (3, 12)
+ESMFOLD2_PYTHON_MODEL = "biohub/ESMFold2"
 ESMFOLD2_DEVICE = "cuda"
 ESMFOLD2_PRECISION = "bf16"
 ESMFOLD2_MAX_MSA_SEQUENCES = 1000

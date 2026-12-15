@@ -87,7 +87,9 @@ def pair_args(tmp_path):
 
 
 def test_all_models_native_calls_and_cached_seed_subsets(tmp_path):
-    args = (*pair_args(tmp_path), "--model", "all")
+    from test_bench_pairs import apple_backend
+    apple_backend(tmp_path)
+    args = (*pair_args(tmp_path), "--model", "all", "--simplefold2-python", str(tmp_path / "apple"))
     for binary in ("cf-af2", "cf-af3", "cf-ef2"):
         group_backend(tmp_path, binary)
     run = run_cli(tmp_path, *args, "--seed", "11", "22", "33")
@@ -97,10 +99,14 @@ def test_all_models_native_calls_and_cached_seed_subsets(tmp_path):
     assert records.count(["cf-af3", ["11,22,33"]]) == 3
     assert ["cf-ef2", ["11", "22", "33"]] in records
     rows = read_table(tmp_path / "out/tasks.tsv")
-    assert len(rows) == 15 and all(r["status"] == "ok" for r in rows)
+    assert len(rows) == 18 and all(r["status"] == "ok" for r in rows)
     for row in rows:
         folder = tmp_path / "out/infer" / row["job"]
         summary = json.loads((folder / config.CONFIDENCE_SUMMARY_FILENAME).read_text())
+        if row["model"] == "simplefold2":
+            assert summary["mean_plddt"] == 90 and row["ipsae"]
+            assert json.loads((folder / "prediction.json").read_text())["parameters"]["seed"] == int(row["seed"])
+            continue
         flag = "--seeds" if summary["runner"] == "cf-af3" else "--seed"
         assert summary["arguments"][flag] == row["seed"]
         if summary["runner"] == "cf-af3":
@@ -113,8 +119,9 @@ def test_all_models_native_calls_and_cached_seed_subsets(tmp_path):
     added = calls(tmp_path)[7:]
     assert added.count(["cf-af3", ["44,55"]]) == 3
     assert ["cf-ef2", ["44", "55"]] in added
-    assert sum(row["inference"] == "reused" for row in read_table(tmp_path / "out/tasks.tsv")) == 10
-    assert len((tmp_path / "out/score/scores.csv").read_text().splitlines()) == 26
+    assert sum(row["inference"] == "reused" for row in read_table(tmp_path / "out/tasks.tsv")) == 12
+    assert len((tmp_path / "out/score/scores.csv").read_text().splitlines()) == 31
+    assert [r.split()[0] for r in (tmp_path / "requests").read_text().splitlines()] == ["11,22,33", "44,55"]
 
 
 @pytest.mark.parametrize("binary,model", [("cf-af3", "boltz-2"), ("cf-ef2", "esmfold2")])

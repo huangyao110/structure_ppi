@@ -18,24 +18,25 @@ from tempfile import TemporaryDirectory
 from threading import Event, Lock
 
 if __package__:
-    from . import config
+    from . import config, simplefold2_runner
     from .gpu_profile import shape
     from .gpu_schedule import add_gpu_arguments, device_groups, dispatch, gpu_run, load_history
-    from .prediction_io import artifact_digests, validate_prediction, weight_identity
+    from .prediction_io import artifact_digests, publish_prediction, validate_prediction, weight_identity
     from .msa_cache import find_cached_alignments
     from .utils import file_sha256, protein_records, write_json
     from .run_report import predictions, task_event
-    from .workflow import (PARTIAL_INFERENCE, add_output_arguments, add_seed_argument, add_seed_batch_size, add_trim_arguments,
+    from .workflow import (PARTIAL_INFERENCE, add_backend_arguments, parse_model_arguments, add_output_arguments, add_seed_argument, add_seed_batch_size, add_trim_arguments,
                            managed_path, pair_identity, register_pair, result_directory, run_individual_stage, trim_options)
 else:
     import config
+    import simplefold2_runner
     from gpu_profile import shape
     from gpu_schedule import add_gpu_arguments, device_groups, dispatch, gpu_run, load_history
-    from prediction_io import artifact_digests, validate_prediction, weight_identity
+    from prediction_io import artifact_digests, publish_prediction, validate_prediction, weight_identity
     from msa_cache import find_cached_alignments
     from utils import file_sha256, protein_records, write_json
     from run_report import predictions, task_event
-    from workflow import (PARTIAL_INFERENCE, add_output_arguments, add_seed_argument, add_seed_batch_size, add_trim_arguments,
+    from workflow import (PARTIAL_INFERENCE, add_backend_arguments, parse_model_arguments, add_output_arguments, add_seed_argument, add_seed_batch_size, add_trim_arguments,
                           managed_path, pair_identity, register_pair, result_directory, run_individual_stage, trim_options)
 
 
@@ -83,10 +84,10 @@ def seed_group_size(model, help_text, limit):
 
 def seed_batches(plans, lanes):
     if lanes == 1:
-        return [(binary, folds[i:i + limit]) for binary, folds, limit in plans
+        return [(runner, folds[i:i + limit]) for runner, folds, limit in plans
                 for i in range(0, len(folds), limit)]
     counts = [math.ceil(len(folds) / limit) for _, folds, limit in plans]
-    # Add native calls only to use otherwise idle GPUs. Balance both the short
+    # Add calls only to use otherwise idle GPUs. Balance both the short
     # last batch and the splits, e.g. eight seeds on three cards run as 3/3/2.
     while plans and sum(counts) < lanes:
         i = max(range(len(plans)), key=lambda j: len(plans[j][1]) / counts[j])
@@ -94,9 +95,9 @@ def seed_batches(plans, lanes):
             break
         counts[i] += 1
     batches = []
-    for (binary, folds, _), count in zip(plans, counts):
+    for (runner, folds, _), count in zip(plans, counts):
         for i in range(count):
-            batches.append((binary, folds[i * len(folds) // count:(i + 1) * len(folds) // count]))
+            batches.append((runner, folds[i * len(folds) // count:(i + 1) * len(folds) // count]))
     return sorted(batches, key=lambda item: len(item[1]), reverse=True)
 
 
@@ -127,17 +128,85 @@ def find_binary(name: str, checkout: Path | None) -> Path:
     return Path(binary).resolve()
 
 
-def prediction_metadata(model, binary, inputs, alignment_digests, weights_dir, seed, gpu_count=1):
+@dataclass
+class CudaRunner:
+    """Adapt a colabfold-cuda executable to the per-model inference queue."""
+
+    model: str
+    binary: Path
+    weights: Path
+
+    def __str__(self):
+        return str(self.binary)
+
+    def metadata(self):
+        return dict(checkpoint=config.MODELS[self.model].checkpoint, binary=str(self.binary),
+                    binary_mtime_ns=self.binary.stat().st_mtime_ns, weights_dir=str(self.weights))
+
+    def limits(self, capabilities, batch_size, seed_limit):
+        if batch_size > 1 or (seed_limit > 1 and config.MODELS[self.model].binary != "cf-af2"):
+            if self.binary not in capabilities:
+                capabilities[self.binary] = backend_help(self.binary)
+        help_text = capabilities.get(self.binary, "")
+        return batch_size if "--batch=" in help_text else 1, seed_group_size(self.model, help_text, seed_limit)
+
+    def run(self, groups, devices, cancelled, log, resume):
+        with ExitStack() as locks:
+            try:
+                locks.enter_context(prepare_weights(self.model, self.weights, devices, cancelled))
+            except FOLD_ERRORS as exc:
+                for group in groups:
+                    for fold in group:
+                        yield fold, "individual", exc
+                return
+            yield from run_folds(self.binary, self.weights, groups, resume, log, cancelled, devices)
+
+
+def resolve_backend(model, args, runners):
+    """Share one runner per model across all device lanes in this workflow."""
+    if model not in runners:
+        spec = config.MODELS[model]
+        if model == "esmfold2" and getattr(args, "backend", None) == "python":
+            if __package__:
+                from .esmfold2_runner import PythonEsmRunner
+            else:
+                from esmfold2_runner import PythonEsmRunner
+            runner = PythonEsmRunner(args)
+        elif spec.backend == "simplefold2":
+            runner = simplefold2_runner.SimpleFold2Runner(args)
+        else:
+            checkout = args.cuda_dir or os.environ.get(config.CUDA_DIR_ENV)
+            binary = find_binary(spec.binary, Path(checkout) if checkout else None)
+            runner = CudaRunner(model, binary, (args.weights_dir or config.WEIGHTS_DIR).expanduser().resolve())
+        runners.setdefault(model, runner)
+    return runners[model]
+
+
+def profile_signature(model, args, runners, seed_count):
+    """Group performance samples by checkpoint, runtime and compute parameters."""
     spec = config.MODELS[model]
-    parameters = {**spec.inference_defaults, "seed": seed}
+    params = {k: v for k, v in spec.inference_defaults.items() if k != "seed"}
+    if args.gpus_per_fold > 1:
+        params["gpus"] = args.gpus_per_fold
+    try:
+        info = resolve_backend(model, args, runners).metadata()
+    except FOLD_ERRORS:
+        # Planning must not abort other models when a backend is unavailable.
+        return spec.checkpoint, None, params, seed_count
+    if "parameters" in info:
+        params = info["parameters"].copy()
+    backend = info.get("backend", {})
+    params.update({key: backend[key] for key in ("sampler", "offload_plm", "precision", "max_msa") if key in backend})
+    return info["checkpoint"], info["binary_mtime_ns"], params, seed_count
+
+
+def prediction_metadata(model, runner, inputs, alignment_digests, seed, gpu_count=1):
+    info = runner.metadata()
+    parameters = {**info.pop("parameters", config.MODELS[model].inference_defaults), "seed": seed}
     if gpu_count > 1:
         parameters["gpus"] = gpu_count
-    return {
-        "model": model, "parameters": parameters, "inputs": inputs,
-        "alignments": alignment_digests, "checkpoint": spec.checkpoint, "binary": str(binary),
-        "binary_mtime_ns": binary.stat().st_mtime_ns, "weights_dir": str(weights_dir),
-        "weights": weight_identity(model, weights_dir),
-    }
+    weights = weight_identity(model, Path(info["weights_dir"]), info["checkpoint"], info.get("backend"))
+    return dict(info, model=model, parameters=parameters, inputs=inputs, alignments=alignment_digests, weights=weights)
 
 
 def reuse_prediction(target: Path, prediction_info: dict, resume: bool, sequences) -> bool:
@@ -184,40 +253,6 @@ def model_command(model, binary, weights_dir, parameters):
         options["seeds"] = options.pop("seed")
     return [str(binary), f"--model={spec.checkpoint}", f"--weights-dir={weights_dir}",
             *(f"--{key}={value}" for key, value in options.items())]
-
-
-def read_pdb(path):
-    from Bio.PDB import PDBParser
-    from Bio.PDB.PDBExceptions import PDBConstructionException
-
-    try:
-        return PDBParser(PERMISSIVE=False, QUIET=True).get_structure(config.STRUCTURE_STEM, path)
-    except PDBConstructionException as exc:
-        raise ValueError(f"Invalid PDB: {exc}") from exc
-
-
-def publish_prediction(result: Path, target: Path, prediction_info: dict, sequences) -> None:
-    spec = config.MODELS[prediction_info["model"]]
-    structure_name = f"{config.STRUCTURE_STEM}.{spec.output_format}"
-    for filename in (structure_name, *CONFIDENCE_NAMES):
-        path = result / filename
-        if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
-            raise RuntimeError(f"CUDA runner did not write {filename}")
-    if spec.output_format == "pdb":
-        from Bio.PDB import MMCIFIO
-
-        structure = read_pdb(result / structure_name)
-        if not any(structure.get_atoms()):
-            raise RuntimeError("CUDA runner wrote a PDB without atoms")
-        writer = MMCIFIO()
-        writer.set_structure(structure)
-        writer.save(str(result / config.STRUCTURE_CIF))
-    validate_prediction(result, sequences)
-    # First use may have downloaded weights since planning.
-    record = {**prediction_info, "artifacts": artifact_digests(result),
-              "weights": weight_identity(prediction_info["model"], Path(prediction_info["weights_dir"]))}
-    (result / config.PREDICTION_FILENAME).write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
-    result.rename(target)
 
 
 def input_flags(work, folder, chains, alignments):
@@ -335,17 +370,8 @@ def prepare_weights(model, weights, devices, cancelled):
         yield
 
 
-def dispatch_folds(binary, weights, groups, resume, log=None, *, cancelled=None, devices=None):
-    cancelled = cancelled or Event()
-    with ExitStack() as locks:
-        try:
-            locks.enter_context(prepare_weights(groups[0][0].metadata["model"], weights, devices, cancelled))
-        except FOLD_ERRORS as exc:
-            for group in groups:
-                for fold in group:
-                    yield fold, "individual", exc
-            return
-        yield from run_folds(binary, weights, groups, resume, log, cancelled, devices)
+def dispatch_folds(runner, groups, resume, log=None, *, cancelled=None, devices=None):
+    yield from runner.run(groups, devices, cancelled or Event(), log, resume)
 
 
 def run_folds(binary, weights, groups, resume, log, cancelled, devices):
@@ -412,10 +438,9 @@ def main(argv=None) -> int:
     parser.add_argument("-t", "--target", type=Path, required=True, help="FASTA containing one protein chain")
     parser.add_argument("-a3m", "--msa-dir", type=Path, help=f"Reuse the local {config.A3M_FILENAME} cache for both chains")
     add_output_arguments(parser, "Write model directories directly into this directory")
-    parser.add_argument(
-        "--model", choices=(*config.MODELS, "all"), action="append", required=True,
-        help="Choose a model, repeat the flag, or use all",
-    )
+    config.add_model_argument(parser, required=True)
+    add_backend_arguments(parser)
+    parser.add_argument("--no-msa", action="store_true", help="Use only sequences for model inference")
     add_seed_argument(parser)
     add_seed_batch_size(parser)
     add_gpu_arguments(parser)
@@ -428,7 +453,7 @@ def main(argv=None) -> int:
     parser.add_argument("--managed-root", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--report-partial", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--report-events", action="store_true", help=argparse.SUPPRESS)
-    args = parser.parse_args(argv)
+    args = parse_model_arguments(parser, argv)
     jobs = list(predictions(args.model, args.seed))
     try:
         groups = device_groups(args, {job.model for job in jobs})
@@ -474,8 +499,10 @@ def infer(args, trim, jobs, groups):
     trim_record = None
     if trim is not None:
         chains, alignments, trim_record = trimmed_inputs(args.managed_root, pair)
+        if args.no_msa:
+            alignments = []
     else:
-        alignments = find_alignments(args.msa_dir, chains) if args.msa_dir is not None else []
+        alignments = find_alignments(args.msa_dir, chains) if args.msa_dir is not None and not args.no_msa else []
     if output.is_dir():
         active = {job.name for job in jobs}
         for record in output.glob(f"*/{config.PREDICTION_FILENAME}"):
@@ -494,12 +521,12 @@ def infer(args, trim, jobs, groups):
                 raise ValueError(f"Prediction uses a different trimming configuration: {record}. Use a new result directory.")
     digests = {path: file_sha256(path) for path in set(alignments)}
     alignment_digests = [digests[path] for path in alignments]
-    weights_dir = (args.weights_dir or config.WEIGHTS_DIR).expanduser().resolve()
     output.mkdir(parents=True, exist_ok=True)
 
     succeeded = 0
     resume = args.managed_root is not None
     capabilities = {}
+    runners = {}
     plans = []
     report_lock = Lock()
 
@@ -516,16 +543,14 @@ def infer(args, trim, jobs, groups):
                 print(f"infer: {name}: {error}", file=sys.stderr)
 
     for model, group in groupby(jobs, key=lambda job: job.model):
-        spec = config.MODELS[model]
         pending = []
         for name, _, seed in group:
             started = time.monotonic()
-            parameters = {**spec.inference_defaults, "seed": seed}
-            print(f"Inference parameters for {name} ({spec.checkpoint}): {json.dumps(parameters)}", flush=True)
-            print(f"Weights directory: {weights_dir}", flush=True)
             try:
-                binary = find_binary(spec.binary, args.cuda_dir)
-                info = prediction_metadata(model, binary, pair, alignment_digests, weights_dir, seed, args.gpus_per_fold)
+                runner = resolve_backend(model, args, runners)
+                info = prediction_metadata(model, runner, pair, alignment_digests, seed, args.gpus_per_fold)
+                print(f"Inference parameters for {name} ({info['checkpoint']}): {json.dumps(info['parameters'])}", flush=True)
+                print(f"Weights directory: {info['weights_dir']}", flush=True)
                 if trim_record is not None:
                     info["trim"] = trim_record
                 target = output / name
@@ -537,22 +562,16 @@ def infer(args, trim, jobs, groups):
                 finish(name, started, exc)
         if not pending:
             continue
-        if (len(pending) > 1 and args.gpus_per_fold == 1 and args.seed_batch_size > 1 and
-                spec.binary != "cf-af2" and binary not in capabilities):
-            capabilities[binary] = backend_help(binary)
-        size = seed_group_size(model, capabilities.get(binary, ""), args.seed_batch_size)
-        if args.gpus_per_fold > 1:
-            size = 1
-        plans.append((binary, pending, size))
+        limit = min(len(pending), args.seed_batch_size) if args.gpus_per_fold == 1 else 1
+        _, size = runner.limits(capabilities, 1, limit)
+        plans.append((runner, pending, size))
 
     batches = seed_batches(plans, len(groups))
     history = load_history(args, groups)
     shapes = {}
     if history:
-        for binary, chunk in batches:
-            info = chunk[0].metadata
-            params = {k: v for k, v in info["parameters"].items() if k != "seed"}
-            plan = [(info["checkpoint"], info["binary_mtime_ns"], params, len(chunk))]
+        for _, chunk in batches:
+            plan = [profile_signature(chunk[0].metadata["model"], args, runners, len(chunk))]
             shapes[chunk[0].target] = shape(chains, alignments, plan)
 
     def start(item, devices):
@@ -561,7 +580,7 @@ def infer(args, trim, jobs, groups):
                 task_event(args.report_events, fold.target.name, "running")
 
     def execute(item, devices, cancelled):
-        binary, chunk = item
+        runner, chunk = item
         started = time.monotonic()
         stream = nullcontext(None) if devices is None else managed_path(
             output, f"gpu-{groups.index(devices)}.log").open("a", encoding="utf-8", buffering=1)
@@ -571,9 +590,9 @@ def infer(args, trim, jobs, groups):
 
             def run_chunk():
                 success = True
-                for fold, method, error in dispatch_folds(binary, weights_dir, [chunk], resume, log,
+                for fold, method, error in dispatch_folds(runner, [chunk], resume, log,
                                                           devices=devices, cancelled=cancelled):
-                    if method == "native_batch":
+                    if error is None and method == "native_batch":
                         print(f"Saved {fold.target}", file=log, flush=True)
                     finish(fold.target.name, started, error)
                     success = success and error is None

@@ -290,3 +290,39 @@ for index, (out, fields) in enumerate(jobs):
     assert {frozenset((r["chain1"], r["chain2"])) for r in trimer_interfaces} == {frozenset("PQ"), frozenset("QR")}
     assert all(float(row["DockQ"]) == pytest.approx(1) for row in interfaces)
     assert all((tmp_path / "out" / row["prediction"]).is_file() for row in (dimer, trimer))
+
+
+def test_simplefold2_dockq_for_multichain_reference(tmp_path, monkeypatch, dockq):
+    monkeypatch.setenv("STRUCTPPI_ENV_DIR", str(tmp_path / "runtime"))
+    gemmi = pytest.importorskip("gemmi")
+    residues = (("ALA", "GLY", "LEU"), ("TYR", "SER", "LEU"), ("GLY", "ALA", "SER"))
+    ref = tmp_path / "ref.pdb"
+    ref.write_text(pdb_pair(("X", "Y", "Z"), residues))
+    prediction = tmp_path / "pred.pdb"
+    prediction.write_text(pdb_pair(("A", "B", "C"), residues))
+    structure = gemmi.read_structure(str(prediction))
+    structure.setup_entities()
+    structure.assign_label_seq_id(force=True)
+    structure.make_mmcif_document().write_file(str(tmp_path / "pred.cif"))
+    make_runner(tmp_path / "apple", '''
+from pathlib import Path
+import json, sys, shutil, numpy as np
+def arg(name):
+    return sys.argv[sys.argv.index(name) + 1]
+assert arg("--msa-mode") == "single" and arg("--seeds") == "42"
+for name, pair in json.loads(Path(arg("--input")).read_text())["queries"].items():
+    assert [c["chain_ids"] for c in pair["chains"]] == [["A"], ["B"], ["C"]]
+    assert [c["sequence"] for c in pair["chains"]] == ["AGL", "YSL", "GAS"]
+    prefix = Path(arg("--out")) / name / "seed_42" / (name + "_seed_42")
+    prefix.parent.mkdir(parents=True)
+    shutil.copyfile(Path(sys.argv[0]).with_name("pred.cif"), str(prefix) + "_sample_0.cif")
+    Path(str(prefix) + "_confidences.json").write_text(json.dumps({"iptm":0.85}))
+    np.savez_compressed(str(prefix) + "_pae.npz", pae=np.ones((9,9)), token_chain_ids=list("AAABBBCCC"),
+                        token_res_ids=[1,2,3]*3)
+''')
+    run = run_cli(tmp_path, "bench", "-i", "ref.pdb", "-o", "bench", "--model", "sf2", "--no-msa",
+                  "--simplefold2-python", str(tmp_path / "apple"), "--dockq-bin", dockq)
+    assert run.returncode == 0, run.stderr + (tmp_path / "bench/bench.tsv").read_text()
+    row, = read_table(tmp_path / "bench/bench.tsv")
+    assert row["model"] == "simplefold2" and row["n_chains"] == "3" and float(row["DockQ"]) == pytest.approx(1)
+    assert (tmp_path / "bench" / row["prediction"]).is_file()

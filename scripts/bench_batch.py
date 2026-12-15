@@ -2,7 +2,6 @@
 
 import json
 import logging
-import os
 import time
 from collections import defaultdict
 from contextlib import ExitStack
@@ -13,14 +12,14 @@ from pathlib import Path
 
 if __package__:
     from . import config
-    from .infer_cuda import (FOLD_ERRORS, Fold, backend_help, dispatch_folds, find_binary,
-                             prediction_metadata, reuse_prediction, seed_group_size)
+    from .infer_cuda import (FOLD_ERRORS, Fold, dispatch_folds, resolve_backend,
+                             prediction_metadata, reuse_prediction)
     from .utils import file_sha256
     from .workflow import complex_identity, managed_path, register_inputs, result_directory
 else:
     import config
-    from infer_cuda import (FOLD_ERRORS, Fold, backend_help, dispatch_folds, find_binary,
-                            prediction_metadata, reuse_prediction, seed_group_size)
+    from infer_cuda import (FOLD_ERRORS, Fold, dispatch_folds, resolve_backend,
+                            prediction_metadata, reuse_prediction)
     from utils import file_sha256
     from workflow import complex_identity, managed_path, register_inputs, result_directory
 
@@ -42,6 +41,7 @@ class BenchFold(Fold):
 
 @dataclass
 class BatchCache:
+    runners: dict = field(default_factory=dict)
     capabilities: dict = field(default_factory=dict)
     digests: dict = field(default_factory=dict)
 
@@ -77,7 +77,7 @@ def pending_folds(root, group, locks, log):
     return pending
 
 
-def fold_chunk(root, groups, binary, weights, log, cancelled, devices=None):
+def fold_chunk(root, groups, runner, log, cancelled, devices=None):
     # Recheck under the actual publication locks. A concurrent run may have
     # completed some seeds since planning, making their seed sets different.
     with ExitStack() as locks:
@@ -88,12 +88,12 @@ def fold_chunk(root, groups, binary, weights, log, cancelled, devices=None):
                 batches[tuple(f.seed for f in pending)].append(pending)
         for seeds, batch in batches.items():
             if len(batch) * len(seeds) > 1:
-                logging.info("%s: native CUDA batch of %d complexes, seeds %s",
+                logging.info("%s: inference batch of %d complexes, seeds %s",
                              batch[0][0].metadata["model"], len(batch), seeds)
             if cancelled and cancelled.is_set():
                 raise KeyboardInterrupt
             started = time.monotonic()
-            for fold, method, error in dispatch_folds(binary, weights, batch, resume=True, log=log,
+            for fold, method, error in dispatch_folds(runner, batch, resume=True, log=log,
                                                       cancelled=cancelled, devices=devices):
                 if "infer_seconds" in fold.row:
                     fold.row["infer_seconds"] = round(time.monotonic() - started, 3)
@@ -103,12 +103,16 @@ def fold_chunk(root, groups, binary, weights, log, cancelled, devices=None):
                     fold.failed(error, log)
 
 
+def case_alignments(ref, alignments, args):
+    if getattr(args, "no_msa", False):
+        return []
+    paths = getattr(ref, "a3ms", None)
+    return paths if paths is not None else [alignments[seq] for seq in ref.sequences]
+
+
 def run_predictions(root, references, rows, jobs, alignments, args, *, on_ready=None, cache=None, cancelled=None,
                     devices=None, locked_case=None):
     """Dispatch a set of MSA-ready cases. Notify the scorer only after releasing case locks."""
-    cuda_dir = args.cuda_dir or os.environ.get(config.CUDA_DIR_ENV)
-    cuda_dir = Path(cuda_dir) if cuda_dir else None
-    weights = (args.weights_dir or config.WEIGHTS_DIR).expanduser().resolve()
     seed_limit = getattr(args, "seed_batch_size", config.SEED_BATCH_SIZE)
     cache = cache or BatchCache()
     notified = set()
@@ -135,12 +139,9 @@ def run_predictions(root, references, rows, jobs, alignments, args, *, on_ready=
                         row["log"] = log_path.name
             spec = config.MODELS[model]
             print(f"\nstructppi batch infer\nStart time: {datetime.now().astimezone().isoformat()}\n"
-                  f"Model: {model}\nWeights: {weights}", file=log)
-            for _, job in indexed:
-                params = {**spec.inference_defaults, "seed": job.seed}
-                print(f"Parameters: {json.dumps(params)}", file=log)
+                  f"Model: {model}", file=log)
             try:
-                binary = find_binary(spec.binary, cuda_dir)
+                runner = resolve_backend(model, args, cache.runners)
             except FOLD_ERRORS as exc:
                 for path in references:
                     for index, _ in indexed:
@@ -149,15 +150,17 @@ def run_predictions(root, references, rows, jobs, alignments, args, *, on_ready=
                 logging.error("%s: %s", model, exc)
                 print(f"Failed: {exc}\nEnd time: {datetime.now().astimezone().isoformat()}", file=log)
                 continue
-            print(f"Backend: {binary}", file=log)
+            info = runner.metadata()
+            print(f"Backend: {runner}\nWeights: {info['weights_dir']}", file=log)
+            for _, job in indexed:
+                params = {**info.get("parameters", spec.inference_defaults), "seed": job.seed}
+                print(f"Parameters: {json.dumps(params)}", file=log)
             cases = []
             for path, ref in references.items():
                 try:
                     case = getattr(ref, "case_dir", Path(config.BENCH_CASES_DIR) / path.name)
                     folder = case / config.RESULT_DIRS["infer"]
-                    a3ms = getattr(ref, "a3ms", None)
-                    if a3ms is None:
-                        a3ms = [alignments[seq] for seq in ref.sequences]
+                    a3ms = case_alignments(ref, alignments, args)
                     digests = [cache.digest(p) for p in a3ms]
                     identity = getattr(ref, "inputs", None) or complex_identity(ref.sequences)
                     group = []
@@ -165,7 +168,7 @@ def run_predictions(root, references, rows, jobs, alignments, args, *, on_ready=
                         row = rows[path][index]
                         row["stage"] = "infer"
                         target = managed_path(root, folder / job.name)
-                        info = prediction_metadata(model, binary, identity, digests, weights, job.seed, gpu_count)
+                        info = prediction_metadata(model, runner, identity, digests, job.seed, gpu_count)
                         if getattr(ref, "trim", None):
                             info["trim"] = ref.trim
                         group.append(BenchFold(ref.sequences, a3ms, target, info, path, row, locked_case))
@@ -180,15 +183,11 @@ def run_predictions(root, references, rows, jobs, alignments, args, *, on_ready=
                     print(f"{path.name}: {exc}", file=log)
                 notify(path)
 
-            can_group = (len(cases) > 1 and args.batch_size > 1) or (
-                spec.binary != "cf-af2" and seed_limit > 1 and any(len(group) > 1 for group in cases))
-            if can_group and binary not in cache.capabilities:
-                cache.capabilities[binary] = backend_help(binary)
-            help_text = cache.capabilities.get(binary, "")
-            batch_size = args.batch_size if "--batch=" in help_text else 1
-            width = seed_group_size(model, help_text, seed_limit)
-            if gpu_count > 1:
-                batch_size = width = 1
+            if not cases:
+                continue
+            count = min(args.batch_size, len(cases)) if gpu_count == 1 else 1
+            seeds = min(seed_limit, max(map(len, cases))) if gpu_count == 1 else 1
+            batch_size, width = runner.limits(cache.capabilities, count, seeds)
             batches = defaultdict(list)
             for group in cases:
                 for start in range(0, len(group), width):
@@ -197,7 +196,7 @@ def run_predictions(root, references, rows, jobs, alignments, args, *, on_ready=
             for groups in batches.values():
                 for start in range(0, len(groups), batch_size):
                     chunk = groups[start:start + batch_size]
-                    fold_chunk(root, chunk, binary, weights, log, cancelled, devices)
+                    fold_chunk(root, chunk, runner, log, cancelled, devices)
                     for group in chunk:
                         notify(group[0].reference)
             completed = sum("inference" in rows[path][idx] for path in references for idx, _ in indexed)

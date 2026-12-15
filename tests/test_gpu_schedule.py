@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from scripts import bench, case_pipeline, config, gpu_profile, gpu_schedule, simplefold2_screen
+from scripts import bench, config, gpu_profile, gpu_schedule, infer_cuda, screen
 from test_infer_cuda import make_runner, read_table, run_cli
 from test_inference_performance import calls, group_backend, pair_args
 
@@ -61,6 +61,27 @@ def test_labelled_bench_shares_devices_and_restores_row_order(tmp_path, two_gpus
     for model in ("simplefold2", "boltz-2"):
         logs = [(root / row["log"]).read_text() for row in tasks if row["model"] == model]
         assert all(any(f"CUDA_VISIBLE_DEVICES={device}" in log for log in logs) for device in ("5", "3"))
+
+
+def test_simplefold2_gpu_profile_consistent_across_commands(tmp_path, two_gpus):
+    from test_bench_pairs import apple_backend
+    from test_infer_cuda import make_inputs
+
+    make_inputs(tmp_path)
+    apple_backend(tmp_path)
+    (tmp_path / "pairs.tsv").write_text("G\tG\t1\n")
+    args = ["--model", "simplefold2", "--devices", "0", "--gpu-profile", "gpu.jsonl",
+            "--simplefold2-python", str(tmp_path / "apple"), "--no-msa",
+            "--sf-model", "custom", "--sampler", "reference", "--offload-plm"]
+    for command in (["infer", "-q", "query.fa", "-t", "target.fa", "-o", "single"],
+                    ["bench", "-i", "pairs.tsv", "-o", "batch"]):
+        result = run_cli(tmp_path, *command, *args)
+        assert result.returncode == 0, result.stdout + result.stderr
+    a, b = [json.loads(line) for line in (tmp_path / "gpu.jsonl").read_text().splitlines()]
+    assert a["complete"] and b["complete"] and a["shapes"] == b["shapes"]
+    model, version, options, count = a["shapes"][0]["models"][0]
+    assert model == "custom" and version and count == 1
+    assert options == {"sampler": "reference", "offload_plm": True}
 
 
 def test_run_device_isolation_batches_and_resume(tmp_path, two_gpus):
@@ -150,8 +171,8 @@ def test_dispatch_cancels_other_backend_process(tmp_path):
 def test_bench_exclusive_cases(tmp_path, monkeypatch, profile):
     refs = {Path(f"{i}.pdb"): SimpleNamespace(sequences=("G", "G")) for i in range(7)}
     args = SimpleNamespace(score_workers=1, batch_size=3, device_groups=(("3",), ("5",)), gpus_per_fold=1,
-                           gpu_profile=tmp_path / "history" if profile else None, cuda_dir=None)
-    monkeypatch.setattr(case_pipeline, "find_binary", lambda *args: Path(sys.executable))
+                           gpu_profile=tmp_path / "history" if profile else None, cuda_dir=None, weights_dir=None)
+    monkeypatch.setattr(infer_cuda, "find_binary", lambda *args: Path(sys.executable))
     monkeypatch.setattr(gpu_schedule, "visible_devices", lambda: ["3", "5"])
     monkeypatch.setattr(gpu_profile, "inventory", lambda _: ({"3": "GPU-A", "5": "GPU-B"}, {}))
     rows = {p: [dict(status="pending")] for p in refs}
@@ -227,14 +248,14 @@ for name, pair in json.loads(Path(arg("--input")).read_text())["queries"].items(
         assert selected and jobs[0].model == "af2"
         launched.extend(pairs)
         return 0
-    monkeypatch.setattr(simplefold2_screen, "run_pairs", run)
+    monkeypatch.setattr(screen, "run_pairs", run)
     if missing:
         monkeypatch.setenv("SKIP_SCORE", "1")
         with pytest.raises(SystemExit):
-            simplefold2_screen.main(args)
+            screen.main(args)
         assert not launched
     else:
-        assert simplefold2_screen.main(args) == 0
+        assert screen.main(args) == 0
         assert len(launched) == 2
     shards = list((root / "simplefold2").glob("shard_*"))
     assert sorted((p / "device").read_text() for p in shards) == ["3", "5"]

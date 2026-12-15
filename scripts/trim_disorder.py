@@ -214,7 +214,7 @@ def trim_pair(chains: tuple[str, str], alignments: list[Path], output: Path, ins
     print(f"Wrote trimmed chains and alignments to {output}", flush=True)
 
 
-def main() -> int:
+def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="structppi trim", description=__doc__)
     parser.add_argument("-q", "--query", type=Path, required=True)
     parser.add_argument("-t", "--target", type=Path, required=True)
@@ -222,9 +222,10 @@ def main() -> int:
     parser.add_argument("--disopred-dir", type=Path, help="DISOPRED installation (default: DISOPRED_HOME)")
     add_output_arguments(parser, "New directory for both trimmed chains and residue ranges")
     parser.add_argument("--managed-root", type=Path, help=argparse.SUPPRESS)
-    args = parser.parse_args()
+    argv = sys.argv[1:] if argv is None else argv
+    args = parser.parse_args(argv)
     if args.result_dir is not None:
-        return run_individual_stage("trim", sys.argv[1:])
+        return run_individual_stage("trim", argv)
     if args.msa_dir is None:
         parser.error("--msa-dir is required with --output")
     try:

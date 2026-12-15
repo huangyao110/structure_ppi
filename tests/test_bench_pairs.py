@@ -113,7 +113,7 @@ def test_csv_all_models_single_sequence_and_resume(tmp_path):
     assert (tmp_path / "requests").read_text().strip() == "4,5 pair_000000001"
     assert float(read_table(tmp_path / "scores.tsv")[0]["simplefold2_ipsae"]) == 0
     assert all((root / r["log"]).is_file() for r in read_table(root / "bench_tasks.tsv"))
-    next(root.glob("simplefold2/batch-*/pair_*/seed_5/*_pae.npz")).write_bytes(b"corrupted")
+    (root / "pairs/pair_000000001/infer/simplefold2_seed-5/fold_confidences.json").write_bytes(b"corrupted")
     recovered = run_cli(tmp_path, *args)
     assert recovered.returncode == 0, recovered.stderr
     assert read_table(tmp_path / "scores.tsv") == table
@@ -132,8 +132,9 @@ def test_corrupt_pae_only_retries_failed_seed_and_retains_other_models(tmp_path)
     row, = read_table(tmp_path / "out/bench.tsv")
     assert row["af2_iptm"] == "0.8" and row["simplefold2_iptm"] == ""
     tasks = read_table(tmp_path / "out/bench_tasks.tsv")
-    assert [r["status"] for r in tasks] == ["ok", "ok", "ok", "failed"]
-    assert "order" in tasks[-1]["reason"]
+    assert [r["model"] for r in tasks] == ["simplefold2", "simplefold2", "af2", "af2"]
+    assert [r["status"] for r in tasks] == ["ok", "failed", "ok", "ok"]
+    assert "order" in tasks[1]["reason"]
     (tmp_path / "bad").unlink()
     second = run_cli(tmp_path, *args)
     assert second.returncode == 0, second.stderr

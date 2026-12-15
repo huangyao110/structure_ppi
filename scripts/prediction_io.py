@@ -2,6 +2,7 @@
 
 import json
 import math
+import shutil
 from pathlib import Path
 
 if __package__:
@@ -31,7 +32,25 @@ def file_identity(path: Path):
     return [str(path.resolve()), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino]
 
 
-def weight_identity(model, weights):
+def weight_identity(model, weights, checkpoint=None, backend=None):
+    if backend and backend.get("name") == "esm-python":
+        files = {}
+        for key in ("model", "esmc", "ccd"):
+            if backend[key]:
+                directory = Path(backend[key])
+                if directory.is_dir():
+                    for path in sorted(directory.iterdir()):
+                        if path.suffix in (".safetensors", ".bin", ".json", ".pkl"):
+                            files[str(path)] = file_identity(path)
+        return files
+    if config.MODELS[model].backend == "simplefold2":
+        # Apple's downloader refreshes metadata at startup. Track the actual shards.
+        name = checkpoint or config.MODELS[model].checkpoint
+        structure = Path(name).expanduser()
+        if not structure.is_dir():
+            structure = weights / name
+        folders = (structure, weights / "simplefold2_confidence")
+        return {str(path): file_identity(path) for folder in folders for path in sorted(folder.glob("*.safetensors"))}
     names = config.MODELS[model].weight_files
     identities = {name: file_identity(weights / name) for name in names}
     for name in names:
@@ -99,3 +118,58 @@ def validate_prediction(directory, sequences):
                 raise ValueError(f"invalid {key}")
     except (KeyError, TypeError, IndexError, OverflowError) as exc:
         raise ValueError(f"Invalid confidence output in {directory}: {exc}") from exc
+
+
+def write_token_prediction(destination, structure, summary, pae, plddt, chain_ids, residue_ids):
+    """Write a dense confidence matrix in the standard format without duplicating it in memory."""
+    if pae.shape != (len(plddt), len(plddt)):
+        raise ValueError("PAE dimensions do not match structure")
+    destination.mkdir()
+    shutil.copyfile(structure, destination / config.STRUCTURE_CIF)
+    (destination / config.CONFIDENCE_SUMMARY_FILENAME).write_text(json.dumps(summary) + "\n", encoding="utf-8")
+    # Write one PAE row at a time to avoid a second full matrix of Python numbers.
+    with (destination / config.CONFIDENCE_FILENAME).open("w", encoding="utf-8") as stream:
+        stream.write('{"pae":[')
+        for i, row in enumerate(pae):
+            if i:
+                stream.write(",")
+            stream.write(json.dumps(row.tolist(), allow_nan=False, separators=(",", ":")))
+        stream.write('],"token_chain_ids":' + json.dumps(chain_ids))
+        stream.write(',"token_res_ids":' + json.dumps(residue_ids))
+        stream.write(',"token_plddts":' + json.dumps(plddt, allow_nan=False) + "}\n")
+
+
+def read_pdb(path):
+    from Bio.PDB import PDBParser
+    from Bio.PDB.PDBExceptions import PDBConstructionException
+
+    try:
+        return PDBParser(PERMISSIVE=False, QUIET=True).get_structure(config.STRUCTURE_STEM, path)
+    except PDBConstructionException as exc:
+        raise ValueError(f"Invalid PDB: {exc}") from exc
+
+
+def publish_prediction(result: Path, target: Path, prediction_info: dict, sequences) -> None:
+    spec = config.MODELS[prediction_info["model"]]
+    output_format = prediction_info.get("output_format", spec.output_format)
+    structure_name = f"{config.STRUCTURE_STEM}.{output_format}"
+    for filename in (structure_name, config.CONFIDENCE_FILENAME, config.CONFIDENCE_SUMMARY_FILENAME):
+        path = result / filename
+        if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
+            raise RuntimeError(f"Inference backend did not write {filename}")
+    if output_format == "pdb":
+        from Bio.PDB import MMCIFIO
+
+        structure = read_pdb(result / structure_name)
+        if not any(structure.get_atoms()):
+            raise RuntimeError("CUDA runner wrote a PDB without atoms")
+        writer = MMCIFIO()
+        writer.set_structure(structure)
+        writer.save(str(result / config.STRUCTURE_CIF))
+    validate_prediction(result, sequences)
+    # First use may have downloaded weights since planning.
+    record = {**prediction_info, "artifacts": artifact_digests(result),
+              "weights": weight_identity(prediction_info["model"], Path(prediction_info["weights_dir"]),
+                                         prediction_info["checkpoint"], prediction_info.get("backend"))}
+    (result / config.PREDICTION_FILENAME).write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    result.rename(target)

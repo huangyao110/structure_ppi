@@ -24,7 +24,7 @@ if __package__:
     from .infer_cuda import check_sharded_backends
     from .run_report import predictions, write_table
     from .utils import file_sha256, scoring_environment
-    from .workflow import (add_score_workers, add_seed_argument, add_seed_batch_size, complex_identity,
+    from .workflow import (add_backend_arguments, parse_model_arguments, add_score_workers, add_seed_argument, add_seed_batch_size, complex_identity,
                            managed_path, register_inputs, result_directory)
 else:
     import bench_pairs
@@ -35,7 +35,7 @@ else:
     from infer_cuda import check_sharded_backends
     from run_report import predictions, write_table
     from utils import file_sha256, scoring_environment
-    from workflow import (add_score_workers, add_seed_argument, add_seed_batch_size, complex_identity,
+    from workflow import (add_backend_arguments, parse_model_arguments, add_score_workers, add_seed_argument, add_seed_batch_size, complex_identity,
                            managed_path, register_inputs, result_directory)
 
 
@@ -210,7 +210,7 @@ def run_pipeline(root, refs, rows, jobs, args, binary, interfaces):
             return score_case(root, path, refs[path], rows[path], binary, log, log_lock, cancelled)
 
         results = run_cases(root, refs, rows, jobs, args, score, fail,
-                            prepare=prepare_msa, predict_cases=run_predictions)
+                            prepare=None if getattr(args, "no_msa", False) else prepare_msa, predict_cases=run_predictions)
         for details in results.values():
             interfaces.extend(details)
 
@@ -262,21 +262,46 @@ def benchmark(root, files, jobs, args):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="structppi bench", description=__doc__)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] in (["-h"], ["--help"]):
+        print("用法   structppi bench [pairs|structure|screen] [选项]\n"
+              "  pairs       按表格逐对评分，输出追加各模型分数的 TSV\n"
+              "  structure   对参考 PDB/mmCIF 计算 DockQ\n"
+              "  screen      使用标注或全量预测离线评估筛选结果\n\n"
+              "省略模式时根据 -i 自动识别表格或结构。用 structppi bench <模式> --help 查看参数。")
+        return 0
+    mode = argv.pop(0) if argv and argv[0] in ("pairs", "structure", "screen") else None
+    if mode == "screen":
+        if __package__:
+            from . import screen_evaluation
+        else:
+            import screen_evaluation
+        return screen_evaluation.main(argv)
+    descriptions = {
+        "pairs": "对带标签的蛋白对评分，按原行序写入 TSV",
+        "structure": "对 PDB/mmCIF 参考结构计算 DockQ",
+        None: "可选模式有 pairs（带标签表格）、structure（DockQ）、screen（离线筛选评估）。"
+              "省略模式时根据输入文件自动选择 pairs 或 structure。",
+    }
+    parser = argparse.ArgumentParser(prog="structppi bench" + (f" {mode}" if mode else ""), description=descriptions[mode])
     parser.add_argument("-i", "--input", type=Path, required=True,
                         help="三列表格 TSV/CSV/TXT，或参考 PDB/mmCIF 文件或目录")
     parser.add_argument("-o", "--output", "--result-dir", dest="result_dir", type=Path, required=True,
                         help="结果目录，表格模式也可直接指定输出 .tsv 文件")
-    parser.add_argument("--chains", nargs="+", metavar="ID", help="可选。仅评估指定的蛋白链，默认读取各文件的全部蛋白链")
-    parser.add_argument("--model", type=bench_pairs.model_name, choices=(*config.MODELS, bench_pairs.SIMPLEFOLD, "all"),
-                        action="append",
-                        help=f"可重复指定模型，默认 {config.BENCH_DEFAULT_MODEL}")
+    if mode != "pairs":
+        parser.add_argument("--chains", nargs="+", metavar="ID", help="可选。仅评估指定的蛋白链，默认读取各文件的全部蛋白链")
+    config.add_model_argument(parser, default=config.BENCH_DEFAULT_MODEL)
+    add_backend_arguments(parser)
     add_seed_argument(parser)
     add_seed_batch_size(parser)
     add_gpu_arguments(parser)
     add_score_workers(parser)
     parser.add_argument("--batch-size", type=int, default=config.BENCH_BATCH_SIZE, metavar="N",
                         help="每个模型和种子一次最多提交多少个复合物，默认 %(default)s")
+    msa = parser.add_mutually_exclusive_group()
+    msa.add_argument("--msa", dest="use_msa", action="store_true", default=None,
+                     help="获取并使用 MSA，允许联网补齐。参考结构模式默认开启，表格模式默认关闭")
+    msa.add_argument("--no-msa", dest="use_msa", action="store_false", help="只将序列传给模型")
     parser.add_argument("--msa-offline", action="store_true", help="Use cached alignments only, never submit missing sequences")
     parser.add_argument("--msa-dir", type=Path, help="按序列复用 A3M，表格模式需加 --msa 才联网补齐")
     parser.add_argument("--msa-server", help="指定 ColabFold 兼容服务")
@@ -284,9 +309,12 @@ def main(argv=None):
     parser.add_argument("--msa-timeout", type=int, default=config.MSA_TIMEOUT, help="每条序列每个服务的超时秒数")
     parser.add_argument("--cuda-dir", type=Path, help="colabfold-cuda 可执行文件目录")
     parser.add_argument("--weights-dir", type=Path, help="推理模型的权重目录")
-    parser.add_argument("--dockq-bin", type=Path, help="DockQ 2 可执行文件路径，可来自独立环境")
-    bench_pairs.add_arguments(parser)
-    args = parser.parse_args(argv)
+    if mode != "pairs":
+        parser.add_argument("--dockq-bin", type=Path, help="DockQ 2 可执行文件路径，可来自独立环境")
+    if mode != "structure":
+        bench_pairs.add_arguments(parser)
+    parser.set_defaults(chains=None, dockq_bin=None, fasta=None, trim_disorder=False, disopred_dir=None)
+    args = parse_model_arguments(parser, argv)
     if args.chains and len(args.chains) < 2:
         parser.error("--chains requires at least two distinct chain IDs")
     if args.batch_size < 1:
@@ -298,11 +326,16 @@ def main(argv=None):
         if not args.msa_dir.is_dir():
             parser.error(f"MSA cache directory does not exist: {args.msa_dir}")
     try:
-        if args.input.suffix.lower() in bench_pairs.TABLE_SUFFIXES and not args.input.expanduser().is_dir():
+        table = args.input.suffix.lower() in bench_pairs.TABLE_SUFFIXES and not args.input.expanduser().is_dir()
+        if mode == "structure" and table:
+            parser.error("bench structure expects PDB/mmCIF files. Use bench pairs for a table.")
+        if mode == "pairs" or (mode is None and table):
             return bench_pairs.benchmark(args, parser)
-        if (args.fasta or args.trim_disorder or args.disopred_dir or args.use_msa is not None
-                or bench_pairs.SIMPLEFOLD in (args.model or [])):
-            parser.error("FASTA IDs, --crop, --msa/--no-msa and simplefold2 require a labelled table")
+        if args.fasta or args.trim_disorder or args.disopred_dir:
+            parser.error("FASTA IDs and --crop require a labelled table")
+        args.no_msa = args.use_msa is False
+        if args.no_msa and args.msa_server:
+            parser.error("--no-msa conflicts with --msa-server")
         files = reference_files(args.input)
         jobs = list(predictions(args.model or [config.BENCH_DEFAULT_MODEL], args.seed))
         args.device_groups = device_groups(args, {job.model for job in jobs})

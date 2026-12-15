@@ -2,8 +2,7 @@
 
 For every query×target pair this builds the model input, runs the language
 model once to produce ``lm_hidden_states`` ``[1, L, 81, D]``, and writes a
-``<name>.pt`` cache that :mod:`esmfold2_fold` consumes. The diffusion trunk is
-never touched here, so this stage only needs the 6B ESMC weights resident.
+``<name>.pt`` cache that :mod:`esmfold2_fold` consumes. The folding trunk stays on the CPU during embedding with the Biohub backend.
 """
 import argparse
 import logging
@@ -51,21 +50,32 @@ def run_embed(
     esmc_precision: str,
     max_msa_sequences: int,
     overwrite: bool,
+    *,
+    specs=None,
+    completed=None,
 ) -> int:
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     model = None
     total = done = 0
-    for spec in iter_pairs(query_file, target_file, a3m_dir, use_msa):
+    if specs is None:
+        specs = iter_pairs(query_file, target_file, a3m_dir, use_msa)
+    for spec in specs:
         total += 1
         cache_path = output_dir / f"{spec.name}{config.EMBED_CACHE_SUFFIX}"
         marker = cache_path.with_suffix(cache_path.suffix + ".cache-key")
         try:
-            key = request_key(model=model_path, esmc=esmc_path, ccd=ccd_cache, precision=esmc_precision,
+            if completed is not None:
+                # The integrated backend keys its files by content, including weights and all chains.
+                key = spec.name
+            else:
+                key = request_key(model=model_path, esmc=esmc_path, ccd=ccd_cache, precision=esmc_precision,
                               seed=seed, max_msa=max_msa_sequences, query=spec.query_seq, target=spec.target_seq,
                               msa=[(p.resolve(), file_stamp(p)) if p else None
                                    for p in (spec.query_msa, spec.target_msa)])
-            if not overwrite and cache_hit(marker, key, [cache_path]):
+            if not overwrite and (completed is None or marker.is_file()) and cache_hit(marker, key, [cache_path]):
+                if completed is not None:
+                    completed.add(spec.name)
                 logger.info("skip (cached): %s", spec.name)
                 done += 1
                 continue
@@ -76,18 +86,25 @@ def run_embed(
             import torch
 
             api = import_esm()
-            logger.info("Loading ESMFold2 trunk from %s", model_path)
-            model = api["ESMFold2Model"].from_pretrained(model_path, load_esmc=False).to(device).eval()
+            logger.info("Loading ESMFold2 on CPU from %s", model_path)
+            model = api["ESMFold2Model"].from_pretrained(model_path, load_esmc=False).eval()
             esmc_src = esmc_path or model.config.esmc_id
             logger.info("Loading ESMC (%s) precision=%s", esmc_src, esmc_precision)
             model.load_esmc(esmc_src, precision=esmc_precision)
-            builder = make_builder(api, ccd_cache or model_path)
+            language_model = getattr(model, "_esmc", None)
+            if language_model is not None:
+                language_model.to(device)
+            elif str(model.device) != str(device):
+                # Some older esm packages expose only the composite model.
+                logger.warning("ESMC is not separately accessible. Moving the composite model to %s", device)
+                model.to(device)
+            builder = make_builder(api, ccd_cache or (model_path if Path(model_path).is_dir() else None))
         features = chain_infos = lm_hidden_states = None
         failed = False
         try:
             spi = build_spi(spec, api, max_msa_sequences=max_msa_sequences)
             features, chain_infos = builder.prepare_input(
-                spi, seed=seed, device=model.device
+                spi, seed=seed, device=device
             )
             with torch.no_grad():
                 lm_hidden_states = model._compute_lm_hidden_states(
@@ -105,6 +122,8 @@ def run_embed(
                 spec=spec,
             )
             record_cache(marker, key, [cache_path])
+            if completed is not None:
+                completed.add(spec.name)
             done += 1
             logger.info("embedded %s (L=%d)", spec.name, lm_hidden_states.shape[1])
         except Exception as exc:  # keep going across the batch

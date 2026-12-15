@@ -6,6 +6,11 @@ from pathlib import Path
 
 import gemmi
 
+if __package__:
+    from .utils import chain_label
+else:
+    from utils import chain_label
+
 
 AMINO_ACIDS = frozenset("ACDEFGHIKLMNPQRSTVWYX")
 
@@ -18,14 +23,7 @@ class Reference:
 
     @property
     def labels(self) -> tuple[str, ...]:
-        labels = []
-        for index in range(1, len(self.chains) + 1):
-            label = ""
-            while index:
-                index, letter = divmod(index - 1, 26)
-                label = chr(ord("A") + letter) + label
-            labels.append(label)
-        return tuple(labels)
+        return tuple(chain_label(i) for i in range(len(self.chains)))
 
 
 def residue_letter(name: str) -> str:

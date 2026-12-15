@@ -147,6 +147,8 @@ def test_cuda_models_share_an_ipsae_compatible_output(tmp_path):
     make_runner(tmp_path / "cf-af2", FAKE_CUDA)
     make_runner(tmp_path / "cf-af3", FAKE_CUDA)
     make_runner(tmp_path / "cf-ef2", FAKE_CUDA)
+    from test_bench_pairs import apple_backend
+    apple_backend(tmp_path)
     alignment = tmp_path / "msa, cache" / "entry" / "0.a3m"
     alignment.parent.mkdir(parents=True)
     alignment.write_text(">query\nG\n")
@@ -154,6 +156,7 @@ def test_cuda_models_share_an_ipsae_compatible_output(tmp_path):
     run = run_cli(
         tmp_path, "infer", "-q", "query.fa", "-t", "target.fa", "--model", "all",
         "--cuda-dir", ".", "-a3m", "msa, cache", "-o", "confidences results",
+        "--simplefold2-python", str(tmp_path / "apple"),
     )
     assert run.returncode == 0, run.stderr
     output = tmp_path / "confidences results"
@@ -164,7 +167,11 @@ def test_cuda_models_share_an_ipsae_compatible_output(tmp_path):
         "esmfold2": ("cf-ef2", "ef2"),
         "boltz-2": ("cf-af3", "boltz2"),
     }
-    assert {path.name for path in output.iterdir()} == expected.keys()
+    assert {path.name for path in output.iterdir()} == set(expected) | {"simplefold2"} == set(config.MODELS)
+    sf = output / "simplefold2"
+    assert json.loads((sf / "prediction.json").read_text())["parameters"] == {"seed": 42}
+    assert json.loads((sf / "fold_summary_confidences.json").read_text())["mean_plddt"] == 90
+    assert json.loads((sf / "fold_confidences.json").read_text())["token_chain_ids"] == ["A", "B"]
     for model, (binary, checkpoint) in expected.items():
         summary = json.loads((output / model / "fold_summary_confidences.json").read_text())
         assert (summary["runner"], summary["checkpoint"]) == (binary, checkpoint)
@@ -180,7 +187,7 @@ def test_cuda_models_share_an_ipsae_compatible_output(tmp_path):
     run = run_cli(tmp_path, "ipsae", "-i", str(output), "-o", str(scores))
     assert run.returncode == 0, run.stderr
     result = pd.read_csv(scores, index_col=0)
-    assert set(result.index) == expected.keys()
+    assert set(result.index) == set(config.MODELS)
     assert result["iptm"].eq(0.8).all()
     assert result["ipsae_error"].isna().all(), result["ipsae_error"]
     assert result["ipsae"].notna().all()
@@ -189,12 +196,12 @@ def test_cuda_models_share_an_ipsae_compatible_output(tmp_path):
     assert result["pdockq"].eq(result.loc["boltz-2", "pdockq"]).all()
     assert result["pdockq2"].gt(0).all()
     lis = 1 - (3 + 4) / (2 * 12)
-    assert result["lis"].to_list() == pytest.approx([lis] * 5, abs=5e-5)
+    assert result["lis"].to_list() == pytest.approx([lis] * len(config.MODELS), abs=5e-5)
     for column in ("clis", "ilis"):
-        assert result[column].to_list() == pytest.approx([lis] * 5, abs=5e-7)
+        assert result[column].to_list() == pytest.approx([lis] * len(config.MODELS), abs=5e-7)
     d0 = 1.24 * (19 - 15) ** (1 / 3) - 1.8
     reactifptm = 1 / (1 + (3 / d0) ** 2)
-    assert result["reactifptm"].to_list() == pytest.approx([reactifptm] * 5, abs=5e-7)
+    assert result["reactifptm"].to_list() == pytest.approx([reactifptm] * len(config.MODELS), abs=5e-7)
 
 
 def test_failed_run_leaves_no_result_and_can_be_retried(tmp_path):
@@ -450,7 +457,7 @@ def test_run_uses_project_config_for_backend_and_output_layout(tmp_path, monkeyp
     entrypoint = checkout / "main.py"
     shutil.copyfile(ENTRYPOINT, entrypoint)
     names = ("__init__", "config", "utils", "environment", "msa", "msa_cache", "msa_client", "workflow", "run_report",
-             "infer_cuda", "prediction_io", "gpu_schedule", "gpu_profile", "calc_ipsae", "ipsae")
+             "infer_cuda", "simplefold2_runner", "esmfold2_runner", "prediction_io", "gpu_schedule", "gpu_profile", "calc_ipsae", "ipsae")
     for name in names:
         shutil.copyfile(ENTRYPOINT.parent / f"scripts/{name}.py", scripts / f"{name}.py")
     settings = scripts / "config.py"

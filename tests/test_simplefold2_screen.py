@@ -1,11 +1,12 @@
 import csv
+import subprocess
 import json
 from pathlib import Path
 from subprocess import CompletedProcess
 
 import pytest
 
-from scripts import simplefold2_backend, simplefold2_screen
+from scripts import simplefold2_backend, screen
 from test_pair_batch import fake_cif
 
 
@@ -43,17 +44,17 @@ def test_screen_handoff_requires_complete_ranking(tmp_path, monkeypatch, missing
         downstream.extend(pairs.values())
         return 0
 
-    monkeypatch.setattr(simplefold2_screen, "run_pairs", capture)
-    monkeypatch.setattr(simplefold2_screen.subprocess, "run", fake_run)
+    monkeypatch.setattr(screen, "run_pairs", capture)
+    monkeypatch.setattr(subprocess, "run", fake_run)
     argv = ["-q", str(query), "-t", str(target), "-o", str(root),
             "--top-k", "1", "--af-model", "af2", "--msa-dir", str(msa)]
     if missing_confidence:
         with pytest.raises(SystemExit) as exc:
-            simplefold2_screen.main(argv)
+            screen.main(argv)
         assert exc.value.code == 1
         assert not downstream
     else:
-        assert simplefold2_screen.main(argv) == 0
+        assert screen.main(argv) == 0
         assert downstream == [(("query", "ACDE"), ("target2", "LMNPQ"))]
     with (root / "screen.tsv").open() as stream:
         rows = list(csv.DictReader(stream, delimiter="\t"))
