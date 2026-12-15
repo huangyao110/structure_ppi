@@ -18,26 +18,27 @@ from tempfile import TemporaryDirectory
 from threading import Event, Lock
 
 if __package__:
-    from . import config, simplefold2_runner
+    from . import cli_options as cli, config, simplefold2_runner
     from .gpu_profile import shape
-    from .gpu_schedule import add_gpu_arguments, device_groups, dispatch, gpu_run, load_history
+    from .gpu_schedule import device_groups, dispatch, gpu_run, load_history
     from .prediction_io import artifact_digests, publish_prediction, validate_prediction, weight_identity
     from .msa_cache import find_cached_alignments
     from .utils import file_sha256, protein_records, write_json
     from .run_report import predictions, task_event
-    from .workflow import (PARTIAL_INFERENCE, add_backend_arguments, parse_model_arguments, add_output_arguments, add_seed_argument, add_seed_batch_size, add_trim_arguments,
-                           managed_path, pair_identity, register_pair, result_directory, run_individual_stage, trim_options)
+    from .workflow import (PARTIAL_INFERENCE, add_output_arguments, managed_path, pair_identity,
+                           register_pair, result_directory, run_individual_stage, trim_options)
 else:
+    import cli_options as cli
     import config
     import simplefold2_runner
     from gpu_profile import shape
-    from gpu_schedule import add_gpu_arguments, device_groups, dispatch, gpu_run, load_history
+    from gpu_schedule import device_groups, dispatch, gpu_run, load_history
     from prediction_io import artifact_digests, publish_prediction, validate_prediction, weight_identity
     from msa_cache import find_cached_alignments
     from utils import file_sha256, protein_records, write_json
     from run_report import predictions, task_event
-    from workflow import (PARTIAL_INFERENCE, add_backend_arguments, parse_model_arguments, add_output_arguments, add_seed_argument, add_seed_batch_size, add_trim_arguments,
-                          managed_path, pair_identity, register_pair, result_directory, run_individual_stage, trim_options)
+    from workflow import (PARTIAL_INFERENCE, add_output_arguments, managed_path, pair_identity,
+                           register_pair, result_directory, run_individual_stage, trim_options)
 
 
 CONFIDENCE_NAMES = (config.CONFIDENCE_FILENAME, config.CONFIDENCE_SUMMARY_FILENAME)
@@ -433,27 +434,19 @@ def run_model(
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(prog="main.py infer", description=__doc__)
-    parser.add_argument("-q", "--query", type=Path, required=True, help="FASTA containing one protein chain")
-    parser.add_argument("-t", "--target", type=Path, required=True, help="FASTA containing one protein chain")
-    parser.add_argument("-a3m", "--msa-dir", type=Path, help=f"Reuse the local {config.A3M_FILENAME} cache for both chains")
-    add_output_arguments(parser, "Write model directories directly into this directory")
-    config.add_model_argument(parser, required=True)
-    add_backend_arguments(parser)
-    parser.add_argument("--no-msa", action="store_true", help="Use only sequences for model inference")
-    add_seed_argument(parser)
-    add_seed_batch_size(parser)
-    add_gpu_arguments(parser)
-    add_trim_arguments(parser)
-    parser.add_argument(
-        "--cuda-dir", type=Path, default=os.environ.get(config.CUDA_DIR_ENV),
-        help="Directory with the built CUDA executables (or use PATH)",
-    )
-    parser.add_argument("--weights-dir", type=Path, help="Override the colabfold-cuda weights cache")
+    parser = argparse.ArgumentParser(prog="structppi infer", description="用本地模型预测一对蛋白质的结构")
+    cli.add_pair_inputs(parser, single=True)
+    add_output_arguments(parser, "直接将各个模型的预测写入指定目录")
+    cli.add_models(parser, required=True)
+    cli.add_seeds(parser)
+    parser.add_argument("-a3m", "--msa-dir", type=Path, metavar="DIR", help="复用两条链的本地 A3M")
+    parser.add_argument("--no-msa", action="store_true", help="只将序列传给模型")
+    cli.add_crop_options(parser.add_argument_group("末端裁剪"))
+    cli.add_execution(parser, batch=False)
     parser.add_argument("--managed-root", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--report-partial", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--report-events", action="store_true", help=argparse.SUPPRESS)
-    args = parse_model_arguments(parser, argv)
+    args = cli.parse_prediction_args(parser, argv)
     jobs = list(predictions(args.model, args.seed))
     try:
         groups = device_groups(args, {job.model for job in jobs})

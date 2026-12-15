@@ -213,6 +213,7 @@ def test_bench_exclusive_cases(tmp_path, monkeypatch, profile):
 
 @pytest.mark.parametrize("missing", [False, True])
 def test_screen_global_top_k_across_shards(tmp_path, monkeypatch, missing):
+    monkeypatch.setattr(screen.sf, "offload_replica_limit", lambda checkpoints: 2)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "5,3")
     monkeypatch.setattr(gpu_schedule, "cuda_device_count", lambda: 2)
     interpreter = tmp_path / "apple-python"

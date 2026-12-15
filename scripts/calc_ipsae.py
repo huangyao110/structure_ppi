@@ -10,17 +10,18 @@ from tempfile import TemporaryDirectory
 
 
 if __package__:
-    from . import config
+    from . import cli_options as cli, config
     from .utils import file_sha256, score_sidecars, scoring_environment
     from .prediction_io import artifact_digests
     from .run_report import EVENT_PREFIX
-    from .workflow import add_output_arguments, add_score_workers, nonnegative_float, run_individual_stage
+    from .workflow import add_output_arguments, run_individual_stage
 else:
+    import cli_options as cli
     import config
     from utils import file_sha256, score_sidecars, scoring_environment
     from prediction_io import artifact_digests
     from run_report import EVENT_PREFIX
-    from workflow import add_output_arguments, add_score_workers, nonnegative_float, run_individual_stage
+    from workflow import add_output_arguments, run_individual_stage
 
 ipsae_path = Path(__file__).resolve().parent / "ipsae.py"
 SCORE_COLUMNS = {
@@ -273,20 +274,16 @@ def main(argv=None, *, pool=None, emit=print, requested=None):
             emit(message)
 
     parser = argparse.ArgumentParser(
-        prog="main.py score",
+        prog="structppi score",
         description="扫描推理输出并汇总 ipSAE、pDockQ2、iLIS 和 reactifpTM 等界面评分"
     )
     parser.add_argument("-i", "--input",
                         help="推理输出根目录，每个子目录包含结构和置信度文件")
     add_output_arguments(parser, f"输出 CSV 路径，或目录（目录则写入 {config.LEGACY_SCORES_FILENAME}）")
-    parser.add_argument("--pae-cutoff", type=nonnegative_float, default=config.SCORE_PAE_CUTOFF,
-                        help="ipSAE 计算的 PAE 阈值 (默认: %(default)s)")
-    parser.add_argument("--dist-cutoff", type=nonnegative_float, default=config.SCORE_DISTANCE_CUTOFF,
-                        help="ipSAE 计算的距离阈值 Å (默认: %(default)s)")
     parser.add_argument("--details-dir", type=Path, help="Directory for per-model scoring reports")
     parser.add_argument("--strict", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--report-events", action="store_true", help=argparse.SUPPRESS)
-    add_score_workers(parser)
+    cli.add_scoring(parser)
     args = parser.parse_args(argv)
     if args.result_dir is not None:
         return run_individual_stage("score", sys.argv[1:] if argv is None else argv)

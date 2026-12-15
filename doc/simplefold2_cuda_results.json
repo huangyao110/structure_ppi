@@ -1,0 +1,573 @@
+{
+  "version": "0.10.0",
+  "apple_commit": "68e42288b5b29967f73e1bb71b0d34f06ce602e8",
+  "cuda_source": "634fd7d86d86d1f35445fa523e96e297a61a02ff8f35ea9ac8b1409b74bd2f44",
+  "device": "NVIDIA GeForce RTX 5090",
+  "torch": "2.8.0+cu128",
+  "sampler": [
+    {
+      "shared_gpu": false,
+      "version": "3b",
+      "features": "doctor",
+      "precision": "medium",
+      "tokens": 28,
+      "atoms": 199,
+      "steps": 200,
+      "seed": 42,
+      "first_s": {
+        "reference": 10.951988894958049,
+        "cuda-graph": 2.644702614052221,
+        "native": 1.5562297068536282
+      },
+      "runs_s": {
+        "reference": [
+          6.158610469894484,
+          6.123014542041346,
+          6.138687676982954,
+          6.123348427936435,
+          6.107449301052839
+        ],
+        "cuda-graph": [
+          2.6188394110649824,
+          2.5451573508325964,
+          2.543209742056206,
+          2.543731888057664,
+          2.5439552690368146
+        ],
+        "native": [
+          1.5092779649421573,
+          1.505683823954314,
+          1.4830859841313213,
+          1.4818458140362054,
+          1.4816793559584767
+        ]
+      },
+      "median_s": {
+        "reference": 6.123348427936435,
+        "cuda-graph": 2.5439552690368146,
+        "native": 1.4830859841313213
+      },
+      "speedup_vs_reference": 4.128788548644417,
+      "speedup_vs_graph": 1.7153120562506492,
+      "rms_component_angstrom": 0.030514711514115334,
+      "max_component_angstrom": 0.3976011276245117,
+      "centered_rms_angstrom": 0.05285302549600601,
+      "graph_max_diff": 0.0
+    },
+    {
+      "shared_gpu": false,
+      "version": "155m",
+      "features": "doctor",
+      "precision": "medium",
+      "tokens": 28,
+      "atoms": 199,
+      "steps": 200,
+      "seed": 42,
+      "first_s": {
+        "reference": 3.915061721112579,
+        "cuda-graph": 0.6187508869916201,
+        "native": 0.22011284297332168
+      },
+      "runs_s": {
+        "reference": [
+          2.3146664411760867,
+          2.3059593089856207,
+          2.298361849039793,
+          2.3020809339359403,
+          2.3026348759885877
+        ],
+        "cuda-graph": [
+          0.5961116419639438,
+          0.5899213249795139,
+          0.5884969590697438,
+          0.5939812459982932,
+          0.5905420382041484
+        ],
+        "native": [
+          0.18877749214880168,
+          0.19778170296922326,
+          0.18781557492911816,
+          0.18812771304510534,
+          0.19682383001782
+        ]
+      },
+      "median_s": {
+        "reference": 2.3026348759885877,
+        "cuda-graph": 0.5905420382041484,
+        "native": 0.18877749214880168
+      },
+      "speedup_vs_reference": 12.197613443098197,
+      "speedup_vs_graph": 3.1282438996417032,
+      "rms_component_angstrom": 0.10396244376897812,
+      "max_component_angstrom": 0.402957558631897,
+      "centered_rms_angstrom": 0.180068239569664,
+      "graph_max_diff": 0.0
+    },
+    {
+      "shared_gpu": true,
+      "version": "155m",
+      "features": "doctor",
+      "precision": "medium",
+      "tokens": 28,
+      "atoms": 199,
+      "steps": 200,
+      "seed": 42,
+      "first_s": {
+        "reference": 7.8506363371852785,
+        "cuda-graph": 0.8209893589373678,
+        "native": 0.3290270499419421
+      },
+      "runs_s": {
+        "reference": [
+          2.333788548829034,
+          2.3343523268122226,
+          2.3405586450826377,
+          2.366411916911602,
+          2.3539127469994128
+        ],
+        "cuda-graph": [
+          0.7781611231621355,
+          0.7813407520297915,
+          0.7602887428365648,
+          0.7598987170495093,
+          0.7948639371898025
+        ],
+        "native": [
+          0.2773588940035552,
+          0.29036418395116925,
+          0.267153169028461,
+          0.27308296598494053,
+          0.29348167800344527
+        ]
+      },
+      "median_s": {
+        "reference": 2.3405586450826377,
+        "cuda-graph": 0.7781611231621355,
+        "native": 0.2773588940035552
+      },
+      "speedup_vs_reference": 8.438736581681914,
+      "speedup_vs_graph": 2.805610852890699,
+      "rms_component_angstrom": 0.10396244376897812,
+      "max_component_angstrom": 0.402957558631897,
+      "centered_rms_angstrom": 0.180068239569664,
+      "graph_max_diff": 0.0
+    },
+    {
+      "shared_gpu": true,
+      "version": "155m",
+      "features": "synthetic",
+      "precision": "medium",
+      "tokens": 32,
+      "atoms": 160,
+      "steps": 200,
+      "seed": 42,
+      "first_s": {
+        "reference": 5.675485539948568,
+        "cuda-graph": 0.6405760610941797,
+        "native": 0.6796882890630513
+      },
+      "runs_s": {
+        "reference": [
+          2.327483137138188,
+          2.3253698230255395,
+          2.3239675539080054,
+          2.2951400380115956,
+          2.2942000729963183
+        ],
+        "cuda-graph": [
+          0.6281904650386423,
+          0.628796230070293,
+          0.6524108110461384,
+          0.6456978069618344,
+          0.6664505109656602
+        ],
+        "native": [
+          0.24962746701203287,
+          0.2861917419359088,
+          0.26608890714123845,
+          0.2638038310687989,
+          0.2684125970117748
+        ]
+      },
+      "median_s": {
+        "reference": 2.3239675539080054,
+        "cuda-graph": 0.6456978069618344,
+        "native": 0.26608890714123845
+      },
+      "speedup_vs_reference": 8.73380096478226,
+      "speedup_vs_graph": 2.426624295988039,
+      "rms_component_angstrom": 1.0404548645019531,
+      "max_component_angstrom": 3.383241653442383,
+      "centered_rms_angstrom": 1.802120566368103,
+      "graph_max_diff": 0.0
+    },
+    {
+      "shared_gpu": true,
+      "version": "155m",
+      "features": "synthetic",
+      "precision": "medium",
+      "tokens": 128,
+      "atoms": 640,
+      "steps": 200,
+      "seed": 42,
+      "first_s": {
+        "reference": 3.1729390928521752,
+        "cuda-graph": 0.740229690913111,
+        "native": 0.37100211693905294
+      },
+      "runs_s": {
+        "reference": [
+          2.3120453858282417,
+          2.331965837161988,
+          2.3212076851632446,
+          2.313695453107357,
+          2.329399870010093
+        ],
+        "cuda-graph": [
+          0.731404161080718,
+          0.7318879880476743,
+          0.7431471238378435,
+          0.7296296989079565,
+          0.7539655619766563
+        ],
+        "native": [
+          0.37148754205554724,
+          0.37083298596553504,
+          0.35838310490362346,
+          0.3633887469768524,
+          0.40691054495982826
+        ]
+      },
+      "median_s": {
+        "reference": 2.3212076851632446,
+        "cuda-graph": 0.7318879880476743,
+        "native": 0.37083298596553504
+      },
+      "speedup_vs_reference": 6.259442317731077,
+      "speedup_vs_graph": 1.9736323783119323,
+      "rms_component_angstrom": 1.1848257780075073,
+      "max_component_angstrom": 6.765488624572754,
+      "centered_rms_angstrom": 2.0521786212921143,
+      "graph_max_diff": 0.0
+    },
+    {
+      "shared_gpu": true,
+      "version": "155m",
+      "features": "synthetic",
+      "precision": "highest",
+      "tokens": 32,
+      "atoms": 160,
+      "steps": 200,
+      "seed": 42,
+      "first_s": {
+        "reference": 5.744360883021727,
+        "cuda-graph": 0.7992606430780143,
+        "native": 0.42747070314362645
+      },
+      "runs_s": {
+        "reference": [
+          2.3275229460559785,
+          2.3314606212079525,
+          2.3441901300102472,
+          2.3333564051426947,
+          2.3265630730893463
+        ],
+        "cuda-graph": [
+          0.7953512349631637,
+          0.8168126901146024,
+          0.8129342971369624,
+          0.8025165218859911,
+          0.8026158150751144
+        ],
+        "native": [
+          0.3181005259975791,
+          0.3330684630200267,
+          0.32403088198043406,
+          0.3191016099881381,
+          0.36063502891920507
+        ]
+      },
+      "median_s": {
+        "reference": 2.3314606212079525,
+        "cuda-graph": 0.8026158150751144,
+        "native": 0.32403088198043406
+      },
+      "speedup_vs_reference": 7.195180307995251,
+      "speedup_vs_graph": 2.4769732136938067,
+      "rms_component_angstrom": 0.0002975083771161735,
+      "max_component_angstrom": 0.0011739730834960938,
+      "centered_rms_angstrom": 0.000515299616381526,
+      "graph_max_diff": 0.0
+    },
+    {
+      "shared_gpu": true,
+      "version": "155m",
+      "features": "synthetic",
+      "precision": "highest",
+      "tokens": 128,
+      "atoms": 640,
+      "steps": 200,
+      "seed": 42,
+      "first_s": {
+        "reference": 3.2948366459459066,
+        "cuda-graph": 1.34800201584585,
+        "native": 0.8690110989846289
+      },
+      "runs_s": {
+        "reference": [
+          2.3708980248775333,
+          2.387004260905087,
+          2.4006826679687947,
+          2.4023392009548843,
+          2.4101641189772636
+        ],
+        "cuda-graph": [
+          1.3335858602076769,
+          1.3138812580145895,
+          1.3225856479257345,
+          1.3147817109711468,
+          1.320868250913918
+        ],
+        "native": [
+          0.879153257003054,
+          0.8818125179968774,
+          0.8561057320330292,
+          0.89085483411327,
+          0.886180548928678
+        ]
+      },
+      "median_s": {
+        "reference": 2.4006826679687947,
+        "cuda-graph": 1.320868250913918,
+        "native": 0.8818125179968774
+      },
+      "speedup_vs_reference": 2.7224411300286118,
+      "speedup_vs_graph": 1.497901451789773,
+      "rms_component_angstrom": 0.00013462478818837553,
+      "max_component_angstrom": 0.0007610321044921875,
+      "centered_rms_angstrom": 0.00023317696468438953,
+      "graph_max_diff": 0.0
+    }
+  ],
+  "screen": {
+    "cuda-graph": {
+      "queries": {
+        "longer": {
+          "iptm": 0.7225795984268188,
+          "rank": 1,
+          "selected": 1,
+          "tokens": 56
+        },
+        "short": {
+          "iptm": 0.5144726634025574,
+          "rank": 2,
+          "selected": 0,
+          "tokens": 28
+        }
+      },
+      "runs": [
+        {
+          "screen_seconds": 51.21527147782035,
+          "peak_gpu_memory_gib": 25.9,
+          "timings": {
+            "longer": {
+              "featurize_s": 0.16,
+              "esmc_s": 0.09,
+              "e1_s": 0.07,
+              "sample_s": {
+                "42": 3.75
+              },
+              "confidence_s": 1.37,
+              "total_s": 9.84
+            },
+            "short": {
+              "featurize_s": 1.65,
+              "esmc_s": 0.2,
+              "e1_s": 1.4,
+              "sample_s": {
+                "42": 4.7
+              },
+              "confidence_s": 11.39,
+              "total_s": 25.19
+            }
+          }
+        },
+        {
+          "screen_seconds": 40.738591426983476,
+          "peak_gpu_memory_gib": 25.9,
+          "timings": {
+            "longer": {
+              "featurize_s": 0.16,
+              "esmc_s": 0.06,
+              "e1_s": 0.07,
+              "sample_s": {
+                "42": 3.23
+              },
+              "confidence_s": 1.35,
+              "total_s": 9.27
+            },
+            "short": {
+              "featurize_s": 1.65,
+              "esmc_s": 0.2,
+              "e1_s": 1.38,
+              "sample_s": {
+                "42": 4.31
+              },
+              "confidence_s": 2.05,
+              "total_s": 15.51
+            }
+          }
+        },
+        {
+          "screen_seconds": 40.679072132799774,
+          "peak_gpu_memory_gib": 25.9,
+          "timings": {
+            "longer": {
+              "featurize_s": 0.16,
+              "esmc_s": 0.06,
+              "e1_s": 0.07,
+              "sample_s": {
+                "42": 3.22
+              },
+              "confidence_s": 1.35,
+              "total_s": 9.28
+            },
+            "short": {
+              "featurize_s": 1.67,
+              "esmc_s": 0.2,
+              "e1_s": 1.4,
+              "sample_s": {
+                "42": 4.27
+              },
+              "confidence_s": 2.04,
+              "total_s": 15.47
+            }
+          }
+        }
+      ],
+      "median_s": 40.738591426983476
+    },
+    "native": {
+      "queries": {
+        "longer": {
+          "iptm": 0.7221187949180603,
+          "rank": 1,
+          "selected": 1,
+          "tokens": 56
+        },
+        "short": {
+          "iptm": 0.4810892641544342,
+          "rank": 2,
+          "selected": 0,
+          "tokens": 28
+        }
+      },
+      "runs": [
+        {
+          "screen_seconds": 28.27912861085497,
+          "peak_gpu_memory_gib": 26.08,
+          "timings": {
+            "longer": {
+              "featurize_s": 0.16,
+              "esmc_s": 0.04,
+              "e1_s": 0.01,
+              "sample_s": {
+                "42": 1.29
+              },
+              "confidence_s": 0.05,
+              "total_s": 1.57
+            },
+            "short": {
+              "featurize_s": 1.65,
+              "esmc_s": 0.19,
+              "e1_s": 0.01,
+              "sample_s": {
+                "42": 1.65
+              },
+              "confidence_s": 1.55,
+              "total_s": 10.9
+            }
+          }
+        },
+        {
+          "screen_seconds": 28.366693574935198,
+          "peak_gpu_memory_gib": 26.08,
+          "timings": {
+            "longer": {
+              "featurize_s": 0.16,
+              "esmc_s": 0.04,
+              "e1_s": 0.01,
+              "sample_s": {
+                "42": 1.28
+              },
+              "confidence_s": 0.04,
+              "total_s": 1.56
+            },
+            "short": {
+              "featurize_s": 1.66,
+              "esmc_s": 0.19,
+              "e1_s": 0.01,
+              "sample_s": {
+                "42": 1.67
+              },
+              "confidence_s": 1.54,
+              "total_s": 10.95
+            }
+          }
+        },
+        {
+          "screen_seconds": 28.329148181946948,
+          "peak_gpu_memory_gib": 26.08,
+          "timings": {
+            "longer": {
+              "featurize_s": 0.16,
+              "esmc_s": 0.04,
+              "e1_s": 0.01,
+              "sample_s": {
+                "42": 1.28
+              },
+              "confidence_s": 0.05,
+              "total_s": 1.56
+            },
+            "short": {
+              "featurize_s": 1.65,
+              "esmc_s": 0.19,
+              "e1_s": 0.01,
+              "sample_s": {
+                "42": 1.67
+              },
+              "confidence_s": 1.54,
+              "total_s": 10.92
+            }
+          }
+        }
+      ],
+      "median_s": 28.329148181946948
+    },
+    "speedup_vs_graph": 1.4380450539965257,
+    "round_order": [
+      [
+        "cuda-graph",
+        "native"
+      ],
+      [
+        "native",
+        "cuda-graph"
+      ],
+      [
+        "cuda-graph",
+        "native"
+      ]
+    ],
+    "seed": 42,
+    "model": "simplefold2_3b",
+    "inputs": "tests/test_accelerator_acceptance.py inputs() with query-only A3Ms",
+    "offload_plm": true
+  },
+  "bench_pairs": {
+    "input_rows": 3,
+    "computed_pairs": 2,
+    "numeric_metrics": 16,
+    "maximum_abs_iptm_difference_from_native_screen": 4.342082249308987e-13
+  }
+}

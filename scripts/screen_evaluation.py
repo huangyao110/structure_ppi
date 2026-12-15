@@ -11,11 +11,11 @@ from statistics import median
 if __package__:
     from .pair_inputs import fasta_lookup, table_rows
     from .utils import sha256_str, write_json
-    from .workflow import positive_int
+    from .cli_options import positive_int
 else:
     from pair_inputs import fasta_lookup, table_rows
     from utils import sha256_str, write_json
-    from workflow import positive_int
+    from cli_options import positive_int
 
 
 def read_table(path):

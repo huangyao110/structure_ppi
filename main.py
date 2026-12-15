@@ -20,7 +20,7 @@ SUBCOMMANDS = {
     "bench": ("bench", "pairs 表格评分、structure 结构基准、screen 离线筛选评估"),
     "msa": ("msa", "生成、导入或复用序列比对"),
     "trim": ("trim_disorder", "根据已有比对裁剪无序末端"),
-    "infer": ("infer_cuda", "选择模型和后端进行结构预测"),
+    "infer": ("infer_cuda", "用指定模型进行结构预测"),
     "score": ("calc_ipsae", "对项目结果或外部预测目录计算界面评分"),
     "export": ("export", "按指定配对或全组合导出 ProteinX 或 Boltz 输入"),
     "doctor": ("environment", "验证运行环境和模型，doctor create 可创建受管环境"),
@@ -43,7 +43,8 @@ def build_help_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=CLI_NAME, description="StructPPI 复合物预测、筛选与评估",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=(f"示例\n  {CLI_NAME} run -q query.fa -t target.fa --model af2 -o results/pair\n"
+        epilog=(f"示例\n  {CLI_NAME} run -q query.fa -t target.fa --model af2 simplefold2 -o results/pair\n"
+                f"  {CLI_NAME} screen -q query.fa -t targets.fa --top-k 10 --refine-model af2 -o results/screen\n"
                 f"  {CLI_NAME} bench pairs -i pairs.tsv --model simplefold2 -o scores.tsv\n"
                 f"  {CLI_NAME} bench screen -i results/screen --labels pairs.tsv\n\n"
                 f"查看参数请运行 {CLI_NAME} <子命令> --help"),

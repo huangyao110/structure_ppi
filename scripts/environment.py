@@ -5,6 +5,7 @@ import csv
 import ctypes
 import ctypes.util
 import fcntl
+import importlib.util
 import json
 import math
 import os
@@ -20,10 +21,12 @@ from tempfile import NamedTemporaryFile, mkdtemp
 
 
 if __package__:
-    from . import config
+    from . import cli_options as cli, config, managed_tools
     from .msa_client import server_urls
 else:
+    import cli_options as cli
     import config
+    import managed_tools
     from msa_client import server_urls
 
 
@@ -110,7 +113,8 @@ def apply_runtime(command: str) -> None:
         if "esm_backend" in settings:
             os.environ.setdefault("STRUCTPPI_ESM_BACKEND", settings["esm_backend"])
         os.environ.setdefault("ESMFOLD2_PYTHON", settings.get("esm_python", sys.executable))
-        os.environ.setdefault("SIMPLEFOLD2_PYTHON", settings.get("simplefold2_python", sys.executable))
+        if "simplefold2_python" in settings:
+            os.environ.setdefault("SIMPLEFOLD2_PYTHON", settings["simplefold2_python"])
     if interpreter and Path(sys.executable).absolute() != Path(interpreter):
         flags = ["-B"] if sys.dont_write_bytecode else []
         os.execv(interpreter, [interpreter, *flags, str(PROJECT_DIR / "main.py"), *sys.argv[1:]])
@@ -193,16 +197,20 @@ def update_package(with_esm_python: bool, with_bench: bool = False) -> None:
 
     package = f"structppi[{','.join(extras)}]" if extras else "structppi"
     source = f"{package} @ git+{repo}@{commit}"
-    pip = [sys.executable, "-m", "pip", "install"]
+    if importlib.util.find_spec("pip") is None:
+        # uv-created virtual environments do not necessarily include pip.
+        pip = [managed_tools.uv_binary(), "pip", "install", "--python", sys.executable]
+        reinstall = "--reinstall"
+    else:
+        pip = [sys.executable, "-m", "pip", "install"]
+        reinstall = "--force-reinstall"
     install_command([*pip, "--upgrade", source])
     # pip can skip replacing a same-version package even when its Git revision changed.
     if installed_commit() != commit:
-        install_command([*pip, "--force-reinstall", "--no-deps", source])
+        install_command([*pip, reinstall, "--no-deps", source])
     if installed_commit() != commit:
         raise RuntimeError(f"Could not verify the installed commit. Expected {commit}")
     print(f"Updated structppi to {metadata.version('structppi')} ({commit[:12]})")
-    if with_bench and sys.version_info >= (3, 13):
-        print("在 Python 3.13 及以上版本中，运行 bench 时请用 --dockq-bin 指定独立环境中的 DockQ 2。")
 
 
 def locate_conda() -> Path:
@@ -502,15 +510,16 @@ def create(args: argparse.Namespace) -> int:
         if cuda_dir is not None:
             settings["cuda_dir"] = str(cuda_dir)
         if config.SIMPLEFOLD2 in models:
-            interpreter = simplefold2_python(args, previous)
+            interpreter = simplefold2_python(args, previous, prepare=True)
             if not interpreter:
                 raise RuntimeError("Cannot execute SimpleFold2 Python. Provide --simplefold2-python.")
-            settings["simplefold2_python"] = str(interpreter)
+            if interpreter != managed_tools.installed(root, "simplefold2"):
+                settings["simplefold2_python"] = str(interpreter)
         elif "simplefold2_python" in previous:
             settings["simplefold2_python"] = previous["simplefold2_python"]
         if args.backend == "python":
             settings["esm_backend"] = "python"
-        if args.with_esm_python or args.esm_python or args.model is None or args.backend == "python":
+        if args.with_esm_python or args.esm_python or args.backend == "python":
             settings["esm_python"] = str(choose_esm(args.esm_python, previous, root))
         elif "esm_python" in previous:
             settings["esm_python"] = previous["esm_python"]
@@ -537,14 +546,19 @@ def cuda_driver() -> tuple[bool, str]:
         return False, str(exc)
 
 
-def simplefold2_python(args, settings):
+def simplefold2_python(args, settings, *, prepare=False):
     requested = (getattr(args, "simplefold2_python", None) or os.getenv("SIMPLEFOLD2_PYTHON")
-                 or settings.get("simplefold2_python") or sys.executable)
-    return executable(requested)
+                 or settings.get("simplefold2_python"))
+    if requested:
+        return executable(requested)
+    root = getattr(args, "env_dir", None) or environment_dir()
+    if prepare:
+        return managed_tools.ensure(root, "simplefold2")
+    return managed_tools.installed(root, "simplefold2")
 
 
-def run_doctor_sample(python: Path, models: tuple[str, ...], weights: Path,
-                      cuda_dir: Path | None, results: Path, live_msa: bool, extra=()) -> None:
+def run_doctor_sample(python: Path, models: tuple[str, ...], weights: Path | None,
+                      cuda_dir: Path | None, results: Path, live_msa: bool, extra=(), env_dir=None) -> None:
     results = results.expanduser().resolve()
     results.mkdir(parents=True, exist_ok=True)
     root = Path(mkdtemp(prefix="sample-", dir=results))
@@ -552,12 +566,13 @@ def run_doctor_sample(python: Path, models: tuple[str, ...], weights: Path,
     print("[INFO] Requesting sample alignments from the configured server." if live_msa else
           "[INFO] Using local sample alignments.", flush=True)
     print("[INFO] Missing weights will be downloaded by the inference backend.", flush=True)
-    command = [python, Path(__file__).with_name("workflow.py"), "--result-dir", root, "--weights-dir", weights]
+    command = [python, Path(__file__).with_name("workflow.py"), "--result-dir", root]
+    if weights is not None:
+        command.extend(["--weights-dir", weights])
     command.extend(extra)
     if cuda_dir is not None:
         command.extend(["--cuda-dir", cuda_dir])
-    for model in models:
-        command.extend(["--model", model])
+    command.extend(["--model", *models])
     for role, sequence in config.DOCTOR_SAMPLE_CHAINS.items():
         fasta = root / f"{role}.fa"
         fasta.write_text(f">{role}\n{sequence}\n", encoding="ascii")
@@ -566,7 +581,8 @@ def run_doctor_sample(python: Path, models: tuple[str, ...], weights: Path,
             alignment_dir.mkdir(parents=True)
             shutil.copyfile(fasta, alignment_dir / config.A3M_FILENAME)
         command.extend([f"--{role}", fasta])
-    if subprocess.run(command).returncode:
+    env = dict(os.environ, STRUCTPPI_ENV_DIR=str(env_dir)) if env_dir else None
+    if subprocess.run(command, env=env).returncode:
         raise RuntimeError(f"Sample failed. See the msa, infer and score logs in {root}")
     scores = root / config.RESULT_DIRS["score"] / config.SCORES_FILENAME
     with scores.open(encoding="utf-8") as handle:
@@ -640,10 +656,19 @@ def doctor(args: argparse.Namespace, settings: dict | None = None) -> int:
 
     extra = []
     if config.SIMPLEFOLD2 in models:
-        sf_python = simplefold2_python(args, settings)
-        check_command("Apple SimpleFold2", [sf_python, "-B", "-c", SIMPLEFOLD2_PROBE] if sf_python else None,
-                      "Set --simplefold2-python to an environment with Apple SimpleFold2 and PyTorch")
-        extra.extend(["--simplefold2-python", sf_python])
+        cache = (getattr(args, "cache_dir", None) or args.weights_dir or
+                 Path(os.getenv("SIMPLEFOLD2_CACHE") or "~/.cache/simplefold2"))
+        sf_python = simplefold2_python(args, settings, prepare=run_sample and not failed)
+        if not sf_python and not (getattr(args, "simplefold2_python", None) or
+                                  os.getenv("SIMPLEFOLD2_PYTHON") or settings.get("simplefold2_python")):
+            print("[INFO] SimpleFold2 will be installed on first use. No files downloaded during this check.")
+        else:
+            managed = sf_python == managed_tools.installed(args.env_dir or environment_dir(), "simplefold2")
+            check_command("Apple SimpleFold2", [sf_python, "-IB" if managed else "-B", "-c", SIMPLEFOLD2_PROBE] if sf_python else None,
+                          "The configured SimpleFold2 interpreter is unavailable.")
+            if not managed:
+                extra.extend(["--simplefold2-python", sf_python])
+        extra.extend(["--sf-model", getattr(args, "sf_model", config.SF2_VARIANTS["3b"])])
         if getattr(args, "offload_plm", False):
             extra.append("--offload-plm")
         if getattr(args, "cache_dir", None):
@@ -670,8 +695,8 @@ def doctor(args: argparse.Namespace, settings: dict | None = None) -> int:
             print("[INFO] Python ESMFold2 verifies its checkpoints at inference.")
             continue
         if model == config.SIMPLEFOLD2:
-            cache = getattr(args, "cache_dir", None) or Path(os.getenv("SIMPLEFOLD2_CACHE") or "~/.cache/simplefold2")
-            print(f"[INFO] SimpleFold2 cache: {cache.expanduser()}. Apple verifies weights at inference.")
+            name = getattr(args, "sf_model", config.SF2_VARIANTS["3b"])
+            print(f"[INFO] SimpleFold2 cache: {cache.expanduser()} ({name}). Apple verifies weights at inference.")
             continue
         cached = all((weights / filename).is_file() and (weights / filename).stat().st_size > 0 for filename in files)
         if cached:
@@ -682,7 +707,9 @@ def doctor(args: argparse.Namespace, settings: dict | None = None) -> int:
         print(f"Environment check failed: {', '.join(failed)}", file=sys.stderr)
         return 1
     if run_sample:
-        run_doctor_sample(python, models, weights, cuda_dir, args.result_dir, args.live_msa, extra)
+        # Let each model choose its own cache unless the user supplied a common directory.
+        run_doctor_sample(python, models, weights if args.weights_dir else None, cuda_dir, args.result_dir,
+                          args.live_msa, extra, args.env_dir)
     else:
         print("Local dependency checks passed. Run doctor without --quick for a GPU sample.")
     return 0
@@ -698,40 +725,40 @@ def main(argv: list[str] | None = None) -> int:
     if action == "update":
         parser = argparse.ArgumentParser(prog=f"{Path(sys.argv[0]).name} update",
                                          description="从 GitHub main 分支更新当前 Python 环境中的 structppi")
-        parser.add_argument("--with-esm-python", action="store_true", help="同时安装独立 Python ESMFold2 的可选依赖")
-        parser.add_argument("--with-bench", action="store_true", help="安装 bench 可选依赖，Python 3.11/3.12 包含 DockQ")
+        parser.add_argument("--with-esm-python", action="store_true", help=argparse.SUPPRESS)
+        parser.add_argument("--with-bench", action="store_true", help=argparse.SUPPRESS)
         options = parser.parse_args(args)
         try:
             update_package(options.with_esm_python, with_bench=options.with_bench)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             parser.exit(1, f"update: {exc}\n")
         return 0
-    description = "Create a local runtime and verify it before saving the configuration." if action == "create" else (
-        "Verify the runtime and run a sample. Use doctor create to prepare a managed environment."
-    )
+    description = ("创建并验证本地运行环境" if action == "create" else
+                   "检查依赖并运行样例。只检查环境时可加 --quick")
     command = "doctor create" if action == "create" else action
     parser = argparse.ArgumentParser(prog=f"structppi {command}", description=description)
-    parser.add_argument("--env-dir", type=Path, help="Use a legacy managed environment from this directory")
-    parser.add_argument("--cuda-dir", help="Use an existing built colabfold-cuda checkout")
-    model_default = "colabfold-cuda models and Python ESMFold2" if action == "create" else "saved models for a managed runtime, otherwise AF2"
-    config.add_model_argument(parser, default=model_default)
-    parser.add_argument("--simplefold2-python", help="Python with Apple SimpleFold2 and CUDA-enabled PyTorch")
-    parser.add_argument("--backend", choices=("cuda", "python"), help="Select the ESMFold2 backend")
-    parser.add_argument("--esm-python", help=f"Use an existing Python {ESMFOLD2_PYTHON} ESMFold2 environment")
-    parser.add_argument("--with-esm-python", action="store_true", help="Include the standalone Python ESMFold2 environment")
-    parser.add_argument("--weights-dir", type=Path, help="Directory for model weights (reused across runs)")
+    parser.add_argument("--env-dir", type=Path, metavar="DIR", help="指定受管环境目录")
+    parser.add_argument("--cuda-dir", help=argparse.SUPPRESS)
+    model_default = "预装模型" if action == "create" else "已配置的模型，未配置时使用 af2"
+    cli.add_models(parser, default=model_default)
+    parser.add_argument("--simplefold2-python", help=argparse.SUPPRESS)
+    parser.add_argument("--backend", choices=("cuda", "python"), help=argparse.SUPPRESS)
+    parser.add_argument("--esm-python", help=argparse.SUPPRESS)
+    parser.add_argument("--with-esm-python", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--weights-dir", type=Path, metavar="DIR", help="模型权重目录")
     if action == "doctor":
-        parser.add_argument("--esm-model", help="ESMFold2 Python checkpoint")
-        parser.add_argument("--esmc", help="ESMC checkpoint for the sample")
-        parser.add_argument("--ccd", help="Directory containing ccd.pkl")
-        parser.add_argument("--esm-cache-dir", help="Trusted local ESMFold2 embedding cache")
-        parser.add_argument("--offload-plm", action="store_true", help="Offload SimpleFold2 PLMs for the sample")
-        parser.add_argument("--cache-dir", type=Path, help="SimpleFold2 cache for the sample")
+        cli.add_sf2_version(parser)
+        parser.add_argument("--esm-model", help=argparse.SUPPRESS)
+        parser.add_argument("--esmc", help=argparse.SUPPRESS)
+        parser.add_argument("--ccd", help=argparse.SUPPRESS)
+        parser.add_argument("--esm-cache-dir", help=argparse.SUPPRESS)
+        parser.add_argument("--offload-plm", action="store_true", help=argparse.SUPPRESS)
+        parser.add_argument("--cache-dir", type=Path, help=argparse.SUPPRESS)
         mode = parser.add_mutually_exclusive_group()
-        mode.add_argument("--quick", action="store_true", help="Check local dependencies and cache status only")
-        mode.add_argument("--live-msa", action="store_true", help="Generate sample alignments on the configured MSA server")
-        parser.add_argument("--result-dir", type=Path, default=Path(config.DOCTOR_RESULTS_DIR),
-                            help="Parent directory for a fresh sample and its stage logs (default: %(default)s)")
+        mode.add_argument("--quick", action="store_true", help="仅检查本地依赖和缓存")
+        mode.add_argument("--live-msa", action="store_true", help="将样例序列提交到 MSA 服务器生成比对")
+        parser.add_argument("-o", "--output", "--result-dir", dest="result_dir", type=Path, metavar="DIR",
+                            default=Path(config.DOCTOR_RESULTS_DIR), help="存放样例和日志的目录，默认 %(default)s")
     options = parser.parse_args(args)
     if options.backend == "python":
         if options.model is None:

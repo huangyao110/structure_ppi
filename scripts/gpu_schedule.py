@@ -16,11 +16,11 @@ else:
 
 
 def add_gpu_arguments(parser):
-    parser.add_argument("--devices", metavar="0,1,...", help="Logical indices within CUDA_VISIBLE_DEVICES")
+    parser.add_argument("--devices", metavar="0,1,...", help="在 CUDA_VISIBLE_DEVICES 中选择 GPU，编号从 0 开始")
     parser.add_argument("--gpus-per-fold", type=int, default=1, metavar="N",
-                        help="Devices per prediction for boltz-2, mol-1 and esmfold2 (default: 1)")
+                        help="单次预测使用的 GPU 数，默认 1。boltz-2、mol-1 和 esmfold2 支持多卡")
     parser.add_argument("--gpu-profile", type=Path, metavar="JSONL",
-                        help="Use and extend batch timing and sampled memory history")
+                        help="读取并追加每批任务的耗时和显存记录")
 
 
 def cuda_device_count():

@@ -1,10 +1,18 @@
-"""Run Apple's SimpleFold2, optionally replaying its denoiser through CUDA Graphs."""
+"""SimpleFold2 worker. Keep all model imports and runtime changes process-local."""
 
 import sys
 import fcntl
 import json
+import os
+import shutil
 from functools import partial
 from pathlib import Path
+
+if __package__:
+    from . import sf2_batch, sf2_native
+else:
+    import sf2_batch
+    import sf2_native
 
 
 def prepare_checkpoints(model, cache, manifest):
@@ -91,6 +99,141 @@ def graph_sampler(base_sampler, torch, center_coords):
     return CUDAGraphSampler
 
 
+def configure_predictor(engine, library=None):
+    """Stage frozen weights on the active device and bind the native kernels when available."""
+    import torch
+    from simplefold2 import predict
+
+    class Predictor(predict.Predictor):
+        def __init__(self, model, **kwargs):
+            super().__init__(model, **kwargs)
+            self.host_weights = {}
+            self.use_bf16 = torch.cuda.get_device_capability(self.device)[0] >= 8
+            self.native_plm = library is not None and self.use_bf16
+            self.stages = {"plm": model.embedder, "trunk": model.arch, "confidence": self.confidence_model}
+            self.sizes = {key: predict._module_gib(module) for key, module in self.stages.items() if module is not None}
+            if self.use_bf16:
+                # Account for the packed PLM projections before the first transfer.
+                for encoder in self._encoders():
+                    self.sizes["plm"] -= sum(m.weight.numel() * (m.weight.element_size() - 2)
+                                             for m in encoder.modules() if isinstance(m, torch.nn.Linear)) / 2**30
+            if self.native_plm and self.esmc is not None:
+                encoder = self.esmc.model
+                self.esmc._forward_rows = partial(sf2_native.esmc_rows, library, encoder)
+                self.esmc._forward_joined = lambda sequence: self.esmc._forward_rows([sequence])
+            if self.native_plm and self.e1 is not None:
+                encoder = self.e1.model.model
+                self.e1._query_states = partial(sf2_native.e1_states, library, encoder)
+            if not self.offload_plm and self.native_plm:
+                self._pack_encoders()
+            if library and self.confidence_model is not None:
+                arch = self.confidence_model.arch
+                arch.forward = partial(sf2_native.forward, library, arch, velocity=False)
+                head = self.confidence_model.head
+                head.forward = partial(sf2_native.confidence, library, head)
+
+        staged = None
+
+        def run(self, queries, out_dir, **kwargs):
+            if isinstance(queries, (str, Path)):
+                queries = predict.load_queries(queries)
+            seeds = kwargs.get("seeds")
+            # StructPPI emits explicit seeds, protein-only JSON and fresh output
+            # directories. Leave other inputs to the upstream sequential loop.
+            if (library and self.offload_plm and self.confidence_model is not None and seeds
+                    and isinstance(queries, list) and len(queries) > 1
+                    and all(c.molecule_type == "protein" for q in queries for c in q.chains)
+                    and not any((Path(out_dir)/q.name).exists() for q in queries)):
+                queries = sf2_batch.staged_queries(self, queries, Path(out_dir), seeds,
+                                                   kwargs.get("msa_mode", "auto"), kwargs.get("force", False))
+            return super().run(queries, out_dir, **kwargs)
+
+        def run_query(self, query, qdir, *args, **kwargs):
+            if self.staged is None:
+                return super().run_query(query, qdir, *args, **kwargs)
+            if isinstance(self.staged, Exception):
+                raise self.staged
+            return next(self.staged)
+
+        def _run_metadata(self, msa_mode):
+            result = super()._run_metadata(msa_mode)
+            result["structure_engine"] = engine
+            result["encoder_engine"] = "structppi-cuda" if self.native_plm else "torch"
+            if library:
+                result["cuda_source"] = sf2_native.fingerprint()
+            return result
+
+        def _encoders(self):
+            if self.esmc is not None:
+                yield self.esmc.model.transformer
+            if self.e1 is not None:
+                yield self.e1.model.model
+
+        def _pack_encoders(self):
+            for encoder in self._encoders():
+                sf2_native.pack_plm(encoder, self.device)
+
+        def _resident(self, phase, n_tokens):
+            # Reuse any weights that fit across phases. Reserve space for
+            # activations and account for other processes on the same GPU.
+            free, _ = torch.cuda.mem_get_info(self.device)
+            available = (free + torch.cuda.memory_reserved(self.device)) / 2**30
+            plm, trunk = predict._activations_gib(self.model, n_tokens)
+            if phase == "confidence":
+                need = predict.estimate_confidence_memory_gib(self.model, self.confidence_model,
+                                                             n_tokens, offload_plm=True)
+            else:
+                need = self.sizes[phase] + (plm if phase == "plm" else trunk) + 1.
+            keep = {self.stages[phase]}
+            for key, module in self.stages.items():
+                if module not in keep and module in self.host_weights and need + self.sizes[key] < 0.9 * available:
+                    keep.add(module)
+                    need += self.sizes[key]
+            return keep
+
+        def _place(self, phase, n_tokens):
+            # Keep the original CPU mappings. Copying frozen weights back after
+            # every phase would allocate another full checkpoint in host RAM.
+            if not self.offload_plm:
+                return
+            active = self.stages[phase]
+            keep = self._resident(phase, n_tokens)
+            for module in list(self.host_weights):
+                if module not in keep:
+                    module.load_state_dict(self.host_weights.pop(module), assign=True)
+                    module.cpu()  # restore nonpersistent buffers as well
+            if active not in self.host_weights:
+                self.host_weights[active] = active.state_dict()
+                try:
+                    if phase == "plm" and self.use_bf16:
+                        self._pack_encoders()
+                    active.to(self.device)
+                except Exception:
+                    active.load_state_dict(self.host_weights.pop(active), assign=True)
+                    active.cpu()
+                    raise
+
+    predict.Predictor = Predictor
+
+
+def configure_native(library):
+    """Adapt Apple's input and result handlers to the native CUDA network."""
+    from simplefold2.model import sampler, sf2
+
+    sf2_native.load(library)
+
+    class NativeSampler(sampler.SimpleFoldSampler):
+        def setup(self, model):
+            super().setup(model)
+            self.arch = model
+
+        def sample(self, noise, batch, generator=None):
+            return sf2_native.sample(library, self.arch, self, noise, batch, generator)
+
+    sf2.build_sampler = partial(sampler.build_sampler, sampler_cls=NativeSampler)
+    configure_predictor("structppi-cuda", library)
+
+
 def main():
     engine, *args = sys.argv[1:]
     if engine == "prepare":
@@ -99,16 +242,31 @@ def main():
     try:
         from simplefold2 import cli
     except ImportError as exc:
-        raise SystemExit(f"Install Apple SimpleFold2 in the selected Python environment: {exc}") from exc
-    if engine == "cuda-graph":
-        import torch
+        raise SystemExit(f"SimpleFold2 runtime import failed: {exc}") from exc
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    import torch
+    if engine == "native":
+        library, *args = args
+        configure_native(library)
+        # Native atom attention does not use FlexAttention or Triton.
+        args.extend(["--atom-attention", "sdpa"])
+    elif engine == "cuda-graph":
         from simplefold2.geometry import center_coords
         from simplefold2.model import sampler, sf2
 
         if not torch.cuda.is_available():
             raise SystemExit("The CUDA Graph sampler requires a CUDA-enabled PyTorch runtime and GPU.")
+        configure_predictor(engine)
         sf2.build_sampler = partial(sampler.build_sampler,
                                     sampler_cls=graph_sampler(sampler.SimpleFoldSampler, torch, center_coords))
+    elif engine == "reference":
+        if ("--offload-plm" in args and torch.cuda.is_available()
+                and ("--device" not in args or args[args.index("--device") + 1].startswith("cuda"))):
+            configure_predictor(engine)
+    else:
+        raise SystemExit(f"Unknown SimpleFold2 engine: {engine}")
+    if engine != "native" and not (os.environ.get("CC") or shutil.which("gcc") or shutil.which("clang")):
+        args.extend(["--atom-attention", "sdpa"])
     return cli.main(args)
 
 

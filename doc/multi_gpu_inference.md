@@ -13,7 +13,7 @@
 | `bench` | 按需准备 MSA 后入队，CPU 并发计算界面指标或 DockQ | 不同蛋白对或参考复合物的批次 |
 | `screen` | 选择一个模型按 ipTM 排名，默认用 SimpleFold2。入围后可选任意模型复筛 | SimpleFold2 初筛按候选分片，其他初筛模型和全部复筛任务走标准预测队列 |
 
-原生 `cf-af3` 和 `cf-ef2` 的 `--gpus=N` 已经能让一个预测使用多张卡。`cf-af3` 有模型和运行模式限制，Boltz-2 的置信头仍可能受 rank 0 显存限制。`cf-ef2` 支持拆分主干。当前安装的 `cf-af2` 没有公开这一选项。SimpleFold2 的 CUDA Graph 属于单设备采样优化，可在每个副本内使用。能力表应按可执行文件版本和 checkpoint 建立，尤其要区分共享 `cf-af3` 的多个模型。[固定版本 AF3 后端](https://github.com/sokrypton/colabfold-cuda/blob/d136a12e8f5b71f02815318601f29fe069fb5177/af3/README.md) · [AF3 显存检查](https://github.com/sokrypton/colabfold-cuda/blob/d136a12e8f5b71f02815318601f29fe069fb5177/af3/src/af3.cu#L472) · [ESMFold2 后端](https://github.com/sokrypton/colabfold-cuda/blob/d136a12e8f5b71f02815318601f29fe069fb5177/ef2/README.md)
+原生 `cf-af3` 和 `cf-ef2` 的 `--gpus=N` 已经能让一个预测使用多张卡。`cf-af3` 有模型和运行模式限制，Boltz-2 的置信头仍可能受 rank 0 显存限制。`cf-ef2` 支持拆分主干。当前安装的 `cf-af2` 没有公开这一选项。SimpleFold2 的原生 CUDA 库在每张卡上独立运行，每个副本内部使用 CUDA Graph 重放采样步骤。见 [原生 CUDA 的计时与检查方法](simplefold2_cuda.md)。能力表应按可执行文件版本和 checkpoint 建立，尤其要区分共享 `cf-af3` 的多个模型。[固定版本 AF3 后端](https://github.com/sokrypton/colabfold-cuda/blob/d136a12e8f5b71f02815318601f29fe069fb5177/af3/README.md) · [AF3 显存检查](https://github.com/sokrypton/colabfold-cuda/blob/d136a12e8f5b71f02815318601f29fe069fb5177/af3/src/af3.cu#L472) · [ESMFold2 后端](https://github.com/sokrypton/colabfold-cuda/blob/d136a12e8f5b71f02815318601f29fe069fb5177/ef2/README.md)
 
 ## 调度策略
 

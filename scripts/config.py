@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-__version__ = "0.9.0"
+__version__ = "0.10.0"
 PROJECT_URL = "https://github.com/huangyao110/structure_ppi"
 UPDATE_BRANCH = "main"
 
@@ -23,7 +23,7 @@ MSA_WORKERS = 4
 MSA_TIMEOUT = 3600
 MSA_HASH_DEPTH = 2
 
-CORE_PACKAGES = ("biopython", "numpy", "pandas", "tqdm", "matplotlib", "seaborn")
+CORE_PACKAGES = ("biopython", "numpy", "pandas", "tqdm", "matplotlib", "seaborn", "uv>=0.8", "gemmi>=0.7,<0.8")
 RUNTIME_HOME = Path("~/.local/share")
 RUNTIME_DIRNAME = "structppi-tools"
 RUNTIME_FILENAME = "runtime.json"
@@ -60,6 +60,24 @@ AF3_BUNDLE = "https://huggingface.co/sokrypton/af3-any-model/tree"
 AF3_INFERENCE_DEFAULTS = {"seed": 42, "recycles": 3, "steps": 200, "samples": 1}
 RANKING_FIELDS = ("ranking_score", "has_clash", "fraction_disordered")
 SIMPLEFOLD2 = "simplefold2"
+SF2_REVISION = "68e42288b5b29967f73e1bb71b0d34f06ce602e8"
+SF2_PACKAGE = f"simplefold2 @ git+https://github.com/apple-aiml-research/ml-simplefold.git@{SF2_REVISION}"
+SF2_VARIANTS = {
+    "3b": "simplefold2_3b", "3b-pdbonly": "simplefold2_3b_pdbonly",
+    "850m": "simplefold2_850m", "410m": "simplefold2_410m", "155m": "simplefold2_155m",
+}
+
+
+def sf2_checkpoint(value: str) -> str:
+    """Short names select Apple releases. Keep explicit local paths case-sensitive."""
+    key = value.lower().replace("_", "-").removeprefix("simplefold2-")
+    return SF2_VARIANTS.get(key, value)
+
+
+def checkpoint_name(model, args):
+    return args.sf_model if model == SIMPLEFOLD2 else MODELS[model].checkpoint
+
+
 DEFAULT_SCREEN_MODEL = SIMPLEFOLD2
 MODELS = {
     "opendde-v2": Model(
@@ -97,7 +115,7 @@ MODELS = {
     SIMPLEFOLD2: Model(
         "SimpleFold2 (Apple)",
         "https://github.com/apple-aiml-research/ml-simplefold",
-        None, "simplefold2_3b", "cif", (), {"seed": 42}, backend="simplefold2",
+        None, SF2_VARIANTS["3b"], "cif", (), {"seed": 42}, backend="simplefold2",
         score_fields=RANKING_FIELDS + ("gpde", "complex_iplddt", "complex_ipde"),
     ),
 }
@@ -111,11 +129,6 @@ def model_name(value: str) -> str:
 def selected_models(models):
     names = tuple(dict.fromkeys(map(model_name, models)))
     return tuple(MODELS) if "all" in names else names
-
-
-def add_model_argument(parser, *, required=False, default=None):
-    parser.add_argument("--model", choices=(*MODELS, "all"), type=model_name, action="append", required=required,
-                        help="Choose a model, repeat the flag, or use all" + (f" (default: {default})" if default else ""))
 
 
 # Paths relative to --result-dir and filenames shared by writers and readers

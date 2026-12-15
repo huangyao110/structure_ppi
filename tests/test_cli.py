@@ -33,6 +33,41 @@ def test_public_commands_and_compatibility(tmp_path):
     assert "--crop" not in successful(tmp_path, "bench", "structure", "--help")
 
 
+@pytest.mark.parametrize("command", [("run",), ("infer",), ("screen",), ("bench", "pairs"), ("doctor",)])
+def test_prediction_help_is_model_focused(tmp_path, command):
+    help_text = successful(tmp_path, *command, "--help")
+    assert "--model" in help_text and "--sf-version" in help_text
+    for private in ("--backend", "--sampler", "--simplefold2-python", "--offload-plm", "--esm-python"):
+        assert private not in help_text
+
+
+def test_model_list_and_repeated_flags_have_the_same_plan(tmp_path):
+    make_inputs(tmp_path)
+    opts = ["run", "-q", "query.fa", "-t", "target.fa", "--seed", "1", "2", "--dry-run"]
+    compact = successful(tmp_path, *opts, "--model", "af2", "sf2", "af2", "--crop")
+    legacy = successful(tmp_path, *opts, "--model", "af2", "--model", "simplefold2", "--trim-disorder")
+    assert compact == legacy and "4 predictions" in compact
+    assert run_cli(tmp_path, *opts, "--model", "af2", "unknown").returncode == 2
+
+
+def test_compact_run_preserves_version_and_reuses_previous_results(tmp_path):
+    from test_bench_pairs import apple_backend
+    from test_infer_cuda import FAKE_CUDA, make_runner
+
+    make_inputs(tmp_path)
+    make_runner(tmp_path / "cf-af2", FAKE_CUDA)
+    apple_backend(tmp_path)
+    args = ["run", "-q", "query.fa", "-t", "target.fa", "-o", "out", "--no-msa",
+            "--cuda-dir", ".", "--simplefold2-python", str(tmp_path / "apple"), "--sampler", "reference"]
+    successful(tmp_path, *args, "--model", "af2", "sf2", "--sf-version", "155m")
+    root = tmp_path / "out"
+    record = json.loads((root / "infer/simplefold2/prediction.json").read_text())
+    assert record["checkpoint"] == "simplefold2_155m"
+    successful(tmp_path, *args, "--model", "af2", "--model", "simplefold2", "--sf-model", "simplefold2_155m")
+    tasks = read_table(root / "tasks.tsv")
+    assert [(r["model"], r["inference"]) for r in tasks] == [("af2", "reused"), ("simplefold2", "reused")]
+
+
 def test_export_modes_and_old_commands(tmp_path):
     make_inputs(tmp_path)
     cache = tmp_path / "cache"

@@ -88,12 +88,30 @@ def test_full_sf2_reference_graph_and_parallel(tmp_path):
     graph = measured_run(tmp_path, "screen", [*args, "--sampler", "cuda-graph"], first, "graph")
     sf_compare(reference, graph)
     if devices != first:
-        parallel = measured_run(tmp_path, "screen", args, devices, "parallel")
+        parallel = measured_run(tmp_path, "screen", [*args, "--sampler", "cuda-graph"], devices, "parallel")
         sf_compare(reference, parallel)
     table = labelled_run(tmp_path, devices, "simplefold2", "--simplefold2-python",
-                         os.environ["STRUCTPPI_TEST_SF2_PYTHON"], "--offload-plm")
+                         os.environ["STRUCTPPI_TEST_SF2_PYTHON"], "--offload-plm", "--sampler", "cuda-graph")
     scores = {r["target"]: float(r["iptm"]) for r in read_table(graph / "screen.tsv")}
     for row in table:
+        assert float(row["simplefold2_iptm"]) == pytest.approx(scores[row["protein2"]], abs=1e-5)
+
+
+@pytest.mark.skipif(not os.getenv("STRUCTPPI_TEST_SF2_NATIVE"), reason="requires full SimpleFold2 and CUDA toolkit")
+def test_sf2_native_screen_and_bench(tmp_path):
+    devices = os.getenv("STRUCTPPI_TEST_DEVICES", "0")
+    first = devices.split(",")[0]
+    options = ["--sampler", "native", "--sf-version", os.getenv("STRUCTPPI_TEST_SF2_VERSION", "3b")]
+    if interpreter := os.getenv("STRUCTPPI_TEST_SF2_PYTHON"):
+        options.extend(["--simplefold2-python", interpreter])
+    args = inputs(tmp_path) + options + ["--top-k", "1"]
+    native = measured_run(tmp_path, "screen", args, first, "native")
+    if devices != first:
+        sf_compare(native, measured_run(tmp_path, "screen", args, devices, "parallel"))
+    metadata = json.loads((native / "simplefold2/run_metadata.json").read_text())
+    assert metadata["structure_engine"] == "structppi-cuda"
+    scores = {r["target"]: float(r["iptm"]) for r in read_table(native / "screen.tsv")}
+    for row in labelled_run(tmp_path, devices, "simplefold2", *options):
         assert float(row["simplefold2_iptm"]) == pytest.approx(scores[row["protein2"]], abs=1e-5)
 
 

@@ -14,47 +14,14 @@ if __package__:
     from .gpu_schedule import gpu_run
     from .prediction_io import file_identity, publish_prediction, structure_positions, write_token_prediction
     from .utils import file_sha256
-    from .workflow import nonnegative_float, positive_int, seed_value
 else:
     import config
     from gpu_schedule import gpu_run
     from prediction_io import file_identity, publish_prediction, structure_positions, write_token_prediction
     from utils import file_sha256
-    from workflow import nonnegative_float, positive_int, seed_value
 
 
 WORKER = Path(__file__).with_name("esmfold2_backend.py")
-
-
-def add_arguments(parser):
-    group = parser.add_argument_group("ESMFold2")
-    group.add_argument("--backend", choices=("cuda", "python"),
-                       help="Select the ESMFold2 backend only. Other models keep their own backend.")
-    group.add_argument("--esm-python", help="Interpreter with the optional esm package")
-    group.add_argument("--esm-model", default=os.environ.get("ESMFOLD2_MODEL", config.ESMFOLD2_PYTHON_MODEL),
-                       help="Python checkpoint directory or model ID")
-    group.add_argument("--esmc", default=os.environ.get("ESMC_MODEL"), help="ESMC checkpoint or model ID")
-    group.add_argument("--ccd", help="Directory containing ccd.pkl")
-    group.add_argument("--esm-cache-dir", type=Path, help="Reuse embeddings in this trusted local cache across runs")
-    group.add_argument("--embed-seed", type=seed_value, default=0, help="Seed for reusable input features")
-    group.add_argument("--esmc-precision", choices=("bf16", "fp32", "fp8"), default=config.ESMFOLD2_PRECISION)
-    group.add_argument("--max-msa-sequences", type=positive_int, default=config.ESMFOLD2_MAX_MSA_SEQUENCES)
-    group.add_argument("--num-loops", type=positive_int, default=config.ESMFOLD2_LOOPS)
-    group.add_argument("--num-sampling-steps", type=positive_int, default=config.ESMFOLD2_SAMPLING_STEPS)
-    group.add_argument("--lm-dropout", type=nonnegative_float, default=config.ESMFOLD2_LM_DROPOUT)
-    group.add_argument("--chunk-size", type=positive_int)
-
-
-def forwarded_options(args):
-    if args.backend != "python":
-        return ["--backend", "cuda"] if os.getenv("STRUCTPPI_ESM_BACKEND") else []
-    options = ["--backend", "python"]
-    for key in ("esm_python", "esm_model", "esmc", "ccd", "esm_cache_dir", "embed_seed", "esmc_precision",
-                "max_msa_sequences", "num_loops", "num_sampling_steps", "lm_dropout", "chunk_size", "device"):
-        value = getattr(args, key, None)
-        if value is not None:
-            options.extend(["--" + key.replace("_", "-"), str(value)])
-    return options
 
 
 def model_path(value):
@@ -128,7 +95,9 @@ class PythonEsmRunner:
                 embedding = dict(self.settings, weights=first.metadata["weights"])
                 manifest.write_text(json.dumps(dict(embedding=embedding, device=self.device, cache=self.cache,
                                                     queries=queries, **self.parameters)))
-                code = gpu_run([self.python, "-B", str(WORKER), str(manifest)], devices, cancelled, stdout=log,
+                # ESMFold2 and SimpleFold2 use incompatible esm releases. Ignore
+                # the launcher's PYTHONPATH when starting the ESM interpreter.
+                code = gpu_run([self.python, "-EB", str(WORKER), str(manifest)], devices, cancelled, stdout=log,
                                stderr=subprocess.STDOUT if log else None).returncode
                 if code in (-2, 130):
                     raise KeyboardInterrupt

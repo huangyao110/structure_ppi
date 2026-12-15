@@ -37,6 +37,7 @@ def test_update_installs_remote_commit_in_current_python(monkeypatch, installed,
         return SimpleNamespace(read_text=lambda filename: record)
 
     calls = []
+    monkeypatch.setattr(environment.importlib.util, "find_spec", lambda name: object())
     monkeypatch.setattr(environment.subprocess, "check_output", git_command)
     monkeypatch.setattr(environment.metadata, "distribution", direct_url)
     monkeypatch.setattr(environment.metadata, "version", lambda name: "0.2.0")
@@ -47,6 +48,22 @@ def test_update_installs_remote_commit_in_current_python(monkeypatch, installed,
         [sys.executable, "-m", "pip", "install", *options, f"{package} @ git+{repo}@{commit}"]
         for options in expected_options
     ]
+
+
+def test_update_without_pip(monkeypatch):
+    commit = "e" * 40
+    ref = f"refs/heads/{environment.config.UPDATE_BRANCH}"
+    states = iter([None, None, commit])
+    calls = []
+    monkeypatch.setattr(environment.importlib.util, "find_spec", lambda name: None)
+    monkeypatch.setattr(environment.managed_tools, "uv_binary", lambda: "uv")
+    monkeypatch.setattr(environment.subprocess, "check_output", lambda *a, **kw: f"{commit}\t{ref}\n")
+    monkeypatch.setattr(environment, "installed_commit", lambda: next(states))
+    monkeypatch.setattr(environment.metadata, "version", lambda name: "0.10.0")
+    monkeypatch.setattr(environment, "install_command", calls.append)
+    environment.update_package(False)
+    assert calls[0][:-1] == ["uv", "pip", "install", "--python", sys.executable, "--upgrade"]
+    assert calls[1][5:-1] == ["--reinstall", "--no-deps"]
 
 
 def test_pip_install_uses_active_environment_over_old_default(tmp_path, monkeypatch):
@@ -126,6 +143,7 @@ def test_check_and_doctor_can_use_an_af2_only_environment(tmp_path, monkeypatch,
 
 
 def test_saved_runtime_keeps_explicit_backend_override(tmp_path, monkeypatch):
+    monkeypatch.setattr(os, "environ", os.environ.copy())
     monkeypatch.setenv("STRUCTPPI_ENV_DIR", str(tmp_path))
     monkeypatch.setenv("COLABFOLD_CUDA_DIR", "/user/cuda")
     settings = dict(
@@ -358,3 +376,32 @@ def test_cuda_toolkit_preserves_permanent_conda_errors(tmp_path, monkeypatch, ou
         environment.install_cuda_release(tmp_path, "12.8.1")
     assert reported.value is failure
     assert len(attempts) == 1
+
+
+def test_doctor_uses_model_default_cache_without_overrides(tmp_path, monkeypatch):
+    saved = {}
+    monkeypatch.delenv("SIMPLEFOLD2_PYTHON", raising=False)
+    monkeypatch.setattr(environment, "active_runtime", lambda root: {})
+    monkeypatch.setattr(environment, "cuda_driver", lambda: (True, "ready"))
+    monkeypatch.setattr(environment, "gpu_information", lambda: (True, "ok", []))
+    monkeypatch.setattr(environment, "probe", lambda cmd: (True, ""))
+    monkeypatch.setattr(environment.managed_tools, "ensure", lambda root, tool: Path(sys.executable))
+    monkeypatch.setattr(environment.managed_tools, "installed", lambda root, tool: Path(sys.executable))
+
+    def capture(command, env):
+        saved.update(command=command, env=env)
+        return SimpleNamespace(returncode=1)
+
+    monkeypatch.setattr(environment.subprocess, "run", capture)
+    # Stop just before actual inference. The child must find the same managed
+    # environment and reuse both the Apple and Hugging Face caches.
+    args = ["doctor", "--model", "sf2", "--sf-version", "155m", "--env-dir", str(tmp_path),
+            "--result-dir", str(tmp_path/"results")]
+    with pytest.raises(SystemExit):
+        environment.main(args)
+    assert saved["env"]["STRUCTPPI_ENV_DIR"] == str(tmp_path)
+    assert "simplefold2_155m" in saved["command"]
+    assert not {"--cache-dir", "--weights-dir", "--simplefold2-python"}.intersection(saved["command"])
+    with pytest.raises(SystemExit):
+        environment.main([*args, "--weights-dir", str(tmp_path/"weights")])
+    assert saved["command"][saved["command"].index("--weights-dir")+1] == tmp_path/"weights"

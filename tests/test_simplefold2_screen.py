@@ -1,4 +1,5 @@
 import csv
+import sys
 import subprocess
 import json
 from pathlib import Path
@@ -40,14 +41,16 @@ def test_screen_handoff_requires_complete_ranking(tmp_path, monkeypatch, missing
         return CompletedProcess(command, 0)
 
     def capture(root, pairs, jobs, args, *, selected):
-        assert selected and jobs[0].model == "af2"
+        assert selected and [job.model for job in jobs] == ["af2", "boltz-2"]
         downstream.extend(pairs.values())
         return 0
 
+    monkeypatch.setattr(screen.sf.environment, "simplefold2_python", lambda *args, **kw: sys.executable)
+    monkeypatch.setattr(screen.sf.sf2_native, "compiler", lambda: None)
     monkeypatch.setattr(screen, "run_pairs", capture)
     monkeypatch.setattr(subprocess, "run", fake_run)
-    argv = ["-q", str(query), "-t", str(target), "-o", str(root),
-            "--top-k", "1", "--af-model", "af2", "--msa-dir", str(msa)]
+    argv = ["-q", str(query), "-t", str(target), "--output", str(root),
+            "--top-k", "1", "--refine-model", "af2", "boltz-2", "--msa-dir", str(msa)]
     if missing_confidence:
         with pytest.raises(SystemExit) as exc:
             screen.main(argv)

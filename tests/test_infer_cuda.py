@@ -456,8 +456,9 @@ def test_run_uses_project_config_for_backend_and_output_layout(tmp_path, monkeyp
     scripts.mkdir(parents=True)
     entrypoint = checkout / "main.py"
     shutil.copyfile(ENTRYPOINT, entrypoint)
-    names = ("__init__", "config", "utils", "environment", "msa", "msa_cache", "msa_client", "workflow", "run_report",
-             "infer_cuda", "simplefold2_runner", "esmfold2_runner", "prediction_io", "gpu_schedule", "gpu_profile", "calc_ipsae", "ipsae")
+    names = ("__init__", "config", "cli_options", "utils", "environment", "msa", "msa_cache", "msa_client",
+             "workflow", "run_report", "infer_cuda", "simplefold2_runner", "managed_tools", "sf2_native",
+             "esmfold2_runner", "prediction_io", "gpu_schedule", "gpu_profile", "calc_ipsae", "ipsae")
     for name in names:
         shutil.copyfile(ENTRYPOINT.parent / f"scripts/{name}.py", scripts / f"{name}.py")
     settings = scripts / "config.py"

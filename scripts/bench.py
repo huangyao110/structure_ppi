@@ -17,31 +17,30 @@ from threading import Lock
 from typing import TextIO
 
 if __package__:
-    from . import bench_pairs, config
+    from . import bench_pairs, cli_options as cli, config
     from .case_pipeline import prepare_msa, run_cases
-    from .gpu_schedule import add_gpu_arguments, device_groups
+    from .gpu_schedule import device_groups
     from .bench_batch import run_predictions
     from .infer_cuda import check_sharded_backends
     from .run_report import predictions, write_table
     from .utils import file_sha256, scoring_environment
-    from .workflow import (add_backend_arguments, parse_model_arguments, add_score_workers, add_seed_argument, add_seed_batch_size, complex_identity,
-                           managed_path, register_inputs, result_directory)
+    from .workflow import complex_identity, managed_path, register_inputs, result_directory
 else:
     import bench_pairs
+    import cli_options as cli
     import config
     from case_pipeline import prepare_msa, run_cases
-    from gpu_schedule import add_gpu_arguments, device_groups
+    from gpu_schedule import device_groups
     from bench_batch import run_predictions
     from infer_cuda import check_sharded_backends
     from run_report import predictions, write_table
     from utils import file_sha256, scoring_environment
-    from workflow import (add_backend_arguments, parse_model_arguments, add_score_workers, add_seed_argument, add_seed_batch_size, complex_identity,
-                           managed_path, register_inputs, result_directory)
+    from workflow import complex_identity, managed_path, register_inputs, result_directory
 
 
 METRICS = ("DockQ", "fnat", "iRMSD", "LRMSD")
 FIELDS = ("reference", "reference_sha256", "n_chains", "chains", "sequence_sources", "chain1", "chain2",
-          "sequence1_source", "sequence2_source", "model", "seed", "status", "stage", "inference", "n_interfaces",
+          "sequence1_source", "sequence2_source", "model", "seed", "checkpoint", "status", "stage", "inference", "n_interfaces",
           *METRICS, "chain_map", "model_chain1", "model_chain2", "prediction", "reason")
 INTERFACE_FIELDS = ("reference", "model", "seed", "chain1", "chain2", "model_chain1", "model_chain2", *METRICS)
 
@@ -62,8 +61,14 @@ def dockq_executable(requested: Path | None) -> str:
     local = Path(sys.executable).parent / "DockQ"
     candidate = requested.expanduser() if requested else local
     binary = shutil.which(str(candidate)) if requested or local.is_file() else shutil.which("DockQ")
-    hint = ("Install the benchmark extra in Python 3.11/3.12 with python -m pip install '.[bench]', "
-            "or specify a working DockQ 2 executable with --dockq-bin.")
+    if not binary and not requested:
+        if __package__:
+            from . import environment, managed_tools
+        else:
+            import environment
+            import managed_tools
+        binary = str(managed_tools.ensure(environment.environment_dir(), "dockq").with_name("DockQ"))
+    hint = "Specify a working DockQ 2 executable with --dockq-bin."
     if not binary:
         raise ValueError(f"DockQ executable not found. {hint}")
     binary = str(Path(binary).absolute())
@@ -231,7 +236,8 @@ def write_reports(root, rows, jobs, interfaces):
 
 
 def benchmark(root, files, jobs, args):
-    rows = {path: [dict(reference=path.name, model=job.model, seed=job.seed, status="pending", stage="reference")
+    rows = {path: [dict(reference=path.name, model=job.model, seed=job.seed, checkpoint=config.checkpoint_name(job.model, args),
+                        status="pending", stage="reference")
                    for job in jobs] for path in files}
     interfaces = []
     try:
@@ -244,7 +250,7 @@ def benchmark(root, files, jobs, args):
                     row["stage"] = "msa"
             run_pipeline(root, refs, rows, jobs, args, binary, interfaces)
     except (ImportError, OSError, ValueError, RuntimeError, KeyboardInterrupt) as exc:
-        reason = ("Install the benchmark extra with python -m pip install '.[bench]'"
+        reason = ("The StructPPI installation is missing gemmi. Reinstall or update structppi."
                   if isinstance(exc, ModuleNotFoundError) and exc.name == "gemmi" else str(exc) or "Interrupted")
         for entries in rows.values():
             for row in entries:
@@ -290,37 +296,19 @@ def main(argv=None):
                         help="结果目录，表格模式也可直接指定输出 .tsv 文件")
     if mode != "pairs":
         parser.add_argument("--chains", nargs="+", metavar="ID", help="可选。仅评估指定的蛋白链，默认读取各文件的全部蛋白链")
-    config.add_model_argument(parser, default=config.BENCH_DEFAULT_MODEL)
-    add_backend_arguments(parser)
-    add_seed_argument(parser)
-    add_seed_batch_size(parser)
-    add_gpu_arguments(parser)
-    add_score_workers(parser)
-    parser.add_argument("--batch-size", type=int, default=config.BENCH_BATCH_SIZE, metavar="N",
-                        help="每个模型和种子一次最多提交多少个复合物，默认 %(default)s")
-    msa = parser.add_mutually_exclusive_group()
-    msa.add_argument("--msa", dest="use_msa", action="store_true", default=None,
-                     help="获取并使用 MSA，允许联网补齐。参考结构模式默认开启，表格模式默认关闭")
-    msa.add_argument("--no-msa", dest="use_msa", action="store_false", help="只将序列传给模型")
-    parser.add_argument("--msa-offline", action="store_true", help="Use cached alignments only, never submit missing sequences")
-    parser.add_argument("--msa-dir", type=Path, help="按序列复用 A3M，表格模式需加 --msa 才联网补齐")
-    parser.add_argument("--msa-server", help="指定 ColabFold 兼容服务")
-    parser.add_argument("--msa-cpu", type=int, default=config.MSA_WORKERS, help="并发 MSA 任务数")
-    parser.add_argument("--msa-timeout", type=int, default=config.MSA_TIMEOUT, help="每条序列每个服务的超时秒数")
-    parser.add_argument("--cuda-dir", type=Path, help="colabfold-cuda 可执行文件目录")
-    parser.add_argument("--weights-dir", type=Path, help="推理模型的权重目录")
+    cli.add_models(parser, default=config.BENCH_DEFAULT_MODEL)
+    cli.add_seeds(parser)
+    cli.add_msa_options(parser, benchmark=True)
+    cli.add_execution(parser)
+    cli.add_scoring(parser, cutoffs=mode != "structure")
     if mode != "pairs":
         parser.add_argument("--dockq-bin", type=Path, help="DockQ 2 可执行文件路径，可来自独立环境")
     if mode != "structure":
         bench_pairs.add_arguments(parser)
     parser.set_defaults(chains=None, dockq_bin=None, fasta=None, trim_disorder=False, disopred_dir=None)
-    args = parse_model_arguments(parser, argv)
+    args = cli.parse_prediction_args(parser, argv)
     if args.chains and len(args.chains) < 2:
         parser.error("--chains requires at least two distinct chain IDs")
-    if args.batch_size < 1:
-        parser.error("--batch-size must be positive")
-    if args.msa_cpu < 1 or args.msa_timeout < 1:
-        parser.error("--msa-cpu and --msa-timeout must be positive")
     if args.msa_dir:
         args.msa_dir = args.msa_dir.expanduser().resolve()
         if not args.msa_dir.is_dir():

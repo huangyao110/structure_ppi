@@ -4,7 +4,6 @@ import argparse
 import fcntl
 import hashlib
 import json
-import math
 import os
 import shlex
 import subprocess
@@ -16,12 +15,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import config
-    from .gpu_schedule import add_gpu_arguments, device_groups
+    from . import cli_options as cli, config
+    from .gpu_schedule import device_groups
     from .run_report import EVENT_PREFIX, RunReport, predictions
 else:
+    import cli_options as cli
     import config
-    from gpu_schedule import add_gpu_arguments, device_groups
+    from gpu_schedule import device_groups
     from run_report import EVENT_PREFIX, RunReport, predictions
 
 
@@ -30,79 +30,10 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 PARTIAL_INFERENCE = 3
 
 
-def nonnegative_float(value: str) -> float:
-    number = float(value)
-    if not math.isfinite(number) or number < 0:
-        raise argparse.ArgumentTypeError("expected a finite, nonnegative number")
-    return number
-
-
 def add_output_arguments(parser: argparse.ArgumentParser, output_help: str) -> None:
     outputs = parser.add_mutually_exclusive_group(required=True)
-    outputs.add_argument("--result-dir", type=Path, help="Shared result directory for msa, infer and score")
+    outputs.add_argument("--result-dir", type=Path, metavar="DIR", help="与其他步骤共用的结果目录")
     outputs.add_argument("-o", "--output", type=Path, help=output_help)
-
-
-def seed_value(value: str) -> int:
-    seed = int(value)
-    if not 0 <= seed < 2**32:
-        raise argparse.ArgumentTypeError("seed must be between 0 and 4294967295")
-    return seed
-
-
-def add_backend_arguments(parser):
-    if __package__:
-        from . import esmfold2_runner, simplefold2_runner
-    else:
-        import esmfold2_runner
-        import simplefold2_runner
-    parser.add_argument("--device", default="cuda", help="PyTorch device for Python backends")
-    simplefold2_runner.add_predictor_arguments(parser.add_argument_group("SimpleFold2"))
-    esmfold2_runner.add_arguments(parser)
-
-
-def parse_model_arguments(parser, argv):
-    args = parser.parse_args(argv)
-    models = [args.model] if isinstance(args.model, str) else (args.model or [])
-    selected = config.selected_models([*models, *(getattr(args, "refine_model", None) or [])])
-    if args.backend is None:
-        args.backend = os.getenv("STRUCTPPI_ESM_BACKEND", "cuda") if "esmfold2" in selected else "cuda"
-    if args.backend == "python":
-        if "esmfold2" not in selected:
-            parser.error("--backend python requires --model esmfold2 or --refine-model esmfold2")
-        if args.devices is not None and args.device not in ("cuda", "cuda:0"):
-            parser.error("--devices runs each ESMFold2 replica on its local cuda:0")
-        if args.lm_dropout > 1:
-            parser.error("--lm-dropout must be between 0 and 1")
-    return args
-
-
-def add_seed_argument(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--seed", action="extend", nargs="+", type=seed_value, metavar="N",
-                        help="One or more random seeds per model (repeatable). Default: each model's configured seed")
-
-
-def positive_int(value: str) -> int:
-    number = int(value)
-    if number < 1:
-        raise argparse.ArgumentTypeError("expected a positive integer")
-    return number
-
-
-def add_score_workers(parser):
-    parser.add_argument("--score-workers", type=positive_int, default=config.SCORE_WORKERS, metavar="N",
-                        help="Maximum concurrent scoring processes (default: %(default)s)")
-
-
-def add_seed_batch_size(parser):
-    parser.add_argument("--seed-batch-size", type=positive_int, default=config.SEED_BATCH_SIZE, metavar="N",
-                        help="Maximum seeds per supported CUDA call, 1 disables grouping (default: %(default)s)")
-
-
-def add_trim_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--trim-disorder", action="store_true",
-                        help="Use DISOPRED3 and the cached MSAs to trim disordered termini before inference")
-    parser.add_argument("--disopred-dir", type=Path, help="DISOPRED installation used with --trim-disorder")
 
 
 def trim_options(args: argparse.Namespace, *, use_local_msa=False) -> list[str] | None:
@@ -307,7 +238,7 @@ def run_inference(root: Path, args: list[str], trim: list[str] | None, skip_reas
 
 
 def run_individual_stage(stage: str, args: list[str], trim: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog=f"main.py {stage}", add_help=False, allow_abbrev=False)
+    parser = argparse.ArgumentParser(prog=f"structppi {stage}", add_help=False, allow_abbrev=False)
     parser.add_argument("--result-dir", type=Path, required=True)
     options, forwarded = parser.parse_known_args(args)
     try:
@@ -325,49 +256,31 @@ def run_individual_stage(stage: str, args: list[str], trim: list[str] | None = N
 
 def main(argv=None) -> int:
     if __package__:
-        from . import esmfold2_runner, simplefold2_runner
         from .calc_ipsae import ScorePool
         from .infer_cuda import check_sharded_backends
         from .utils import protein_records
     else:
-        import esmfold2_runner
-        import simplefold2_runner
         from calc_ipsae import ScorePool
         from infer_cuda import check_sharded_backends
         from utils import protein_records
 
-    parser = argparse.ArgumentParser(prog="main.py run", description=__doc__)
-    parser.add_argument("-q", "--query", type=Path, required=True)
-    parser.add_argument("-t", "--target", type=Path, required=True)
-    parser.add_argument("-o", "--output", "--result-dir", dest="result_dir", type=Path)
-    parser.add_argument("--dry-run", action="store_true", help="Count input records, unique sequences, candidate pairs and prediction jobs")
-    config.add_model_argument(parser, required=True)
-    add_backend_arguments(parser)
-    parser.add_argument("--no-msa", action="store_true", help="Run inference with sequences only")
-    add_seed_argument(parser)
-    add_seed_batch_size(parser)
-    parser.add_argument("--batch-size", type=positive_int, default=config.BENCH_BATCH_SIZE)
-    add_gpu_arguments(parser)
-    add_score_workers(parser)
-    add_trim_arguments(parser)
-    parser.add_argument("--cuda-dir", type=Path, help="Directory with the built colabfold-cuda executables")
-    parser.add_argument("--weights-dir", type=Path, help="Override the colabfold-cuda weights cache")
-    parser.add_argument("--msa-offline", action="store_true", help="Use cached alignments only, never submit missing sequences")
-    parser.add_argument("--msa-dir", type=Path, help="Read existing alignments from this shared MSA directory")
-    parser.add_argument("--msa-server", help="Use only this MSA server (default: ColabFold, then DeepFold plmMSA)")
-    parser.add_argument("--msa-cpu", type=int, default=config.MSA_WORKERS, help="Concurrent MSA jobs (default: %(default)s)")
-    parser.add_argument("--msa-timeout", type=int, default=config.MSA_TIMEOUT, help="MSA timeout per sequence per server in seconds (default: %(default)s)")
-    parser.add_argument("--pae-cutoff", type=nonnegative_float, default=config.SCORE_PAE_CUTOFF, help="ipSAE PAE cutoff (default: %(default)s)")
-    parser.add_argument("--dist-cutoff", type=nonnegative_float, default=config.SCORE_DISTANCE_CUTOFF, help="ipSAE distance cutoff (default: %(default)s)")
-    args = parse_model_arguments(parser, argv)
+    parser = argparse.ArgumentParser(prog="structppi run", description="预测单对或批量复合物并计算界面评分")
+    cli.add_pair_inputs(parser)
+    cli.add_result_dir(parser, required=False)
+    cli.add_models(parser, required=True)
+    cli.add_seeds(parser)
+    parser.add_argument("--dry-run", action="store_true", help="只统计序列、配对和预测任务数")
+    cli.add_msa_options(parser)
+    cli.add_crop_options(parser.add_argument_group("末端裁剪"))
+    cli.add_execution(parser)
+    cli.add_scoring(parser)
+    args = cli.parse_prediction_args(parser, argv)
     if args.no_msa and args.msa_server:
         parser.error("--no-msa conflicts with --msa-server")
     if args.no_msa:
         args.msa_offline = True
     if args.result_dir is None and not args.dry_run:
         parser.error("--result-dir is required to run the workflow")
-    if args.msa_cpu < 1 or args.msa_timeout < 1:
-        parser.error("--msa-cpu and --msa-timeout must be positive")
 
     try:
         query, target = (args.query.expanduser().resolve(), args.target.expanduser().resolve())
@@ -410,26 +323,8 @@ def main(argv=None) -> int:
                 msa.append("--msa-offline")
             if args.msa_server is not None:
                 msa.extend(["--msa-server", args.msa_server])
-            infer = [*inputs, "--report-partial", "--seed-batch-size", str(args.seed_batch_size)]
-            if args.no_msa:
-                infer.append("--no-msa")
-            if any(job.model == config.SIMPLEFOLD2 for job in jobs):
-                infer.extend(simplefold2_runner.forwarded_options(args))
-            infer.extend(esmfold2_runner.forwarded_options(args))
-            if args.devices is not None:
-                infer.extend(["--devices", args.devices, "--gpus-per-fold", str(args.gpus_per_fold)])
-            if args.gpu_profile:
-                infer.extend(["--gpu-profile", str(args.gpu_profile.expanduser().resolve())])
+            infer = [*inputs, "--report-partial", *cli.inference_options(args)]
             trim = trim_options(args, use_local_msa=True)
-            if trim is not None:
-                infer.append("--trim-disorder")
-            for model in args.model:
-                infer.extend(["--model", model])
-            if args.seed is not None:
-                infer.extend(["--seed", *map(str, args.seed)])
-            for flag, path in (("--cuda-dir", args.cuda_dir), ("--weights-dir", args.weights_dir)):
-                if path is not None:
-                    infer.extend([flag, str(path.expanduser().resolve())])
             score = ["--pae-cutoff", str(args.pae_cutoff), "--dist-cutoff", str(args.dist_cutoff),
                      "--score-workers", str(args.score_workers)]
 

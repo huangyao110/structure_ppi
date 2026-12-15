@@ -4,7 +4,7 @@ import json
 import math
 import os
 import re
-import shutil
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -13,41 +13,48 @@ from threading import BoundedSemaphore, Lock
 from zipfile import BadZipFile
 
 if __package__:
-    from . import config
+    from . import config, environment, sf2_native
     from .gpu_schedule import gpu_run
     from .prediction_io import file_identity, publish_prediction, write_token_prediction
     from .utils import chain_label, file_sha256
-    from .workflow import positive_int
 else:
     import config
+    import environment
+    import sf2_native
     from gpu_schedule import gpu_run
     from prediction_io import file_identity, publish_prediction, write_token_prediction
     from utils import chain_label, file_sha256
-    from workflow import positive_int
 
 
 BACKEND = Path(__file__).with_name("simplefold2_backend.py")
+PLM_SOURCES = {"SIMPLEFOLD2_ESMC": "--esmc", "SIMPLEFOLD2_E1": "--e1"}
 
 
-def add_predictor_arguments(parser):
-    parser.add_argument("--sf-model", default=config.MODELS[config.SIMPLEFOLD2].checkpoint, help="Apple checkpoint name or absolute model directory")
-    parser.add_argument("--simplefold2-python", default=os.environ.get("SIMPLEFOLD2_PYTHON", sys.executable),
-                        help="Python from the environment where Apple SimpleFold2 is installed")
-    parser.add_argument("--sampler", choices=("reference", "cuda-graph"), default="cuda-graph")
-    parser.add_argument("--sf-workers", "--screen-workers", dest="screen_workers", type=positive_int, help="Maximum concurrent SimpleFold2 replicas")
-    parser.add_argument("--offload-plm", action="store_true", help="Trade throughput for lower peak GPU memory")
-    parser.add_argument("--cache-dir", type=Path, help="Apple SimpleFold2 weights cache")
+def plm_sources():
+    return {name: str(Path(value).expanduser().resolve())
+            for name in PLM_SOURCES if (value := os.getenv(name))}
 
 
 def predictor_python(args):
     if args.devices is not None and args.device not in ("cuda", "cuda:0"):
         raise ValueError("--devices runs each SimpleFold2 replica on its local cuda:0")
-    if args.sampler == "cuda-graph" and not re.fullmatch(r"cuda(?::[0-9]+)?", args.device):
-        raise ValueError("--sampler cuda-graph requires --device cuda or cuda:N")
-    interpreter = shutil.which(os.path.expanduser(args.simplefold2_python))
+    if args.sampler != "reference" and not re.fullmatch(r"cuda(?::[0-9]+)?", args.device):
+        raise ValueError("SimpleFold2 requires --device cuda or cuda:N")
+    args.cache_dir = args.cache_dir or getattr(args, "weights_dir", None)
+    interpreter = environment.simplefold2_python(args, {}, prepare=True)
     if not interpreter:
         raise ValueError(f"Cannot execute SimpleFold2 Python: {args.simplefold2_python}")
-    return interpreter
+    if args.sampler in ("native", "auto"):
+        args.offload_plm = True
+        try:
+            args.sf_library = sf2_native.build(environment.environment_dir(), sf2_native.compiler())
+            args.sampler = "native"
+        except (OSError, RuntimeError) as exc:
+            if args.sampler == "native":
+                raise
+            print(f"SimpleFold2: {exc}. Using CUDA Graphs.", file=sys.stderr, flush=True)
+            args.sampler = "cuda-graph"
+    return str(interpreter)
 
 
 def predictor_settings(args, interpreter, *, include_weights=True):
@@ -57,6 +64,12 @@ def predictor_settings(args, interpreter, *, include_weights=True):
                     cache=str(cache.expanduser().resolve()), device_type=args.device.split(":")[0],
                     interpreter=file_identity(Path(interpreter)),
                     backend=file_sha256(BACKEND))
+    if args.sampler == "native":
+        settings["cuda_source"] = sf2_native.fingerprint()
+        settings["batch_source"] = file_sha256(BACKEND.with_name("sf2_batch.py"))
+    if not args.simplefold2_python:
+        settings["runtime"] = config.SF2_REVISION
+    settings.update(plm_sources())
     if checkpoint.is_dir():
         suffixes = (".yaml", ".json", ".safetensors") if include_weights else (".yaml", ".json")
         settings["checkpoint"] = [file_identity(p) for p in sorted(checkpoint.iterdir())
@@ -108,21 +121,16 @@ def offload_replica_limit(checkpoints):
     return max(1, available // budget)
 
 
-def forwarded_options(args):
-    options = ["--simplefold2-python", args.simplefold2_python, "--sf-model", args.sf_model,
-               "--sampler", args.sampler, "--device", args.device]
-    if args.offload_plm:
-        options.append("--offload-plm")
-    if args.cache_dir:
-        options.extend(["--cache-dir", str(args.cache_dir.expanduser().resolve())])
-    if args.screen_workers:
-        options.extend(["--sf-workers", str(args.screen_workers)])
-    return options
+def _worker(interpreter, args):
+    # Ignore inherited Python search paths in managed environments. Keep the
+    # script directory importable so the sibling native bridge can be loaded.
+    flags = [] if args.simplefold2_python else ["-EsB"]
+    return [interpreter, *flags, str(BACKEND)]
 
 
 def prepare_checkpoints(interpreter, args, output):
     manifest = output / "checkpoints.json"
-    command = [interpreter, str(BACKEND), "prepare", args.sf_model,
+    command = [*_worker(interpreter, args), "prepare", args.sf_model,
                str(args.cache_dir.expanduser().resolve()) if args.cache_dir else "", str(manifest)]
     result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     if result.returncode:
@@ -130,7 +138,7 @@ def prepare_checkpoints(interpreter, args, output):
     return json.loads(manifest.read_text(encoding="utf-8"))
 
 
-def predict(output, records, interpreter, args, checkpoints, devices, cancelled, *, seeds, msa_mode, write_pae, log):
+def write_queries(output, records):
     inputs = output / "queries.json"
     queries = {}
     for name, (sequences, paths) in records.items():
@@ -139,22 +147,55 @@ def predict(output, records, interpreter, args, checkpoints, devices, cancelled,
                   for i, (seq, path) in enumerate(zip(sequences, paths or [None] * len(sequences), strict=True))]
         queries[name] = {"chains": chains}
     inputs.write_text(json.dumps({"queries": queries}, indent=2) + "\n", encoding="utf-8")
-    command = [interpreter, str(BACKEND), args.sampler, "predict", "--input", str(inputs),
-               "--out", str(output), "--model", checkpoints[0], "--backend", "torch",
-               "--device", args.device, "--msa-mode", msa_mode,
-               "--seeds", ",".join(map(str, seeds)), "--confidence", "--quiet"]
+    return inputs
+
+
+def prediction_command(interpreter, args, inputs, checkpoints, seeds, msa_mode, write_pae):
+    model, confidence = checkpoints
+    library = [str(args.sf_library)] if args.sampler == "native" else []
+    command = [
+        *_worker(interpreter, args), args.sampler, *library, "predict",
+        "--input", str(inputs), "--out", str(inputs.parent),
+        "--model", model, "--backend", "torch", "--device", args.device,
+        "--msa-mode", msa_mode, "--seeds", ",".join(map(str, seeds)),
+        "--confidence", "--quiet",
+    ]
     if write_pae:
         command.append("--write-pae")
-    if checkpoints[1]:
-        command.extend(["--confidence-model", checkpoints[1]])
+    if confidence:
+        command.extend(["--confidence-model", confidence])
     if args.offload_plm:
         command.append("--offload-plm")
+    for name, path in plm_sources().items():
+        command.extend([PLM_SOURCES[name], path])
     if args.cache_dir:
         command.extend(["--cache-dir", str(args.cache_dir.expanduser().resolve())])
-    print(json.dumps(command), file=log, flush=True)
+    return command
+
+
+def log_timings(output, args, log):
+    """Keep the per-query timings after a temporary worker directory is removed."""
+    metadata = output / "run_metadata.json"
+    if not metadata.is_file():
+        return
+    try:
+        report = json.loads(metadata.read_text(encoding="utf-8"))
+        for name, query in report["queries"].items():
+            if "timings" in query:
+                row = dict(query=name, checkpoint=args.sf_model, sampler=args.sampler, timings=query["timings"])
+                print(json.dumps(row), file=log, flush=True)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        print(f"SimpleFold2 timing metadata unavailable: {exc}", file=log, flush=True)
+
+
+def predict(output, records, interpreter, args, checkpoints, devices, cancelled, *, seeds, msa_mode, write_pae, log):
+    inputs = write_queries(output, records)
+    command = prediction_command(interpreter, args, inputs, checkpoints, seeds, msa_mode, write_pae)
+    print(shlex.join(command), file=log, flush=True)
     result = gpu_run(command, devices, cancelled, stdout=log, stderr=subprocess.STDOUT if log else None)
     if result.returncode in (-2, 130):
         raise KeyboardInterrupt
+    log_timings(output, args, log)
     return result.returncode
 
 

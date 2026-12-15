@@ -11,6 +11,7 @@ requires-python = ">=3.11"
 dependencies = [
     "biopython", "numpy", "pandas", "tqdm", "matplotlib", "seaborn",
     "localfold==0.1.4",
+    "uv>=0.8", "gemmi>=0.7,<0.8",
 ]
 
 [project.optional-dependencies]
@@ -32,9 +33,14 @@ include = [
     "/scripts/pair_inputs.py",
     "/scripts/__init__.py",
     "/scripts/config.py",
+    "/scripts/cli_options.py",
     "/scripts/gpu_schedule.py",
     "/scripts/gpu_profile.py",
     "/scripts/environment.py",
+    "/scripts/managed_tools.py",
+    "/scripts/sf2_native.py",
+    "/scripts/sf2_batch.py",
+    "/scripts/native/*",
     "/scripts/msa.py",
     "/scripts/msa_cache.py",
     "/scripts/msa_client.py",

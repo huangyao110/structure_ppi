@@ -6,7 +6,7 @@ from pathlib import Path
 from statistics import median
 
 if __package__:
-    from . import config
+    from . import cli_options as cli, config
     from .bench_batch import run_predictions
     from .calc_ipsae import SCORE_COLUMNS, ipsae_path, score_sample
     from .case_pipeline import prepare_msa, run_cases
@@ -16,8 +16,9 @@ if __package__:
     from .run_report import predictions, write_table
     from .pair_inputs import COLUMNS, sequence_pairs
     from .utils import file_sha256
-    from .workflow import managed_path, nonnegative_float, pair_identity, result_directory
+    from .workflow import managed_path, pair_identity, result_directory
 else:
+    import cli_options as cli
     import config
     from bench_batch import run_predictions
     from calc_ipsae import SCORE_COLUMNS, ipsae_path, score_sample
@@ -28,13 +29,13 @@ else:
     from run_report import predictions, write_table
     from pair_inputs import COLUMNS, sequence_pairs
     from utils import file_sha256
-    from workflow import managed_path, nonnegative_float, pair_identity, result_directory
+    from workflow import managed_path, pair_identity, result_directory
 
 
 TABLE_SUFFIXES = (".tsv", ".csv", ".txt")
 COMMON = ("iptm", "ptm", "mean_plddt", *SCORE_COLUMNS.values())
 EXTRA = tuple(dict.fromkeys(field for spec in config.MODELS.values() for field in spec.score_fields))
-TASK_FIELDS = ("pair", "model", "seed", "status", "stage", "inference", "prediction", "log", "reason",
+TASK_FIELDS = ("pair", "model", "seed", "checkpoint", "status", "stage", "inference", "prediction", "log", "reason",
                "pae_cutoff", "dist_cutoff", *COMMON, *EXTRA)
 ERRORS = (OSError, ValueError, TypeError, KeyError, RuntimeError)
 
@@ -42,11 +43,7 @@ ERRORS = (OSError, ValueError, TypeError, KeyError, RuntimeError)
 def add_arguments(parser):
     group = parser.add_argument_group("带标签的蛋白对表格")
     group.add_argument("--fasta", "--fasta-dir", type=Path, help="用 FASTA 文件或目录将前两列的蛋白 ID 映射到序列")
-    group.add_argument("--crop", "--trim-disorder", dest="trim_disorder", action="store_true",
-                       help="用已有 MSA 或 --msa 检索到的比对运行 DISOPRED3 末端裁剪")
-    group.add_argument("--disopred-dir", type=Path, help="DISOPRED 安装目录")
-    group.add_argument("--pae-cutoff", type=nonnegative_float, default=config.SCORE_PAE_CUTOFF)
-    group.add_argument("--dist-cutoff", type=nonnegative_float, default=config.SCORE_DISTANCE_CUTOFF)
+    cli.add_crop_options(group)
 
 
 def read_pairs(path, fasta=None):
@@ -114,7 +111,8 @@ def execute(root, output, records, pairs, jobs, models, args):
     record_plan(root, [("query", q) for q, _ in pairs.values()], [("target", t) for _, t in pairs.values()],
                 dict(mode="labelled", msa=args.use_msa, trim=args.trim_disorder))
     refs = {path: Pair(seqs, Path("pairs") / path, pair_identity(seqs)) for path, seqs in pairs.items()}
-    tasks = {path: [dict(pair=path.name, model=job.model, seed=job.seed, status="pending", stage="msa", log="",
+    tasks = {path: [dict(pair=path.name, model=job.model, seed=job.seed, checkpoint=config.checkpoint_name(job.model, args),
+                         status="pending", stage="msa", log="",
                          pae_cutoff=args.pae_cutoff, dist_cutoff=args.dist_cutoff) for job in jobs] for path in refs}
     scorer_digest = file_sha256(ipsae_path)
     prepare = prepare_msa if args.use_msa or args.trim_disorder else None
