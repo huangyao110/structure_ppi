@@ -103,7 +103,11 @@ def result_directory(path: Path):
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise RuntimeError(f"Another workflow is using {root}") from exc
-        yield root
+        try:
+            yield root
+        finally:
+            # A concurrent fork can temporarily keep a duplicate open until exec.
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
     finally:
         os.close(descriptor)
 

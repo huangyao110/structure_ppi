@@ -15,6 +15,23 @@ from test_infer_cuda import make_runner, read_table, run_cli
 from test_inference_performance import calls, group_backend, pair_args
 
 
+def test_case_lock_released_while_another_lane_holds_a_duplicate_fd(tmp_path, monkeypatch):
+    from scripts.workflow import result_directory
+
+    # A concurrent subprocess can inherit the open file description until exec.
+    inherited = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "open", lambda path, flags: os.dup(inherited))
+            with result_directory(tmp_path):
+                pass
+        with result_directory(tmp_path):
+            with pytest.raises(RuntimeError, match="Another workflow"), result_directory(tmp_path):
+                pass
+    finally:
+        os.close(inherited)
+
+
 def test_visible_groups_stay_inside_allocation(monkeypatch):
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-abcd,5,2,-1,7")
     monkeypatch.setattr(gpu_schedule, "cuda_device_count", lambda: 3)
