@@ -6,6 +6,7 @@ model once to produce ``lm_hidden_states`` ``[1, L, 81, D]``, and writes a
 """
 import argparse
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -87,7 +88,9 @@ def run_embed(
 
             api = import_esm()
             logger.info("Loading ESMFold2 on CPU from %s", model_path)
-            model = api["ESMFold2Model"].from_pretrained(model_path, load_esmc=False).eval()
+            revision = config.ESM_PYTHON_REVISIONS.get(model_path)
+            options = {"revision": revision} if revision else {}
+            model = api["ESMFold2Model"].from_pretrained(model_path, load_esmc=False, **options).eval()
             esmc_src = esmc_path or model.config.esmc_id
             logger.info("Loading ESMC (%s) precision=%s", esmc_src, esmc_precision)
             model.load_esmc(esmc_src, precision=esmc_precision)
@@ -177,7 +180,11 @@ def main() -> int:
     parser.add_argument("--esmc-precision", default=config.ESMFOLD2_PRECISION)
     parser.add_argument("--max-msa-sequences", type=int, default=config.ESMFOLD2_MAX_MSA_SEQUENCES)
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument("--weights-dir", type=Path, help=config.WEIGHTS_HELP)
     args = parser.parse_args()
+    weights = config.weights_dir(args.weights_dir)
+    os.environ.update(config.hub_environment(weights))
+    args.model, args.esmc, args.ccd = config.esm_sources(weights, args.model, args.esmc, args.ccd)
 
     logging.basicConfig(
         level=logging.INFO,

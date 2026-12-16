@@ -12,9 +12,10 @@ if __package__:
     from .bench_batch import run_predictions
     from .case_pipeline import run_cases
     from .gpu_schedule import device_groups
-    from .msa_cache import find_cached_alignments
+    from .msa import ensure_alignments
     from .infer_cuda import check_sharded_backends
     from .pair_batch import Pair, export_pair, pair_plan, record_plan, run_pairs
+    from .progress import InferenceProgress
     from .run_report import predictions, write_table
     from .utils import file_sha256, protein_records, sha256_str, write_json
     from .workflow import managed_path, pair_identity, result_directory
@@ -26,27 +27,33 @@ else:
     from bench_batch import run_predictions
     from case_pipeline import run_cases
     from gpu_schedule import device_groups
-    from msa_cache import find_cached_alignments
+    from msa import ensure_alignments
     from infer_cuda import check_sharded_backends
     from pair_batch import Pair, export_pair, pair_plan, record_plan, run_pairs
+    from progress import InferenceProgress
     from run_report import predictions, write_table
     from utils import file_sha256, protein_records, sha256_str, write_json
     from workflow import managed_path, pair_identity, result_directory
 
 
-def run_selected(root, selected, pairs, args):
+def run_selected(root, selected, pairs, args, alignments):
     shortlist = {row["pair"]: pairs[row["pair"]] for row in selected}
     if not args.refine_model:
         for name, pair in shortlist.items():
             export_pair(root, Path("selected") / name, pair)
         return 0
     jobs = list(predictions(args.refine_model, args.refine_seed))
-    return run_pairs(root, shortlist, jobs, args, selected=True)
+    options = copy(args)
+    options.no_msa = args.no_msa or not any(config.MODELS[job.model].supports_msa for job in jobs)
+    # A sequence-only first pass leaves MSA preparation to the shortlisted pairs.
+    prepared = None if options.no_msa else (alignments or None)
+    return run_pairs(root, shortlist, jobs, options, selected=True, prepared_alignments=prepared)
 
 
 def rank_predictions(root, pairs, alignments, args):
     """Read ipTM directly from validated predictions, without starting the interface scorer."""
     options = copy(args)
+    options.no_msa = args.no_msa or not config.MODELS[args.model].supports_msa
     options.gpus_per_fold = 1
     options.device_groups = device_groups(options, [args.model])
     jobs = list(predictions([args.model], [args.seed]))
@@ -56,12 +63,7 @@ def rank_predictions(root, pairs, alignments, args):
         sequences = tuple(seq for _, seq in pair)
         row = dict(status="pending", stage="infer")
         tasks[path] = [row]
-        paths = []
-        if args.msa_dir and not args.no_msa:
-            if not all(seq in alignments for seq in sequences):
-                row.update(status="failed", stage="msa", reason="Incomplete cached alignments for this pair")
-                continue
-            paths = [alignments[seq] for seq in sequences]
+        paths = [] if options.no_msa else [alignments[seq] for seq in sequences]
         refs[path] = Pair(sequences, Path("ranking") / name, pair_identity(sequences), a3ms=paths)
 
     def fail(entries, stage, reason):
@@ -94,8 +96,34 @@ def rank_predictions(root, pairs, alignments, args):
     return scored, failed, fresh, True
 
 
-def screen(root, pairs, aliases, alignments, interpreter, args):
-    started = time.monotonic()
+def prepare_screen_msa(root, queries, targets, settings, compatible, args):
+    """Validate the plan before any submission. Pin the actual A3Ms before ranking."""
+    if args.no_msa or not config.MODELS[args.model].supports_msa:
+        return {}
+    sequences = {seq: sha256_str(seq) for _, seq in queries + targets}
+
+    def same_request(previous, current):
+        recorded = previous.get("alignments")
+        if not isinstance(recorded, dict) or recorded.keys() != set(sequences.values()):
+            return False
+        # The ordered inputs and model settings must already match. The caller
+        # checks the file digests again after missing alignments are restored.
+        expected = dict(current, alignments=recorded)
+        return previous == expected or (compatible and compatible(previous, expected))
+
+    record_plan(root, queries, targets, settings, compatible=same_request, check_only=True)
+    records = [(digest, seq) for seq, digest in sequences.items()]
+    with InferenceProgress(len(records), "MSA") as progress:
+        def ready(paths):
+            for path in paths:
+                progress.finish(path)
+
+        return ensure_alignments(records, managed_path(root, config.RESULT_DIRS["msa"]),
+                                 args.msa_cpu, args.msa_timeout, msa_dir=args.msa_dir,
+                                 msa_server=args.msa_server, offline=args.msa_offline, on_ready=ready)
+
+
+def screen(root, pairs, aliases, alignments, interpreter, args, *, started):
     write_json(managed_path(root, "screen_metrics.json"), dict(complete=False, screen_complete=False))
     if args.model == config.SIMPLEFOLD2:
         scored, failed, missing, complete = simplefold2_screen.rank(root, pairs, alignments, interpreter, args)
@@ -135,7 +163,7 @@ def screen(root, pairs, aliases, alignments, interpreter, args):
     try:
         if not metrics["screen_complete"]:
             raise RuntimeError(f"Incomplete {args.model} results. See {report} and retry in the same directory.")
-        code = run_selected(root, selected, pairs, args)
+        code = run_selected(root, selected, pairs, args, alignments)
         return code
     finally:
         wall = time.monotonic() - started
@@ -173,8 +201,6 @@ def main(argv=None):
         parser.error("--refine-seed requires --refine-model")
     if args.gpu_profile and not args.refine_model and args.model == config.SIMPLEFOLD2:
         parser.error("--gpu-profile requires the standard prediction queue")
-    if args.no_msa and args.msa_server:
-        parser.error("--no-msa conflicts with --msa-server")
     try:
         refiners = config.selected_models(args.refine_model or [])
         args.device_groups = device_groups(args, refiners)
@@ -182,20 +208,19 @@ def main(argv=None):
             check_sharded_backends(refiners, args.cuda_dir)
         queries = protein_records(args.query.expanduser())
         targets = protein_records(args.target.expanduser())
-        alignments = {}
-        if args.msa_dir and not args.no_msa:
-            msa_dir = args.msa_dir.expanduser()
-            if not msa_dir.is_dir():
-                raise ValueError(f"MSA directory does not exist: {msa_dir}")
-            alignments = find_cached_alignments(msa_dir, (sequence for _, sequence in queries + targets))
         interpreter = sf.predictor_python(args) if args.model == config.SIMPLEFOLD2 else None
         settings = sf.predictor_settings(args, interpreter) if interpreter else dict(model=args.model)
-        settings.update(mode="screen", seed=args.seed, top_k=args.top_k,
-                        alignments={sha256_str(seq): file_sha256(path) for seq, path in alignments.items()})
+        if args.sf_steps is not None and not interpreter:
+            settings["refine_sf_steps"] = args.sf_steps
+        settings.update(mode="screen", seed=args.seed, top_k=args.top_k)
+        compatible = sf.compatible_settings if interpreter else None
         with result_directory(args.result_dir) as root:
-            record_plan(root, queries, targets, settings)
+            started = time.monotonic()
+            alignments = prepare_screen_msa(root, queries, targets, settings, compatible, args)
+            settings["alignments"] = {sha256_str(seq): file_sha256(path) for seq, path in alignments.items()}
+            record_plan(root, queries, targets, settings, compatible=compatible)
             pairs, aliases = pair_plan(root, queries, targets)
-            return screen(root, pairs, aliases, alignments, interpreter, args)
+            return screen(root, pairs, aliases, alignments, interpreter, args, started=started)
     except (OSError, RuntimeError, ValueError) as exc:
         parser.exit(1, f"screen: {exc}\n")
 

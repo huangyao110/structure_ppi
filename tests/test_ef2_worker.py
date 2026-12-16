@@ -15,7 +15,7 @@ from scripts.bench_batch import BatchCache, run_predictions
 from scripts.ef2_worker import FP8_ERROR, FP8_FALLBACK, Ef2Worker
 from scripts.run_report import predictions
 from scripts.workflow import result_directory
-from test_infer_cuda import make_inputs, make_runner, read_table, run_cli
+from test_infer_cuda import make_inputs, make_runner, read_table, run_cli, serve_msa
 
 
 # Both the source checkout's two symlinks and the wheel's cf-fetch select the
@@ -25,17 +25,20 @@ from pathlib import Path
 import sys
 if Path(sys.argv[0]).name == "ef2-featurise":
     flags = dict(x.split("=", 1) for x in sys.argv[2:])
+    checkpoint = Path(flags["--fold-bundle"]).name
     if "--a3m" in flags:
+        assert not checkpoint.endswith("-fast")
         assert all(Path(p).is_file() for p in flags["--a3m"].split(","))
     folder = Path(sys.argv[1])
     folder.mkdir()
     (folder / "sequence").write_text(flags["--sequence"])
 else:
-    assert sys.argv[-1] == "ef2"
+    checkpoint = sys.argv[-1]
+    assert checkpoint in ("ef2", "ef2-fast", "ef2.1", "ef2.1-fast")
     weights = Path(sys.argv[1].split("=", 1)[1])
-    for name in ("fold", "esmc"):
+    for name in (checkpoint, "esmc"):
         (weights / name).mkdir(parents=True, exist_ok=True)
-        print("ef2:", weights / name)
+        print(checkpoint + ":", weights / name)
 '''
 
 SERVER = r'''
@@ -46,6 +49,9 @@ if "--help" in sys.argv:
     print("--batch=<file> --seed=N")
     sys.exit(0)
 assert sys.argv[1] == "-"
+bundle = next(a.split("=", 1)[1] for a in sys.argv if a.startswith("--fold-bundle="))
+with (home / "checkpoints").open("a") as log:
+    print(Path(bundle).name, file=log)
 no_fp8 = "--no-fp8" in sys.argv
 jobs = Path(next(a.split("=", 1)[1] for a in sys.argv if a.startswith("--serve=")))
 deadline = time.monotonic() + 20
@@ -116,11 +122,72 @@ def requests(root):
     return [json.loads(line) for line in (root / "requests").read_text().splitlines()]
 
 
+def test_variant_switches_resident_weights_and_preserves_seed_reuse(tmp_path):
+    install(tmp_path, wheel=True)
+    (tmp_path / "pairs.tsv").write_text("G G 1\n")
+    (tmp_path / "cache").mkdir()
+    (tmp_path / "cache/0.a3m").write_text(">query\nG\n>hit\nA\n")
+    models = {"esmfold2": "ef2", "esmfold2.1": "ef2.1",
+              "esmfold2-fast": "ef2-fast", "esmfold2.1-fast": "ef2.1-fast"}
+    args = ("bench", "pairs", "-i", "pairs.tsv", "-o", "out", "--seed", "2", "3",
+            "--model", *models.values(), "ESMFold2.1", "--cuda-dir", ".", "--weights-dir", "weights",
+            "--msa-dir", "cache", "--msa-offline")
+    for state in ("resident", "reused"):
+        run = run_cli(tmp_path, *args)
+        assert run.returncode == 0, run.stdout + run.stderr
+        rows = read_table(tmp_path / "out/bench_tasks.tsv")
+        assert len(rows) == 8 and all(r["inference"] == state and r["status"] == "ok" for r in rows)
+        assert (tmp_path / "checkpoints").read_text().splitlines() == list(models.values())
+        for row in rows:
+            meta = json.loads((tmp_path / "out" / row["prediction"]).with_name("prediction.json").read_text())
+            assert meta["checkpoint"] == row["checkpoint"] == models[row["model"]]
+            assert len(meta["alignments"]) == (0 if row["model"].endswith("-fast") else 2)
+    calls = requests(tmp_path)
+    assert len(calls) == 8 and len({c[0] for c in calls}) == 4
+
+
+def test_fast_only_skips_msa_and_rejects_explicit_msa(tmp_path):
+    install(tmp_path)
+    make_inputs(tmp_path)
+    args = ("-q", "query.fa", "-t", "target.fa", "--model", "esmfold2.1-fast", "ef2-fast",
+            "--cuda-dir", ".", "--weights-dir", "weights")
+    with serve_msa() as server:
+        for cmd in ("run", "infer"):
+            flags = ("--msa-server", server.url) if cmd == "run" else ()
+            run = run_cli(tmp_path, cmd, *args, "-o", cmd, *flags)
+            assert run.returncode == 0, run.stdout + run.stderr
+            assert not (tmp_path / cmd / "msa").exists()
+            assert len(list((tmp_path / cmd).rglob("prediction.json"))) == 2
+        assert not server.requests
+    invalid = run_cli(tmp_path, "run", *args, "-o", "invalid", "--msa")
+    assert invalid.returncode == 2 and "sequence only" in invalid.stderr
+
+
+def test_fast_screen_requests_msa_only_for_shortlisted_sequences(tmp_path):
+    install(tmp_path)
+    (tmp_path / "q.fa").write_text(">q\nG\n")
+    (tmp_path / "t.fa").write_text(">first\nG\n>second\nGG\n")
+    with serve_msa() as server:
+        args = ("screen", "-q", "q.fa", "-t", "t.fa", "-o", "out", "--top-k", "1",
+                "--model", "esmfold2.1-fast", "--refine-model", "esmfold2.1", "ef2-fast",
+                "--cuda-dir", ".", "--weights-dir", "weights", "--msa-server", server.url)
+        run = run_cli(tmp_path, *args)
+        assert run.returncode == 0, run.stdout + run.stderr
+        root = tmp_path / "out"
+        ranked = list((root / "ranking").rglob("prediction.json"))
+        assert len(ranked) == 2 and all(json.loads(f.read_text())["alignments"] == [] for f in ranked)
+        refined = [json.loads(f.read_text()) for f in (root / "selected").rglob("prediction.json")]
+        assert {r["model"]: len(r["alignments"]) for r in refined} == {"esmfold2.1": 2, "esmfold2-fast": 0}
+        assert run_cli(tmp_path, *args, "--msa-offline").returncode == 0
+        assert server.submitted == ["G"]
+        assert len(requests(tmp_path)) == 4
+
+
 @pytest.mark.parametrize("wheel", [True, False])
 def test_one_server_across_batches_and_selective_fp8_retry(tmp_path, wheel):
     install(tmp_path, wheel=wheel)
     (tmp_path / "pairs.tsv").write_text("GGG GG 1\nG G 1\nGG GG 1\nG GG 0\n")
-    args = ("bench", "pairs", "-i", "pairs.tsv", "-o", "out", "--model", "esmfold2",
+    args = ("bench", "pairs", "--no-msa", "-i", "pairs.tsv", "-o", "out", "--model", "esmfold2",
             "--cuda-dir", ".", "--weights-dir", "weights", "--batch-size", "1")
     result = run_cli(tmp_path, *args)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -146,7 +213,7 @@ def test_warm_sharding_failure_retries_original_precision_before_learning_limit(
     install(tmp_path)
     (tmp_path / "fits-cold").touch()
     (tmp_path / "input.tsv").write_text("G G 0\nGG GG 1\nGGG G 0\n")
-    run = run_cli(tmp_path, "bench", "pairs", "-i", "input.tsv", "-o", "out", "--model", "esmfold2",
+    run = run_cli(tmp_path, "bench", "pairs", "--no-msa", "-i", "input.tsv", "-o", "out", "--model", "esmfold2",
                   "--cuda-dir", ".", "--weights-dir", "weights")
     assert run.returncode == 0, run.stderr
     calls = requests(tmp_path)
@@ -159,7 +226,7 @@ def test_warm_sharding_failure_retries_original_precision_before_learning_limit(
 def test_real_oom_and_server_crash_do_not_change_precision_or_drop_next_case(tmp_path):
     install(tmp_path)
     (tmp_path / "pairs.tsv").write_text("A G 1\nG A 0\nG G 1\n")
-    run = run_cli(tmp_path, "bench", "pairs", "-i", "pairs.tsv", "-o", "out", "--model", "esmfold2",
+    run = run_cli(tmp_path, "bench", "pairs", "--no-msa", "-i", "pairs.tsv", "-o", "out", "--model", "esmfold2",
                   "--cuda-dir", ".", "--weights-dir", "weights")
     assert run.returncode == 1
     a, b, c = read_table(tmp_path / "out/bench_tasks.tsv")
@@ -170,7 +237,7 @@ def test_real_oom_and_server_crash_do_not_change_precision_or_drop_next_case(tmp
 
 def test_reuse_from_matches_ordered_sequences_and_rescores(tmp_path):
     install(tmp_path)
-    args = ("bench", "pairs", "--model", "esmfold2", "--cuda-dir", ".", "--weights-dir", "weights")
+    args = ("bench", "pairs", "--no-msa", "--model", "esmfold2", "--cuda-dir", ".", "--weights-dir", "weights")
     (tmp_path / "original.tsv").write_text("G G 0\nG GG 0\nGGG GG 1\n")
     (tmp_path / "new.tsv").write_text("GGG GG 0\nGG G 1\nG GG 1\nG GG 0\n")
     run = run_cli(tmp_path, *args, "-i", "original.tsv", "-o", "prior.tsv")
@@ -196,7 +263,7 @@ def test_reuse_from_matches_ordered_sequences_and_rescores(tmp_path):
 def test_reuse_from_skips_bad_outputs_without_repairing_source(tmp_path):
     install(tmp_path)
     (tmp_path / "input.tsv").write_text("G G 0\nGG G 1\nG GG 1\nA GG 1\nA A 1\n")
-    args = ("bench", "pairs", "--model", "esmfold2", "--cuda-dir", ".", "--weights-dir", "weights",
+    args = ("bench", "pairs", "--no-msa", "--model", "esmfold2", "--cuda-dir", ".", "--weights-dir", "weights",
             "-i", "input.tsv")
     assert run_cli(tmp_path, *args, "-o", "prior").returncode == 0
     cases = sorted((tmp_path / "prior/pairs").glob("*/infer/esmfold2"))
@@ -272,7 +339,7 @@ def test_queued_gpu_overlaps_publish_and_locks_release_before_scoring(tmp_path, 
             run_predictions(tmp_path, refs, rows, jobs, {"G": a3m}, args, on_ready=score, cache=cache, devices=devices)
             assert all(r["status"] == "predicted" for r in rows[path])
     finally:
-        cache.close_ef2()
+        cache.close()
     calls = requests(tmp_path)
     assert len(calls) == 4 and len({r[0] for r in calls}) == 1 and all(r[4] == "7" for r in calls)
 

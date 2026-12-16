@@ -285,10 +285,6 @@ def main(argv=None) -> int:
     cli.add_execution(parser)
     cli.add_scoring(parser)
     args = cli.parse_prediction_args(parser, argv)
-    if args.no_msa and args.msa_server:
-        parser.error("--no-msa conflicts with --msa-server")
-    if args.no_msa:
-        args.msa_offline = True
     if args.result_dir is None and not args.dry_run:
         parser.error("--result-dir is required to run the workflow")
 
@@ -315,6 +311,8 @@ def main(argv=None) -> int:
                 from pair_batch import pair_plan, run_pairs, record_plan
             with result_directory(args.result_dir) as root:
                 settings = {"mode": "run", "trim": args.trim_disorder}
+                if args.sf_steps is not None:
+                    settings["sf_steps"] = args.sf_steps
                 if args.no_msa:
                     settings["msa"] = False
                 record_plan(root, queries, targets, settings)

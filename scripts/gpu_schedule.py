@@ -10,15 +10,17 @@ from pathlib import Path
 from threading import Event
 
 if __package__:
+    from . import config
     from .gpu_profile import GPUHistory, active_sample
 else:
+    import config
     from gpu_profile import GPUHistory, active_sample
 
 
 def add_gpu_arguments(parser):
     parser.add_argument("--devices", metavar="0,1,...", help="在 CUDA_VISIBLE_DEVICES 中选择 GPU，编号从 0 开始")
     parser.add_argument("--gpus-per-fold", type=int, default=1, metavar="N",
-                        help="单次预测使用的 GPU 数，默认 1。boltz-2、mol-1 和 esmfold2 支持多卡")
+                        help="单次预测使用的 GPU 数，默认 1。boltz-2、mol-1 和 ESMFold2 系列支持多卡")
     parser.add_argument("--gpu-profile", type=Path, metavar="JSONL",
                         help="读取并追加每批任务的耗时和显存记录")
 
@@ -52,7 +54,7 @@ def visible_devices():
 
 def device_groups(args, models=()):
     width = args.gpus_per_fold
-    if width > 1 and "esmfold2" in models and getattr(args, "backend", None) == "python":
+    if width > 1 and not config.ESMFOLD2_MODELS.isdisjoint(models) and getattr(args, "backend", None) == "python":
         raise ValueError("Python ESMFold2 supports one GPU per fold. Use --devices for independent folds.")
     if width < 1:
         raise ValueError("--gpus-per-fold must be positive")
@@ -73,7 +75,7 @@ def device_groups(args, models=()):
     visible = visible_devices()
     if max(indices) >= len(visible):
         raise ValueError(f"--devices refers outside the {len(visible)} visible CUDA devices")
-    unsupported = set(models) - {"boltz-2", "mol-1", "esmfold2"}
+    unsupported = set(models) - {"boltz-2", "mol-1"} - config.ESMFOLD2_MODELS
     if width > 1 and (unsupported or not models):
         raise ValueError("--gpus-per-fold > 1 supports boltz-2, mol-1 and esmfold2")
     selected = [visible[i] for i in indices]
@@ -89,7 +91,7 @@ def gpu_run(command, group, cancelled, **kwargs):
         return subprocess.run(command, **kwargs)
     if cancelled.is_set():
         raise KeyboardInterrupt
-    env = {**os.environ, "CUDA_VISIBLE_DEVICES": ",".join(group)}
+    env = {**kwargs.pop("env", os.environ), "CUDA_VISIBLE_DEVICES": ",".join(group)}
     # A nested 'screen -> run -> infer' tree belongs to the outer worker.
     owns_group = "STRUCTPPI_GPU_PROCESS_GROUP" not in env
     env["STRUCTPPI_GPU_PROCESS_GROUP"] = "1"

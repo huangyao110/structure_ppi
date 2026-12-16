@@ -133,7 +133,7 @@ def test_check_and_doctor_can_use_an_af2_only_environment(tmp_path, monkeypatch,
     monkeypatch.setattr(environment, "gpu_information", lambda: (True, "ready", []))
     monkeypatch.setattr(environment.ctypes.util, "find_library", lambda name: "libzstd.so.1")
 
-    install = ["create", "--env-dir", str(env_dir), "--model", "af2", "--cuda-dir", str(cuda)]
+    install = ["create", "--skip-weights", "--env-dir", str(env_dir), "--model", "af2", "--cuda-dir", str(cuda)]
     assert environment.main(install) == 0
     assert "esm_python" not in environment.read_runtime(env_dir)
     assert environment.main(["doctor", "--env-dir", str(env_dir), "--quick"]) == 0
@@ -163,6 +163,49 @@ def test_saved_runtime_keeps_explicit_backend_override(tmp_path, monkeypatch):
     assert Path(selected[-1][0]) == Path(settings["esm_python"])
 
 
+def test_mini_build_is_separate_from_stock_and_reused(tmp_path, monkeypatch):
+    from scripts import config, infer_cuda
+
+    root, stock = tmp_path / "managed", tmp_path / "stock"
+    stock.mkdir()
+    (stock / "cf-af3").touch(mode=0o755)
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    for key in (config.CUDA_DIR_ENV, config.PROTENIX_DIR_ENV):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("STRUCTPPI_ENV_DIR", str(root))
+    monkeypatch.setattr(environment, "find_cuda_backend", lambda *args: stock)
+    monkeypatch.setattr(environment, "install_venv", lambda *args: Path(sys.executable))
+    monkeypatch.setattr(environment, "cuda_build_compiler", lambda *args: Path("nvcc"))
+    monkeypatch.setattr(environment, "doctor", lambda *args: 0)
+    native = environment.protenix_dir(root)
+    def help_text(command):
+        return True, "protenix_mini" if command[0].parent == native else "protenix2"
+
+    monkeypatch.setattr(environment, "probe", help_text)
+    builds = []
+
+    def build(directory, compiler):
+        builds.append(directory)
+        tools = native / "cpp" / "featurise"
+        tools.mkdir(parents=True)
+        for f in (native / "cf-af3", tools / "fetch-weights", tools / "af3-featurise"):
+            f.touch(mode=0o755)
+        return native
+
+    monkeypatch.setattr(environment, "build_protenix", build)
+    command = ["doctor", "create", "--skip-weights", "--model", "ptxm", "ptx", "boltz-2"]
+    assert environment.main(command) == 0
+    assert environment.main(command) == 0
+    assert builds == [root]
+    environment.apply_runtime("run")
+    args = SimpleNamespace(cuda_dir=None, weights_dir=None)
+    for name in ("ptx", "ptx2.0", "ptxm", "boltz-2"):
+        runner = infer_cuda.resolve_backend(config.model_name(name), args, {})
+        assert runner.binary == (stock if name == "boltz-2" else native) / "cf-af3"
+    args.cuda_dir = stock
+    assert infer_cuda.resolve_backend("protenix-v2", args, {}).binary == stock / "cf-af3"
+
+
 def test_create_defaults_to_http_even_with_an_old_protenix_setting(tmp_path, monkeypatch, capsys):
     from scripts import config
 
@@ -183,7 +226,7 @@ def test_create_defaults_to_http_even_with_an_old_protenix_setting(tmp_path, mon
 
     environment.apply_runtime("run")
     assert "STRUCTPPI_PROTENIX" not in environment.os.environ
-    assert environment.main(["check", "--model", "af2"]) == 0
+    assert environment.main(["check", "--skip-weights", "--model", "af2"]) == 0
     assert "protenix" not in environment.read_runtime(tmp_path)
     output = capsys.readouterr().out
     assert "[OK] MSA HTTP client" in output
@@ -293,7 +336,7 @@ def test_create_provisions_a_compatible_toolkit_and_reuses_it(tmp_path, monkeypa
     monkeypatch.setattr(environment, "find_cuda_backend", lambda *args: None)
     monkeypatch.setattr(environment, "doctor", lambda args, settings: 0)
 
-    assert environment.main(["creat", "--env-dir", str(root), "--model", "af2"]) == 0
+    assert environment.main(["creat", "--skip-weights", "--env-dir", str(root), "--model", "af2"]) == 0
     install = run_commands[0][0]
     assert install == [Path("/opt/conda/bin/conda"), "create", "--yes", "--prefix", cuda_prefix, "--override-channels",
                        "-c", "nvidia/label/cuda-12.6.3", "-c", "conda-forge", "nvidia/label/cuda-12.6.3::cuda-toolkit==12.6.3"]

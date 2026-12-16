@@ -7,6 +7,7 @@ each stage-1 ``.pt`` cache, runs the structure trunk with the cached
 """
 import argparse
 import logging
+import os
 import random
 import sys
 from contextlib import nullcontext
@@ -98,7 +99,9 @@ def run_fold(
             api = import_esm()
             pkg = api["pkg"]
             logger.info("Loading ESMFold2 trunk (no ESMC) from %s", model_path)
-            model = api["ESMFold2Model"].from_pretrained(model_path, load_esmc=False).to(device).eval()
+            revision = config.ESM_PYTHON_REVISIONS.get(model_path)
+            options = {"revision": revision} if revision else {}
+            model = api["ESMFold2Model"].from_pretrained(model_path, load_esmc=False, **options).to(device).eval()
             if chunk_size is not None:
                 model.set_chunk_size(chunk_size)
                 logger.info("chunk_size set to %d", chunk_size)
@@ -193,7 +196,11 @@ def main() -> int:
         help="Chunk transformer FFNs over sequence length to cap memory on large complexes",
     )
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument("--weights-dir", type=Path, help=config.WEIGHTS_HELP)
     args = parser.parse_args()
+    weights = config.weights_dir(args.weights_dir)
+    os.environ.update(config.hub_environment(weights))
+    args.model, _, args.ccd = config.esm_sources(weights, args.model, ccd=args.ccd)
 
     logging.basicConfig(
         level=logging.INFO,

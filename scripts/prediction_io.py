@@ -41,12 +41,18 @@ def file_identity(path: Path):
 def weight_identity(model, weights, checkpoint=None, backend=None):
     if backend and backend.get("name") == "esm-python":
         files = {}
-        for key in ("model", "esmc", "ccd"):
-            if backend[key]:
-                directory = Path(backend[key])
+        sources = config.esm_sources(weights, backend["model"], backend["esmc"], backend["ccd"])
+        for key, source in zip(("model", "esmc", "ccd"), sources):
+            value = source or {"esmc": "biohub/ESMC-6B", "ccd": "biohub/ESMFold2"}.get(key)
+            if value:
+                directory = Path(value)
+                if not directory.is_dir():
+                    directory = config.hub_snapshot(weights, value)
+                    if directory is None:
+                        continue
                 if directory.is_dir():
                     for path in sorted(directory.iterdir()):
-                        if path.suffix in (".safetensors", ".bin", ".json", ".pkl"):
+                        if (path.name == "ccd.pkl" if key == "ccd" else path.suffix in (".safetensors", ".bin", ".json")):
                             files[str(path)] = file_identity(path)
         return files
     if config.MODELS[model].backend == "simplefold2":
@@ -55,7 +61,11 @@ def weight_identity(model, weights, checkpoint=None, backend=None):
         structure = Path(name).expanduser()
         if not structure.is_dir():
             structure = weights / name
-        folders = (structure, weights / "simplefold2_confidence")
+        folders = [structure, weights / "simplefold2_confidence"]
+        for key, (repo, revision) in config.SF2_LANGUAGE_MODELS.items():
+            folder = Path(backend[key]) if backend and backend.get(key) else config.hub_snapshot(weights, repo, revision)
+            if folder is not None:
+                folders.append(folder)
         return {str(path): file_identity(path) for folder in folders for path in sorted(folder.glob("*.safetensors"))}
     names = config.MODELS[model].weight_files
     identities = {name: file_identity(weights / name) for name in names}

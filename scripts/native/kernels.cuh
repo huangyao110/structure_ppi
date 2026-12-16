@@ -48,19 +48,43 @@ __global__ void add_bias(float *x, int count, int width, const float *bias) {
     if (i < count) x[i] += bias[i % width];
 }
 
-__global__ void residual(float *x, const float *branch, int count, int width, const float *gate) {
+// Bit 0 indicates a nonzero reference, bit 1 a mismatch or nonfinite value.
+// Reject uninformative all-zero calibration tensors.
+__global__ void compare_projection(const float *ref, const float *trial, int count, int *flags) {
     int i = blockIdx.x * BLOCK + threadIdx.x;
-    if (i < count) x[i] += branch[i] * (gate ? gate[i % width] : 1.f);
+    bool valid = i < count;
+    bool mismatch = valid && (!isfinite(ref[i]) || __float_as_uint(ref[i]) != __float_as_uint(trial[i]));
+    int signal = __syncthreads_or(valid && ref[i] != 0.f);
+    int different = __syncthreads_or(mismatch);
+    if (!threadIdx.x) atomicOr(flags, signal | (different << 1));
 }
 
-__global__ void silu(float *out, const float *a, int count, const float *b) {
+__global__ void residual(float *x, const float *branch, int count, int width, const float *gate,
+                         const float *bias = nullptr) {
     int i = blockIdx.x * BLOCK + threadIdx.x;
-    if (i < count) out[i] = (a[i] / (1.f + expf(-a[i]))) * (b ? b[i] : 1.f);
+    if (i >= count) return;
+    float v = bias ? __fadd_rn(branch[i], bias[i % width]) : branch[i];
+    x[i] += v * (gate ? gate[i % width] : 1.f);
+}
+
+// Round the bias additions at the same point as the standalone add_bias
+// kernel, including when this is followed by a multiply or a fused FMA.
+__global__ void silu(float *out, const float *a, int count, const float *b, int width = 1,
+                     const float *left_bias = nullptr, const float *right_bias = nullptr) {
+    int i = blockIdx.x * BLOCK + threadIdx.x;
+    if (i >= count) return;
+    float left = left_bias ? __fadd_rn(a[i], left_bias[i % width]) : a[i];
+    float right = b ? b[i] : 1.f;
+    if (right_bias) right = __fadd_rn(right, right_bias[i % width]);
+    out[i] = (left / (1.f + expf(-left))) * right;
 }
 
 // One warp handles a rotary head. RoPE precedes Q/K RMS normalization.
+// For structure attention, the K warp also packs V. A head's entire key
+// window is contiguous and each lane can fetch four of its channels at once.
+template<int lanes>
 __global__ void rope_norm(float *qkv, int rows, int heads, const float2 *table, const float *qw,
-                          const float *kw) {
+                          const float *kw, float *packed) {
     int idx = blockIdx.x * (BLOCK / 32) + threadIdx.x / 32;
     int row = idx / (heads * 2), h = idx % (heads * 2), lane = threadIdx.x % 32;
     if (row >= rows) return;
@@ -70,8 +94,23 @@ __global__ void rope_norm(float *qkv, int rows, int heads, const float2 *table, 
     float b = p[0] * r.y + p[1] * r.x;
     float norm = sqrtf(warp_sum(a * a + b * b)) * 0.125f + 1e-8f;
     const float *w = h < heads ? qw : kw;
-    p[0] = w[2 * lane] * (a / norm);
-    p[1] = w[2 * lane + 1] * (b / norm);
+    float k0 = w[2 * lane] * (a / norm), k1 = w[2 * lane + 1] * (b / norm);
+    if constexpr (lanes != 0) {
+        if (h >= heads) {
+            // [head, row, K/V, channel group, lane, 4]. The adjacent
+            // channels of this rotary pair belong to consecutive float4s.
+            int j = lane * 2, group = j / (4 * lanes);
+            int offset = (group * lanes + j % lanes) * 4 + (j / lanes) % 4;
+            float *dst = packed + ((h - heads) * rows + row) * (2 * WIDTH) + offset;
+            dst[0] = k0;
+            dst[4] = k1;
+            dst[WIDTH] = p[heads * WIDTH];
+            dst[WIDTH + 4] = p[heads * WIDTH + 1];
+            return;
+        }
+    }
+    p[0] = k0;
+    p[1] = k1;
 }
 
 // Stable online softmax. Adjacent warps reuse K/V in L1. Atom queries only
@@ -104,6 +143,61 @@ __global__ void attention(const float *qkv, float *out, int rows, int heads, boo
     }
     out[q * width + idx] = v0 / denom;
     out[q * width + idx + 32] = v1 / denom;
+}
+
+// Neighboring queries reuse the same packed K/V vectors. Keep the score
+// reduction tree and online softmax order identical to the 32-lane path.
+template<int lanes>
+__global__ void structure_attention(const float *__restrict__ qkv, const float4 *__restrict__ packed,
+                                    float *__restrict__ out, int rows, int heads, bool local) {
+    static_assert(lanes == 4 || lanes == 8);
+    constexpr int items = WIDTH / lanes;
+    constexpr int unroll = lanes == 8 ? 4 : 1;
+    int q = (blockIdx.x * blockDim.x + threadIdx.x) / lanes, lane = threadIdx.x % lanes, h = blockIdx.y;
+    if (q >= rows) return;
+    int width = heads * WIDTH, idx = h * WIDTH + lane;
+    const float *query = qkv + q * 3 * width + idx;
+    float x[items], result[items] = {};
+    #pragma unroll
+    for (int j = 0; j < items; ++j) x[j] = query[j * lanes];
+    int base = (q / 32) * 32;
+    int first = local ? max(0, base - 48) : 0;
+    int end = local ? min(rows, base + 80) : rows;
+    float peak = -INFINITY, denom = 0.f;
+    #pragma unroll unroll
+    for (int k = first; k < end; ++k) {
+        float kv[items * 2];
+        #pragma unroll
+        for (int j = 0; j < items * 2; j += 4) {
+            float4 v = packed[(h * rows + k) * (2 * WIDTH / 4) + (j / 4) * lanes + lane];
+            kv[j] = v.x;
+            kv[j + 1] = v.y;
+            kv[j + 2] = v.z;
+            kv[j + 3] = v.w;
+        }
+        float dot[items / 2];
+        #pragma unroll
+        for (int j = 0; j < items / 2; ++j)
+            dot[j] = x[j] * kv[j] + x[j + items / 2] * kv[j + items / 2];
+        #pragma unroll
+        for (int delta = items / 4; delta > 0; delta /= 2) {
+            #pragma unroll
+            for (int j = 0; j < delta; ++j) dot[j] += dot[j + delta];
+        }
+        float s = dot[0];
+        #pragma unroll
+        for (int delta = lanes / 2; delta; delta /= 2)
+            s += __shfl_xor_sync(0xffffffffu, s, delta, lanes);
+        s *= 0.125f;
+        float next = fmaxf(peak, s);
+        float prev = __expf(peak - next), w = __expf(s - next);
+        denom = denom * prev + w;
+        #pragma unroll
+        for (int j = 0; j < items; ++j) result[j] = result[j] * prev + w * kv[items + j];
+        peak = next;
+    }
+    #pragma unroll
+    for (int j = 0; j < items; ++j) out[q * width + idx + j * lanes] = result[j] / denom;
 }
 
 __global__ void fourier(float *out, const float *xyz, int rows, int axes, const float *freq, int bands,

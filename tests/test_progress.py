@@ -107,7 +107,7 @@ def test_simplefold2_reports_all_seeds_per_query_before_batch_exit(tmp_path, mon
 def test_auto_suppresses_bars_in_redirected_output_and_preserves_tsv(tmp_path, monkeypatch):
     make_runner(tmp_path / "cf-af2", FAKE_CUDA)
     (tmp_path / "pairs.tsv").write_text("G G 1\nG G 0\n")
-    args = ["bench", "pairs", "-i", "pairs.tsv", "--model", "af2", "--cuda-dir", ".", "-o", "scores.tsv"]
+    args = ["bench", "pairs", "--no-msa", "-i", "pairs.tsv", "--model", "af2", "--cuda-dir", ".", "-o", "scores.tsv"]
     monkeypatch.delenv("STRUCTPPI_PROGRESS", raising=False)
     first = run_cli(tmp_path, *args)
     assert first.returncode == 0 and "Inference:" not in first.stderr

@@ -106,6 +106,6 @@ def test_native_unknown_residue_preserves_token_mapping(tmp_path):
     (tmp_path / "t.fa").write_text(">t\nG\n")
     code = FAKE_CUDA.replace('"G:G"', '"X:G"').replace('first_residue = "GLY"', 'first_residue = "UNK"')
     make_runner(tmp_path / "cf-af2", code.replace("N   GLY A", "CB  UNK A"))
-    result = run_cli(tmp_path, "infer", "-q", "q.fa", "-t", "t.fa", "--model", "af2", "--cuda-dir", ".", "-o", "out")
+    result = run_cli(tmp_path, "infer", "--no-msa", "-q", "q.fa", "-t", "t.fa", "--model", "af2", "--cuda-dir", ".", "-o", "out")
     assert result.returncode == 0, result.stderr
     assert calc_ipsae(tmp_path / "out", tmp_path / "scores.csv").loc["af2", "ipsae"] == 0.1

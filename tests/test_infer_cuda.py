@@ -168,10 +168,15 @@ def test_cuda_models_share_an_ipsae_compatible_output(tmp_path):
     assert run.returncode == 0, run.stderr
     output = tmp_path / "confidences results"
     expected = {
+        "protenix-v2": ("cf-af3", "protenix2"),
+        "protenix-mini": ("cf-af3", "protenix_mini"),
         "opendde-v2": ("cf-af3", "opendde_v2"),
         "mol-1": ("cf-af3", "mol1"),
         "af2": ("cf-af2", "model_1_multimer_v3"),
         "esmfold2": ("cf-ef2", "ef2"),
+        "esmfold2.1": ("cf-ef2", "ef2.1"),
+        "esmfold2-fast": ("cf-ef2", "ef2-fast"),
+        "esmfold2.1-fast": ("cf-ef2", "ef2.1-fast"),
         "boltz-2": ("cf-af3", "boltz2"),
     }
     assert {path.name for path in output.iterdir()} == set(expected) | {"simplefold2"} == set(config.MODELS)
@@ -183,6 +188,8 @@ def test_cuda_models_share_an_ipsae_compatible_output(tmp_path):
         summary = json.loads((output / model / "fold_summary_confidences.json").read_text())
         assert (summary["runner"], summary["checkpoint"]) == (binary, checkpoint)
         manifest = json.loads((output / model / "prediction.json").read_text())
+        assert ("--a3m" in summary["arguments"]) == (not model.endswith("-fast"))
+        assert len(manifest["alignments"]) == (0 if model.endswith("-fast") else 2)
         assert manifest["parameters"] == config.MODELS[model].inference_defaults
         for key, value in manifest["parameters"].items():
             flag = "seeds" if binary == "cf-af3" and key == "seed" else key
@@ -216,7 +223,7 @@ def test_failed_run_leaves_no_result_and_can_be_retried(tmp_path):
     binary = tmp_path / "cf-af3"
     make_runner(binary, "from pathlib import Path\nPath('result/fold.cif').write_text('partial')\nraise SystemExit(7)\n")
     make_runner(tmp_path / "cf-ef2", FAKE_CUDA)
-    args = ("infer", "-q", "query.fa", "-t", "target.fa", "--model", "mol-1", "--cuda-dir", ".", "-o", "out")
+    args = ("infer", "--no-msa", "-q", "query.fa", "-t", "target.fa", "--model", "mol-1", "--cuda-dir", ".", "-o", "out")
     run = run_cli(tmp_path, *args, "--model", "esmfold2")
     assert run.returncode == 1
     assert "exit code 7" in run.stderr
@@ -336,6 +343,86 @@ def local_msa_server(msa_server, monkeypatch):
     (folder / "msa.toml").write_text(f'url = "{msa_server.url}/"\n')
     msa_server.direct_response = b">101\nAG\n>hit\nA-\n"
     return msa_server
+
+
+def test_bench_default_fetches_one_alignment_for_all_msa_models(tmp_path, local_msa_server):
+    from scripts import config
+    from test_bench_pairs import apple_backend
+
+    (tmp_path / "data.tsv").write_text("G G 1\nG G 0\n")
+    local_msa_server.direct_response = b">101\nG\n>hit\nA\n"
+    for name in ("cf-af2", "cf-ef2", "cf-af3"):
+        make_runner(tmp_path / name, FAKE_CUDA + '\nassert ("--a3m" in flags) != flags["--model"].endswith("-fast")\n')
+    apple_backend(tmp_path)
+    args = ("bench", "pairs", "-i", "data.tsv", "-o", "out", "--model", "all", "--cuda-dir", ".",
+            "--simplefold2-python", str(tmp_path / "apple"))
+    first = run_cli(tmp_path, *args)
+    assert first.returncode == 0, first.stdout + first.stderr
+    root = tmp_path / "out"
+    files = list((root / "msa").rglob("0.a3m"))
+    assert len(files) == 1 and files[0].read_bytes() == local_msa_server.direct_response
+    manifests = [json.loads(p.read_text()) for p in root.rglob("prediction.json")]
+    assert {m["model"] for m in manifests} == set(config.MODELS)
+    common = next(m["alignments"] for m in manifests if m["model"] == "af2")
+    assert len(common) == 2
+    assert all(m["alignments"] == ([] if m["model"].endswith("-fast") else common) for m in manifests)
+    assert run_cli(tmp_path, *args, "--msa-offline").returncode == 0
+    assert all(row["inference"] == "reused" for row in read_table(root / "bench_tasks.tsv"))
+    assert run_cli(tmp_path, *args, "--no-msa").returncode != 0
+    assert local_msa_server.requests == ["/api/msa/a3m"]
+
+
+def test_screen_default_imports_hits_and_refines_with_the_same_files(tmp_path, local_msa_server):
+    from test_pair_batch import setup_batch
+
+    for seq in ("A", "C"):
+        path = tmp_path / "shared" / seq / "0.a3m"
+        path.parent.mkdir(parents=True)
+        path.write_text(f">query\n{seq}\n>hit\nG\n")
+    args = ("screen", *setup_batch(tmp_path), "--model", "boltz-2", "--top-k", "1",
+            "--refine-model", "mol-1", "opendde-v2", "--msa-dir", "shared")
+    root = tmp_path / "out"
+    offline = run_cli(tmp_path, *args, "--msa-offline")
+    assert offline.returncode != 0 and "MSA failed" in offline.stderr
+    assert not local_msa_server.requests and not (root / "ranking").exists()
+    local_msa_server.fail = True
+    failed = run_cli(tmp_path, *args)
+    assert failed.returncode != 0 and "MSA failed" in failed.stderr
+    assert not (root / "selected").exists() and not (root / "screen.tsv").exists()
+    local_msa_server.fail = False
+    local_msa_server.direct_response = b">101\nG\n>hit\nA\n"
+    result = run_cli(tmp_path, *args)
+    assert not result.returncode, result.stdout + result.stderr
+    assert len(list((root / "msa").rglob("0.a3m"))) == 3
+    assert len(list((tmp_path / "shared").rglob("0.a3m"))) == 2
+    row = next(r for r in read_table(root / "screen.tsv") if r["selected"] == "1")
+    initial = json.loads((root / row["structure"]).with_name("prediction.json").read_text())
+    refined = list((root / "selected").rglob("prediction.json"))
+    assert len(refined) == 2 and len(initial["alignments"]) == 2
+    assert all(json.loads(p.read_text())["alignments"] == initial["alignments"] for p in refined)
+    assert run_cli(tmp_path, *args, "--msa-offline").returncode == 0
+    (tmp_path / "q.fa").write_text(">new\nT\n")
+    changed = run_cli(tmp_path, *args)
+    assert changed.returncode and "settings changed" in changed.stderr
+    assert [entry[2]["sequence"] for entry in local_msa_server.direct_requests] == ["G", "G"]
+
+
+@pytest.mark.parametrize("output,cache", [("case/infer", "case/msa"), ("out", "out/msa")])
+def test_direct_infer_requires_existing_msa_unless_explicitly_disabled(tmp_path, local_msa_server, output, cache):
+    make_inputs(tmp_path)
+    make_runner(tmp_path / "cf-af2", FAKE_CUDA)
+    args = ("infer", "-q", "query.fa", "-t", "target.fa", "--cuda-dir", ".", "--model", "af2")
+    result = run_cli(tmp_path, *args, "-o", output)
+    assert result.returncode and "--msa-dir" in result.stderr and "--no-msa" in result.stderr
+    path = tmp_path / cache / "entry/0.a3m"
+    path.parent.mkdir(parents=True)
+    path.write_text(">q\nG\n>hit\nA\n")
+    result = run_cli(tmp_path, *args, "-o", output)
+    assert not result.returncode, result.stderr
+    assert len(json.loads((tmp_path / output / "af2/prediction.json").read_text())["alignments"]) == 2
+    single = run_cli(tmp_path, *args, "--no-msa", "-o", "single")
+    assert not single.returncode and not local_msa_server.requests
+    assert json.loads((tmp_path / "single/af2/prediction.json").read_text())["alignments"] == []
 
 
 def test_local_msa_direct_request_and_cache(tmp_path, monkeypatch, local_msa_server):
@@ -535,7 +622,7 @@ def test_run_uses_project_config_for_backend_and_output_layout(tmp_path, monkeyp
     shutil.copyfile(ENTRYPOINT, entrypoint)
     names = ("__init__", "config", "cli_options", "utils", "environment", "crop_tools", "msa", "msa_cache", "msa_client",
              "workflow", "run_report", "progress", "infer_cuda", "simplefold2_runner", "managed_tools", "sf2_native",
-             "esmfold2_runner", "ef2_worker", "prediction_io", "gpu_schedule", "gpu_profile", "calc_ipsae", "ipsae")
+             "esmfold2_runner", "ef2_worker", "localfold_worker", "prediction_io", "gpu_schedule", "gpu_profile", "calc_ipsae", "ipsae")
     for name in names:
         shutil.copyfile(ENTRYPOINT.parent / f"scripts/{name}.py", scripts / f"{name}.py")
     settings = scripts / "config.py"

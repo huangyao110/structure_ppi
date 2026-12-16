@@ -106,17 +106,19 @@ def add_execution(parser, *, batch=True):
             type=positive_int,
             default=config.BENCH_BATCH_SIZE,
             metavar="N",
-            help="每批最多处理的复合物数，默认 %(default)s",
+            help="多卡调度每次分配或独立后端每批处理的复合物上限，默认 %(default)s，常驻推理逐个处理",
         )
     group.add_argument(
         "--seed-batch-size",
         type=positive_int,
         default=config.SEED_BATCH_SIZE,
         metavar="N",
-        help="每批最多处理的种子数，默认 %(default)s，设为 1 可关闭合并",
+        help="同一复合物每次最多提交的种子数，默认 %(default)s，设为 1 可逐个提交",
     )
-    group.add_argument("--weights-dir", type=Path, metavar="DIR", help="模型权重目录")
+    group.add_argument("--weights-dir", type=Path, metavar="DIR", help=config.WEIGHTS_HELP)
     add_sf2_version(group)
+    group.add_argument("--sf-steps", type=positive_int, metavar="N",
+                       help="SimpleFold2 扩散采样步数，默认使用模型配置（标准版 200）。减少步数会改变预测结果")
     group.add_argument(
         "--sf-workers",
         "--screen-workers",
@@ -142,7 +144,7 @@ def _add_compatibility_options(parser):
     option("--cache-dir", type=Path)
     option("--backend", choices=("cuda", "python"))
     option("--esm-python")
-    option("--esm-model", default=os.environ.get("ESMFOLD2_MODEL", config.ESMFOLD2_PYTHON_MODEL))
+    option("--esm-model", default=os.environ.get("ESMFOLD2_MODEL"))
     option("--esmc", default=os.environ.get("ESMC_MODEL"))
     option("--ccd")
     option("--esm-cache-dir", type=Path)
@@ -155,20 +157,16 @@ def _add_compatibility_options(parser):
     option("--chunk-size", type=positive_int)
 
 
-def add_msa_options(parser, *, benchmark=False):
+def add_msa_options(parser, *, cached_only=False):
     group = parser.add_argument_group("序列比对")
-    if benchmark:
-        mode = group.add_mutually_exclusive_group()
-        mode.add_argument(
-            "--msa",
-            dest="use_msa",
-            action="store_true",
-            default=None,
-            help="使用 MSA，允许联网补齐。参考结构模式默认开启，表格模式默认关闭",
-        )
-        mode.add_argument("--no-msa", dest="use_msa", action="store_false", help="只将序列传给模型")
-    else:
-        group.add_argument("--no-msa", action="store_true", help="只将序列传给模型")
+    mode = group.add_mutually_exclusive_group()
+    help_text = "默认读取已有 A3M，不发起搜索" if cached_only else "默认使用 MSA，优先复用缓存，缺失时向配置的服务请求"
+    help_text += "。ESMFold2 系列的 Fast 模型只用序列"
+    mode.add_argument("--msa", dest="no_msa", action="store_false", default=None, help=help_text)
+    mode.add_argument("--no-msa", action="store_true", help="仅传入序列，显式关闭模型的 MSA 输入")
+    if cached_only:
+        group.add_argument("-a3m", "--msa-dir", type=Path, metavar="DIR", help="复用所有链的本地 A3M")
+        return
     group.add_argument("--msa-dir", type=Path, metavar="DIR", help="按序列复用本地 A3M 缓存")
     group.add_argument("--msa-offline", action="store_true", help="只使用本地比对，不向服务器提交序列")
     group.add_argument("--msa-server", metavar="URL", help="仅使用指定的 ColabFold 兼容服务")
@@ -228,11 +226,39 @@ def parse_prediction_args(parser, argv):
     args = parser.parse_args(argv)
     models = [args.model] if isinstance(args.model, str) else (args.model or [])
     selected = config.selected_models([*models, *(getattr(args, "refine_model", None) or [])])
+    # A crop can need a search even if all prediction checkpoints are sequence-only.
+    uses_msa = any(config.MODELS[name].supports_msa for name in selected or (config.BENCH_DEFAULT_MODEL,))
+    if args.no_msa and getattr(args, "msa_server", None):
+        parser.error("--no-msa conflicts with --msa-server")
+    if not uses_msa and not getattr(args, "trim_disorder", False):
+        if args.no_msa is False:
+            parser.error("ESMFold2 Fast models use sequence only. Remove --msa or select a standard model.")
+        args.no_msa = True
+    elif args.no_msa is None:
+        args.no_msa = False
+    if args.no_msa:
+        # A separately requested crop can still use an existing alignment.
+        args.msa_offline = True
+    if args.sf_steps is not None:
+        if config.SIMPLEFOLD2 not in selected:
+            parser.error("--sf-steps requires SimpleFold2")
+        if args.sf_steps > 4096:
+            parser.error("--sf-steps must be between 1 and 4096")
+        if args.sf_steps == 200 and args.sf_model in config.SF2_VARIANTS.values():
+            # An explicit stock schedule has the same identity as the default.
+            args.sf_steps = None
+    esm_models = config.ESMFOLD2_MODELS.intersection(selected)
     if args.backend is None:
-        args.backend = os.getenv("STRUCTPPI_ESM_BACKEND", "cuda") if "esmfold2" in selected else "cuda"
+        args.backend = os.getenv("STRUCTPPI_ESM_BACKEND", "cuda") if esm_models else "cuda"
     if args.backend == "python":
-        if "esmfold2" not in selected:
+        if not esm_models:
             parser.error("--backend python requires --model esmfold2 or --refine-model esmfold2")
+        if args.esm_model and len(esm_models) > 1:
+            parser.error("--esm-model or ESMFOLD2_MODEL can override only one ESMFold2 variant at a time")
+        if args.esm_model:
+            for name in config.ESMFOLD2_MODELS:
+                if args.esm_model == config.MODELS[name].python_model and name not in esm_models:
+                    parser.error(f"--esm-model {args.esm_model} requires --model {name}")
         if args.devices is not None and args.device not in ("cuda", "cuda:0"):
             parser.error("--devices runs each ESMFold2 replica on its local cuda:0")
         if args.lm_dropout > 1:
@@ -263,6 +289,8 @@ def inference_options(args) -> list[str]:
             options.extend([flag, str(path.expanduser().resolve())])
     if config.SIMPLEFOLD2 in models:
         options.extend(["--sf-model", args.sf_model])
+        if args.sf_steps is not None:
+            options.extend(["--sf-steps", str(args.sf_steps)])
         if args.sampler != "auto":
             options.extend(["--sampler", args.sampler])
         if args.simplefold2_python:
@@ -273,7 +301,7 @@ def inference_options(args) -> list[str]:
             options.extend(["--cache-dir", str(args.cache_dir.expanduser().resolve())])
         if args.screen_workers:
             options.extend(["--sf-workers", str(args.screen_workers)])
-    if "esmfold2" in models and (args.backend == "python" or os.getenv("STRUCTPPI_ESM_BACKEND")):
+    if not config.ESMFOLD2_MODELS.isdisjoint(models) and (args.backend == "python" or os.getenv("STRUCTPPI_ESM_BACKEND")):
         options.extend(["--backend", args.backend])
     if args.backend == "python":
         for key in (

@@ -5,6 +5,7 @@ import csv
 import ctypes
 import ctypes.util
 import fcntl
+import hashlib
 import importlib.util
 import json
 import math
@@ -17,7 +18,7 @@ import sys
 from collections import deque
 from importlib import metadata
 from pathlib import Path
-from tempfile import NamedTemporaryFile, mkdtemp
+from tempfile import NamedTemporaryFile, TemporaryDirectory, mkdtemp
 
 
 if __package__:
@@ -48,11 +49,7 @@ ESM_PROBE = (
 
 
 def environment_dir() -> Path:
-    selected = os.environ.get("STRUCTPPI_ENV_DIR")
-    if selected:
-        return Path(selected).expanduser().resolve()
-    data_dir = Path(os.environ.get("XDG_DATA_HOME") or config.RUNTIME_HOME)
-    return (data_dir / config.RUNTIME_DIRNAME).expanduser().resolve()
+    return config.environment_dir()
 
 
 def read_runtime(root: Path) -> dict:
@@ -62,7 +59,7 @@ def read_runtime(root: Path) -> dict:
         return {}
     python_models = {config.SIMPLEFOLD2}
     if isinstance(settings, dict) and settings.get("esm_backend") == "python":
-        python_models.add("esmfold2")
+        python_models.update(config.ESMFOLD2_MODELS)
     models = settings.get("models") if isinstance(settings, dict) else None
     python_only = isinstance(models, list) and all(isinstance(m, str) and m in python_models for m in models)
     keys = ("python",) if python_only and "cuda_dir" not in settings else ("python", "cuda_dir")
@@ -105,6 +102,9 @@ def active_runtime(root: Path | None = None) -> dict:
 
 def apply_runtime(command: str) -> None:
     settings = active_runtime()
+    if config.CUDA_DIR_ENV not in os.environ and command in ("infer", "run", "bench", "screen"):
+        if native := installed_protenix(environment_dir()):
+            os.environ.setdefault(config.PROTENIX_DIR_ENV, str(native))
     if not settings:
         return
     interpreter = settings.get("esm_python") if command.startswith("esmfold2-") else settings["python"]
@@ -421,7 +421,30 @@ def cuda_build_compiler(root: Path) -> Path:
             raise RuntimeError(f"{missing}\nAutomatic Toolkit setup failed: {exc}") from exc
 
 
-def build_cuda(root: Path, nvcc: Path, binaries: tuple[str, ...]) -> Path:
+MINI_PATCH = Path(__file__).with_name("native") / "protenix_mini.patch"
+
+
+def protenix_dir(root: Path) -> Path:
+    """Keep the Mini-enabled build separate from upstream checkouts and pip wheels."""
+    key = hashlib.sha256(config.CUDA_REVISION.encode() + MINI_PATCH.read_bytes()).hexdigest()[:16]
+    return root / "native" / f"protenix-{key}"
+
+
+def installed_protenix(root: Path) -> Path | None:
+    directory = protenix_dir(root)
+    tools = directory / "cpp" / "featurise"
+    files = (directory / "cf-af3", tools / "fetch-weights", tools / "af3-featurise")
+    return directory if all(os.access(path, os.X_OK) for path in files) else None
+
+
+def supports_mini(directory: Path) -> bool:
+    if not (directory / "cf-af3").is_file():
+        return False
+    ok, help_text = probe([directory / "cf-af3", "--help"])
+    return ok and "protenix_mini" in help_text
+
+
+def prepare_cuda_source(root: Path) -> None:
     if not (root / ".git").is_dir():
         install_command(["git", "init", "--quiet", root])
         install_command(["git", "remote", "add", "origin", config.CUDA_REPOSITORY], cwd=root)
@@ -433,6 +456,15 @@ def build_cuda(root: Path, nvcc: Path, binaries: tuple[str, ...]) -> Path:
         install_command(["git", "fetch", "--depth", "1", "origin", config.CUDA_REVISION], cwd=root)
         install_command(["git", "checkout", "--detach", "FETCH_HEAD"], cwd=root)
     install_command(["git", "submodule", "update", "--init", "--recursive", "--depth", "1"], cwd=root)
+
+
+def build_cuda(root: Path, nvcc: Path, binaries: tuple[str, ...]) -> Path:
+    prepare_cuda_source(root)
+    compile_cuda(root, nvcc, binaries)
+    return root
+
+
+def compile_cuda(root: Path, nvcc: Path, binaries: tuple[str, ...]) -> None:
     real_nvcc = nvcc.resolve()
     roots = (nvcc.parent.parent, real_nvcc.parent.parent)
     conda_prefix = next((path for path in roots if (path / "conda-meta" / "history").is_file()), None)
@@ -451,7 +483,42 @@ def build_cuda(root: Path, nvcc: Path, binaries: tuple[str, ...]) -> Path:
         if includes:
             build_env["CPATH"] = os.pathsep.join(filter(None, (includes, build_env.get("CPATH"))))
     install_command(command, cwd=root, env=build_env)
-    return root
+
+
+def build_protenix(root: Path, nvcc: Path) -> Path:
+    """Patch a disposable copy of the pinned CUDA and C++ sources, then publish both tools together."""
+    destination = protenix_dir(root)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if installed_protenix(root) and supports_mini(destination):
+        return destination
+    source = root / "colabfold-cuda"
+    prepare_cuda_source(source)
+    with TemporaryDirectory(dir=destination.parent) as tmp:
+        stage = Path(tmp)
+        # Archive each revision separately because cpp is a git submodule. Ignore local edits and binaries.
+        cpp = subprocess.check_output(["git", "rev-parse", f"{config.CUDA_REVISION}:cpp"], cwd=source, text=True).strip()
+        for repo, revision, target in ((source, config.CUDA_REVISION, stage), (source / "cpp", cpp, stage / "cpp")):
+            archive = stage / "source.tar"
+            install_command(["git", "archive", "--output", archive, revision], cwd=repo)
+            shutil.unpack_archive(archive, target)
+            archive.unlink()
+        # A custom --env-dir may itself live inside another Git repository.
+        install_command(["git", "init", "--quiet"], cwd=stage)
+        install_command(["git", "apply", MINI_PATCH], cwd=stage)
+        compile_cuda(stage, nvcc, ("cf-af3",))
+        if not supports_mini(stage):
+            raise RuntimeError("Built cf-af3 lacks protenix_mini support")
+        output = stage / "bin"
+        tools = output / "cpp" / "featurise"
+        tools.mkdir(parents=True)
+        (stage / "cf-af3").rename(output / "cf-af3")
+        (stage / "cpp" / "featurise" / "featurise").rename(tools / "featurise")
+        for name in ("fetch-weights", "af3-featurise"):
+            (tools / name).symlink_to("featurise")
+        if destination.exists():
+            destination.rename(stage / "incomplete")
+        output.rename(destination)
+    return destination
 
 
 def find_cuda_backend(explicit: str | None, settings: dict, root: Path, binaries: tuple[str, ...]) -> Path | None:
@@ -477,7 +544,8 @@ def selected_models(requested: list[str] | None) -> tuple[str, ...]:
 
 
 def selected_binaries(models: tuple[str, ...], backend="cuda") -> tuple[str, ...]:
-    needed = {config.MODELS[model].binary for model in models if model != "esmfold2" or backend != "python"}
+    needed = {config.MODELS[model].binary for model in models
+              if model not in config.ESMFOLD2_MODELS or backend != "python"}
     return tuple(binary for binary in CUDA_BINARIES if binary in needed)
 
 
@@ -503,9 +571,17 @@ def create(args: argparse.Namespace) -> int:
         models = selected_models(args.model)
         binaries = selected_binaries(models, args.backend)
         cuda_dir = find_cuda_backend(args.cuda_dir, previous, root, binaries) if binaries else None
-        nvcc = cuda_build_compiler(root) if binaries and cuda_dir is None else None
+        need_mini = "protenix-mini" in models and not (cuda_dir and supports_mini(cuda_dir))
+        if need_mini and (args.cuda_dir or os.environ.get(config.CUDA_DIR_ENV)):
+            raise RuntimeError("Explicit cf-af3 lacks protenix_mini. Remove the CUDA directory override to build it.")
+        if need_mini and cuda_dir is None and set(models) <= config.PROTENIX_MODELS:
+            cuda_dir = protenix_dir(root)
+        build_mini = need_mini and not (installed_protenix(root) and supports_mini(protenix_dir(root)))
+        nvcc = cuda_build_compiler(root) if build_mini or (binaries and cuda_dir is None) else None
         python = install_venv(root / "venv", Path(sys.executable), config.CORE_PACKAGES, CORE_PROBE)
-        if nvcc is not None:
+        if build_mini:
+            build_protenix(root, nvcc)
+        if binaries and cuda_dir is None:
             cuda_dir = build_cuda(root / "colabfold-cuda", nvcc, binaries)
         settings = dict(python=str(python), models=list(models))
         if cuda_dir is not None:
@@ -527,6 +603,14 @@ def create(args: argparse.Namespace) -> int:
         status = doctor(args, settings)
         if status:
             return status
+        if __package__:
+            from . import weights
+        else:
+            import weights
+        if not args.skip_weights:
+            weights.install(args, settings, models)
+        elif args.weights_dir:
+            weights.remember(config.weights_dir(args.weights_dir), root)
         write_runtime(root, settings)
     print(f"Saved environment settings to {root / config.RUNTIME_FILENAME}")
     return 0
@@ -559,30 +643,40 @@ def simplefold2_python(args, settings, *, prepare=False):
 
 
 def run_doctor_sample(python: Path, models: tuple[str, ...], weights: Path | None,
-                      cuda_dir: Path | None, results: Path, live_msa: bool, extra=(), env_dir=None) -> None:
+                      cuda_dir: Path | None, results: Path, live_msa: bool, extra=(), env_dir=None,
+                      protenix=None) -> None:
     results = results.expanduser().resolve()
     results.mkdir(parents=True, exist_ok=True)
     root = Path(mkdtemp(prefix="sample-", dir=results))
     print(f"[INFO] Sample results and stage logs: {root}", flush=True)
-    print("[INFO] Requesting sample alignments from the configured server." if live_msa else
-          "[INFO] Using local sample alignments.", flush=True)
+    needs_msa = any(config.MODELS[model].supports_msa for model in models)
+    if needs_msa:
+        print("[INFO] Requesting sample alignments from the configured server." if live_msa else
+              "[INFO] Using local sample alignments.", flush=True)
+    else:
+        print("[INFO] Sequence-only models selected. Skipping sample alignments.", flush=True)
     print("[INFO] Missing weights will be downloaded by the inference backend.", flush=True)
     command = [python, Path(__file__).with_name("workflow.py"), "--result-dir", root]
     if weights is not None:
         command.extend(["--weights-dir", weights])
     command.extend(extra)
-    if cuda_dir is not None:
+    if cuda_dir is not None and protenix is None:
         command.extend(["--cuda-dir", cuda_dir])
     command.extend(["--model", *models])
     for role, sequence in config.DOCTOR_SAMPLE_CHAINS.items():
         fasta = root / f"{role}.fa"
         fasta.write_text(f">{role}\n{sequence}\n", encoding="ascii")
-        if not live_msa:
+        if needs_msa and not live_msa:
             alignment_dir = root / config.RESULT_DIRS["msa"] / role
             alignment_dir.mkdir(parents=True)
             shutil.copyfile(fasta, alignment_dir / config.A3M_FILENAME)
         command.extend([f"--{role}", fasta])
     env = dict(os.environ, STRUCTPPI_ENV_DIR=str(env_dir)) if env_dir else None
+    if protenix is not None:
+        env = dict(env or os.environ)
+        env[config.PROTENIX_DIR_ENV] = str(protenix)
+        if cuda_dir:
+            env[config.CUDA_DIR_ENV] = str(cuda_dir)
     if subprocess.run(command, env=env).returncode:
         raise RuntimeError(f"Sample failed. See the msa, infer and score logs in {root}")
     scores = root / config.RESULT_DIRS["score"] / config.SCORES_FILENAME
@@ -594,6 +688,28 @@ def run_doctor_sample(python: Path, models: tuple[str, ...], weights: Path | Non
         if not structure.is_file() or not structure.stat().st_size or not score or not math.isfinite(float(score)):
             raise RuntimeError(f"Missing structure or interface score for {model} in {root}")
     print(f"[OK] Sample inference and scoring passed for {', '.join(models)}: {scores}", flush=True)
+
+
+def missing_sf2_weights(cache, model):
+    """Inspect the recorded file sizes without importing the model or touching the network."""
+    for name in (model, "simplefold2_confidence"):
+        folder = Path(name).expanduser()
+        if not folder.is_dir():
+            folder = cache / name
+        try:
+            files = json.loads((folder / "export_metadata.json").read_text())["files"]
+            if (not files or not (folder / "config.yaml").is_file()
+                    or any((folder / file).stat().st_size != item["bytes"] for file, item in files.items())
+                    or (any(file.startswith("model-") for file in files)
+                        and not (folder / "model.safetensors.index.json").is_file())):
+                yield name
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            yield name
+    for key, (repo, revision) in config.SF2_LANGUAGE_MODELS.items():
+        folder = (Path(os.environ[key]).expanduser() if os.getenv(key)
+                  else config.hub_snapshot(cache, repo, revision))
+        if not folder or not config.snapshot_ready(folder):
+            yield repo
 
 
 def doctor(args: argparse.Namespace, settings: dict | None = None) -> int:
@@ -636,14 +752,25 @@ def doctor(args: argparse.Namespace, settings: dict | None = None) -> int:
         else:
             print(f"[WARN] Optional crop (--crop) unavailable: {exc}")
 
-    cuda_dir = configured_path(args.cuda_dir or os.environ.get(config.CUDA_DIR_ENV) or settings.get("cuda_dir"))
-    backend = getattr(args, "backend", None) or settings.get("esm_backend", "cuda")
-    use_python = backend == "python" and "esmfold2" in models
-    binaries = selected_binaries(models, backend)
+    override = args.cuda_dir or os.environ.get(config.CUDA_DIR_ENV)
+    cuda_dir = configured_path(override or settings.get("cuda_dir"))
+    protenix = (installed_protenix(args.env_dir or environment_dir())
+                if not override and not config.PROTENIX_MODELS.isdisjoint(models) else None)
+    backend = getattr(args, "backend", None) or os.getenv("STRUCTPPI_ESM_BACKEND") or settings.get("esm_backend", "cuda")
+    use_python = backend == "python" and not config.ESMFOLD2_MODELS.isdisjoint(models)
+    regular = tuple(m for m in models if not protenix or m not in config.PROTENIX_MODELS)
+    binaries = selected_binaries(regular, backend)
     for name in binaries:
         binary = executable(cuda_dir / name if cuda_dir else name)
         check_command(name, [binary, "--help"] if binary else None,
                       "Install the project with python -m pip install . or provide --cuda-dir")
+    if protenix or "protenix-mini" in models:
+        directory = protenix or cuda_dir
+        if directory is None and (binary := executable("cf-af3")):
+            directory = binary.parent
+        ok = bool(directory and supports_mini(directory))
+        report("cf-af3 Protenix Mini", ok, str(directory) if ok else
+               "Run structppi doctor create --model ptxm to build the Mini-enabled CUDA backend.")
     device_ok, message = cuda_driver()
     report("CUDA driver", device_ok, message)
     if binaries and device_ok and cuda_dir is not None and cuda_dir == pip_backend():
@@ -655,7 +782,7 @@ def doctor(args: argparse.Namespace, settings: dict | None = None) -> int:
         for name, driver, cc, available, total in gpus:
             print(f"[INFO] GPU: {name}, driver {driver}, compute capability {cc}, {available}/{total} MiB free")
     report("NVIDIA GPU", gpu_ok, "supported GPU detected" if gpu_ok else message)
-    if binaries:
+    if binaries or protenix:
         for name in ("curl", "gzip"):
             path = executable(name)
             report(name, path is not None, str(path) if path else "required for CUDA weight downloads")
@@ -670,8 +797,7 @@ def doctor(args: argparse.Namespace, settings: dict | None = None) -> int:
 
     extra = []
     if config.SIMPLEFOLD2 in models:
-        cache = (getattr(args, "cache_dir", None) or args.weights_dir or
-                 Path(os.getenv("SIMPLEFOLD2_CACHE") or "~/.cache/simplefold2"))
+        cache = config.sf2_cache(args)
         sf_python = simplefold2_python(args, settings, prepare=run_sample and not failed)
         if not sf_python and not (getattr(args, "simplefold2_python", None) or
                                   os.getenv("SIMPLEFOLD2_PYTHON") or settings.get("simplefold2_python")):
@@ -699,18 +825,24 @@ def doctor(args: argparse.Namespace, settings: dict | None = None) -> int:
                 if value := getattr(args, name, None):
                     extra.extend(["--" + name.replace("_", "-"), value])
 
-    weights = (args.weights_dir or config.WEIGHTS_DIR).expanduser().resolve()
-    if binaries:
-        ancestor = next(path for path in (weights, *weights.parents) if path.is_dir())
-        print(f"[INFO] Weights cache: {weights}, {shutil.disk_usage(ancestor).free / (1024 ** 3):.1f} GiB free")
+    weights = config.weights_dir(args.weights_dir, args.env_dir)
+    ancestor = next(path for path in (weights, *weights.parents) if path.is_dir())
+    print(f"[INFO] Weights cache: {weights}, {shutil.disk_usage(ancestor).free / (1024 ** 3):.1f} GiB free")
     for model in models:
         files = config.MODELS[model].weight_files
-        if model == "esmfold2" and use_python:
-            print("[INFO] Python ESMFold2 verifies its checkpoints at inference.")
+        if model in config.ESMFOLD2_MODELS and use_python:
+            sources = config.esm_sources(weights, getattr(args, "esm_model", None) or config.MODELS[model].python_model,
+                                         getattr(args, "esmc", None), getattr(args, "ccd", None))
+            print(f"[INFO] {model} Python checkpoints: {sources[0]}, {sources[1] or 'model default'}")
             continue
         if model == config.SIMPLEFOLD2:
             name = getattr(args, "sf_model", config.SF2_VARIANTS["3b"])
-            print(f"[INFO] SimpleFold2 cache: {cache.expanduser()} ({name}). Apple verifies weights at inference.")
+            print(f"[INFO] SimpleFold2 cache: {cache} ({name})")
+            missing = list(missing_sf2_weights(cache, name))
+            if missing:
+                print(f"[WARN] {model}: missing or incomplete weights: {', '.join(missing)}")
+            else:
+                print(f"[OK] {model}: weight files found")
             continue
         cached = all((weights / filename).is_file() and (weights / filename).stat().st_size > 0 for filename in files)
         if cached:
@@ -721,9 +853,8 @@ def doctor(args: argparse.Namespace, settings: dict | None = None) -> int:
         print(f"Environment check failed: {', '.join(failed)}", file=sys.stderr)
         return 1
     if run_sample:
-        # Let each model choose its own cache unless the user supplied a common directory.
         run_doctor_sample(python, models, weights if args.weights_dir else None, cuda_dir, args.result_dir,
-                          args.live_msa, extra, args.env_dir)
+                          args.live_msa, extra, args.env_dir, protenix)
     else:
         print("Local dependency checks passed. Run doctor without --quick for a GPU sample.")
     return 0
@@ -759,11 +890,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--backend", choices=("cuda", "python"), help=argparse.SUPPRESS)
     parser.add_argument("--esm-python", help=argparse.SUPPRESS)
     parser.add_argument("--with-esm-python", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--weights-dir", type=Path, metavar="DIR", help="模型权重目录")
+    parser.add_argument("--weights-dir", type=Path, metavar="DIR", help=config.WEIGHTS_HELP)
+    cli.add_sf2_version(parser)
     if action == "create":
+        parser.add_argument("--skip-weights", action="store_true", help="仅安装运行环境，等首次推理时再下载权重")
         parser.add_argument("--with-crop", action="store_true", help="提前准备裁剪组件，默认在首次裁剪时准备")
     else:
-        cli.add_sf2_version(parser)
         parser.add_argument("--esm-model", help=argparse.SUPPRESS)
         parser.add_argument("--esmc", help=argparse.SUPPRESS)
         parser.add_argument("--ccd", help=argparse.SUPPRESS)
@@ -779,7 +911,7 @@ def main(argv: list[str] | None = None) -> int:
     if options.backend == "python":
         if options.model is None:
             options.model = ["esmfold2"]
-        if "esmfold2" not in config.selected_models(options.model):
+        if config.ESMFOLD2_MODELS.isdisjoint(config.selected_models(options.model)):
             parser.error("--backend python requires esmfold2")
     if options.env_dir is not None:
         options.env_dir = options.env_dir.expanduser().resolve()

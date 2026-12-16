@@ -3,8 +3,10 @@
 import heapq
 import json
 import time
+from contextlib import closing, nullcontext
 
 if __package__:
+    from . import config
     from . import simplefold2_runner as sf
     from .gpu_schedule import dispatch
     from .prediction_io import structure_positions
@@ -12,6 +14,7 @@ if __package__:
     from .utils import file_sha256, write_json
     from .workflow import managed_path
 else:
+    import config
     import simplefold2_runner as sf
     from gpu_schedule import dispatch
     from prediction_io import structure_positions
@@ -81,14 +84,18 @@ def predict_missing(output, pairs, alignments, interpreter, args, *, seeds, msa_
         records = {name: (tuple(seq for _, seq in pair), alignments[name]) for name, pair in shard.items()}
         log = folder / "predict.log"
         console(f"SimpleFold2 predicting {len(shard)} pairs. Progress log: {log}")
-        with log.open("w", encoding="utf-8") as stream:
+        # Keep Apple's single shard manifest and progress stream. The native
+        # predictor consumes the shard one complex at a time in its own process.
+        resident = args.sampler == "native" and not args.simplefold2_python
+        session = closing(sf.BatchWorker(config.sf2_cache(args))) if resident else nullcontext()
+        with log.open("w", encoding="utf-8") as stream, session as worker:
             if group:
                 print(f"CUDA_VISIBLE_DEVICES={','.join(group)}", file=stream)
             try:
                 return sf.predict(folder, records, interpreter, args, checkpoints, group, cancelled,
                                   seeds=seeds, msa_mode=msa_mode, write_pae=False, log=stream,
-                                  on_query=progress.finish if progress.active else None)
-            except OSError as exc:
+                                  on_query=progress.finish if progress.active else None, worker=worker)
+            except (OSError, RuntimeError) as exc:
                 print(f"Cannot start predictor: {exc}", file=stream)
                 return 1
 
@@ -116,9 +123,10 @@ def _rank(root, pairs, alignments, interpreter, args, progress):
         if resume:
             attempt = output / f"retry_{time.time_ns()}"
             attempt.mkdir()
-        paths = {name: [alignments.get(seq) for _, seq in pair] for name, pair in missing.items()}
+        paths = {name: [] if args.no_msa else [alignments[seq] for _, seq in pair]
+                 for name, pair in missing.items()}
         locations, codes = predict_missing(attempt, missing, paths, interpreter, args, seeds=[args.seed],
-                                           msa_mode="auto" if args.msa_dir and not args.no_msa else "single",
+                                           msa_mode="single" if args.no_msa else "provided",
                                            progress=progress)
     for name, (query, target) in missing.items():
         row = {"pair": name, "query": query[0], "target": target[0]}

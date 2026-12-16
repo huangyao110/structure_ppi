@@ -68,7 +68,7 @@ def test_labelled_bench_shares_devices_and_restores_row_order(tmp_path, two_gpus
     setup_batch(tmp_path)
     apple_backend(tmp_path)
     (tmp_path / "test.tsv").write_text("G\tC\t1\nG\tA\t0\nG\tC\t0\n")
-    run = run_cli(tmp_path, "bench", "-i", "test.tsv", "-o", "out", "--devices", "1,0", "--cuda-dir", ".",
+    run = run_cli(tmp_path, "bench", "--no-msa", "-i", "test.tsv", "-o", "out", "--devices", "1,0", "--cuda-dir", ".",
                   "--model", "simplefold2", "--model", "boltz-2", "--simplefold2-python", str(tmp_path / "apple"))
     root = tmp_path / "out"
     assert run.returncode == 0, run.stderr + (root / "bench_tasks.tsv").read_text()
@@ -262,9 +262,10 @@ for name, pair in json.loads(Path(arg("--input")).read_text())["queries"].items(
     q.write_text(">q\nG\n")
     t.write_text(">a\nGG\n>b\nAAAAA\n>c\nAAA\n>d\nGGA\n")
     args = ["-q", str(q), "-t", str(t), "-o", str(root), "--top-k", "2", "--devices", "1,0",
-            "--simplefold2-python", str(interpreter), "--af-model", "af2"]
+            "--simplefold2-python", str(interpreter), "--af-model", "af2", "--no-msa"]
     launched = []
-    def run(root, pairs, jobs, args, *, selected):
+    def run(root, pairs, jobs, args, *, selected, prepared_alignments):
+        assert prepared_alignments is None
         assert selected and jobs[0].model == "af2"
         launched.extend(pairs)
         return 0

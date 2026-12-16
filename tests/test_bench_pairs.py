@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from scripts import config
 from scripts.bench_pairs import COMMON, read_pairs
 from test_infer_cuda import FAKE_CUDA, make_runner, read_table, run_cli, serve_msa, setup_disopred
 from test_pair_batch import script_cif
@@ -86,7 +87,7 @@ def test_csv_all_models_single_sequence_and_resume(tmp_path):
     for binary in ("cf-af2", "cf-ef2", "cf-af3"):
         make_runner(tmp_path / binary, FAKE_CUDA + '\nassert "--a3m" not in flags\n')
     apple_backend(tmp_path)
-    args = ["bench", "-i", "cases.csv", "-o", "scores.tsv", "--model", "all", "--seed", "4", "5", "4",
+    args = ["bench", "--no-msa", "-i", "cases.csv", "-o", "scores.tsv", "--model", "all", "--seed", "4", "5", "4",
             "--fasta", "seqs.fa", "--cuda-dir", ".", "--simplefold2-python", str(tmp_path / "apple")]
     run = run_cli(tmp_path, *args)
     root = tmp_path / "scores.work"
@@ -105,7 +106,7 @@ def test_csv_all_models_single_sequence_and_resume(tmp_path):
     assert table[0]["af2_ptm"] == ""
     assert "af2_ranking_score" not in table[0]
     assert all(float(table[0]["boltz-2_" + key]) >= 0 for key in COMMON[3:])
-    assert len(read_table(root / "bench_tasks.tsv")) == 12
+    assert len(read_table(root / "bench_tasks.tsv")) == 2 * len(config.MODELS)
     assert len(read_table(root / "bench_rows.tsv")) == 3
     rerun = run_cli(tmp_path, *args, "--pae-cutoff", "2")
     assert rerun.returncode == 0, rerun.stderr
@@ -124,7 +125,7 @@ def test_reuse_from_native_cif_requires_matching_backend_and_weights(tmp_path):
     (tmp_path / "input.tsv").write_text("G G 1\n")
     binary = tmp_path / "cf-af3"
     make_runner(binary, FAKE_CUDA)
-    args = ("bench", "pairs", "-i", "input.tsv", "--model", "boltz-2", "--cuda-dir", ".",
+    args = ("bench", "pairs", "--no-msa", "-i", "input.tsv", "--model", "boltz-2", "--cuda-dir", ".",
             "--weights-dir", "weights")
     assert run_cli(tmp_path, *args, "-o", "prior", "--seed", "42").returncode == 0
 
@@ -159,7 +160,7 @@ def test_corrupt_pae_only_retries_failed_seed_and_retains_other_models(tmp_path)
     make_runner(tmp_path / "cf-af2", FAKE_CUDA)
     apple_backend(tmp_path)
     (tmp_path / "bad").touch()
-    args = ["bench", "-i", "test.tsv", "-o", "out", "--model", "simplefoldv2", "--model", "af2", "--seed", "4", "5",
+    args = ["bench", "--no-msa", "-i", "test.tsv", "-o", "out", "--model", "simplefoldv2", "--model", "af2", "--seed", "4", "5",
             "--cuda-dir", ".", "--simplefold2-python", str(tmp_path / "apple")]
     first = run_cli(tmp_path, *args)
     assert first.returncode == 1
@@ -184,7 +185,7 @@ def test_msa_is_opt_in_shared_and_partial_failures_are_blank(tmp_path):
     (cache / "0.a3m").write_text(">one\nG\n")
     args = ["bench", "-i", "data.txt", "-o", "out", "--model", "sf2", "--model", "af2", "--msa-dir", "cache",
             "--cuda-dir", ".", "--simplefold2-python", str(tmp_path / "apple")]
-    offline = run_cli(tmp_path, *args)
+    offline = run_cli(tmp_path, *args, "--msa-offline")
     assert offline.returncode == 1
     rows = read_table(tmp_path / "out/bench.tsv")
     assert rows[0]["af2_iptm"] == rows[0]["simplefold2_iptm"] == "0.8"

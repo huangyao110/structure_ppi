@@ -24,21 +24,26 @@ else:
     from workflow import managed_path, pair_identity, register_inputs, result_directory, run_logged_stage
 
 
-def record_plan(root, queries, targets, settings):
+def record_plan(root, queries, targets, settings, *, compatible=None, check_only=False):
     """Pair ordinals identify input records only within one immutable ordered plan."""
     path = managed_path(root, "pair_plan.json")
     plan = {"schema": 1, "settings": settings,
             "queries": [[key, sha256_str(seq)] for key, seq in queries],
             "targets": [[key, sha256_str(seq)] for key, seq in targets]}
     if path.exists():
-        if json.loads(path.read_text()) != plan:
+        previous = json.loads(path.read_text())
+        if (compatible and isinstance(previous, dict) and isinstance(previous.get("settings"), dict)
+                and compatible(previous["settings"], settings)):
+            previous["settings"] = settings
+        if previous != plan:
             raise ValueError(f"Inputs or settings changed in {path}. Choose a new --result-dir.")
     else:
         for name in ("pairs", "pairs.tsv", "pair_tasks.tsv", "selected", "simplefold2", "screen.tsv", config.INPUTS_FILENAME,
                      config.BENCH_RESULTS_FILENAME, config.RESULT_DIRS["infer"]):
             if managed_path(root, name).exists():
                 raise ValueError(f"Existing results without a matching pair plan in {root}")
-        write_json(path, plan)
+        if not check_only:
+            write_json(path, plan)
 
 
 def pair_plan(root, queries, targets):
@@ -92,7 +97,7 @@ def crop_pair(root, ref):
         ref.sequences, ref.a3ms, ref.trim = trimmed_inputs(case, ref.inputs)
 
 
-def run_pairs(root, pairs, jobs, args, *, selected=False):
+def run_pairs(root, pairs, jobs, args, *, selected=False, prepared_alignments=None):
     started = time.monotonic()
     write_json(managed_path(root, "batch_metrics.json"), {"complete": False, "allocated_gpu_hours": 0})
     refs, rows, reports = {}, {}, {}
@@ -104,6 +109,8 @@ def run_pairs(root, pairs, jobs, args, *, selected=False):
         case = folder / "af" if selected else folder
         sequences = tuple(seq for _, seq in pair)
         refs[path] = Pair(sequences, case, pair_identity(sequences))
+        if prepared_alignments is not None:
+            refs[path].a3ms = [prepared_alignments[seq] for seq in sequences]
         with result_directory(managed_path(root, case)) as directory:
             register_inputs(directory, refs[path].inputs)
             reports[path] = RunReport.start(directory, pair[0][0], pair[1][0], trim, jobs)
@@ -155,7 +162,8 @@ def run_pairs(root, pairs, jobs, args, *, selected=False):
     table = managed_path(root, "pair_tasks.tsv")
     write_table(table, ("pair", *FIELDS), tasks())
     try:
-        prepare = prepare_msa if trim or not getattr(args, "no_msa", False) else None
+        needs_msa = trim or (prepared_alignments is None and not getattr(args, "no_msa", False))
+        prepare = prepare_msa if needs_msa else None
         run_cases(root, refs, rows, jobs, args, score, fail, prepare=prepare,
                   predict_cases=run_predictions, transform=crop if trim else None,
                   label="Refine" if selected else "Inference")

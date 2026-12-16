@@ -1,4 +1,4 @@
-"""Group uncached reference predictions by checkpoint and compatible seed sets."""
+"""Stream uncached predictions to the active checkpoint on each GPU lane."""
 
 import json
 import logging
@@ -15,16 +15,18 @@ from threading import Event
 
 if __package__:
     from . import config
-    from .ef2_worker import Ef2Worker
-    from .infer_cuda import (FOLD_ERRORS, CudaRunner, Fold, dispatch_folds, resolve_backend,
+    from .localfold_worker import LocalFoldWorker
+    from .infer_cuda import (FOLD_ERRORS, CudaRunner, Fold, dispatch_folds, resolve_backend, select_worker,
                              import_prediction, prediction_metadata, resident_folds, reuse_prediction)
+    from .simplefold2_runner import BatchWorker
     from .utils import file_sha256
     from .workflow import complex_identity, managed_path, register_inputs, result_directory
 else:
     import config
-    from ef2_worker import Ef2Worker
-    from infer_cuda import (FOLD_ERRORS, CudaRunner, Fold, dispatch_folds, resolve_backend,
+    from localfold_worker import LocalFoldWorker
+    from infer_cuda import (FOLD_ERRORS, CudaRunner, Fold, dispatch_folds, resolve_backend, select_worker,
                             import_prediction, prediction_metadata, resident_folds, reuse_prediction)
+    from simplefold2_runner import BatchWorker
     from utils import file_sha256
     from workflow import complex_identity, managed_path, register_inputs, result_directory
 
@@ -54,12 +56,12 @@ class BatchCache:
     runners: dict = field(default_factory=dict)
     capabilities: dict = field(default_factory=dict)
     digests: dict = field(default_factory=dict)
-    ef2: Ef2Worker | None = None
+    worker: BatchWorker | LocalFoldWorker | None = None
 
-    def close_ef2(self):
-        if self.ef2 is not None:
-            self.ef2.close()
-            self.ef2 = None
+    def close(self):
+        if self.worker is not None:
+            self.worker.close()
+            self.worker = None
 
     def digest(self, path):
         if path not in self.digests:
@@ -95,7 +97,7 @@ def pending_folds(root, group, locks, log, *, sources=()):
     return pending
 
 
-def fold_chunk(root, groups, runner, log, cancelled, devices=None):
+def fold_chunk(root, groups, runner, log, cancelled, devices=None, worker=None):
     # Recheck under the actual publication locks. A concurrent run may have
     # completed some seeds since planning, making their seed sets different.
     with ExitStack() as locks:
@@ -112,7 +114,7 @@ def fold_chunk(root, groups, runner, log, cancelled, devices=None):
                 raise KeyboardInterrupt
             started = time.monotonic()
             for fold, method, error in dispatch_folds(runner, batch, resume=True, log=log,
-                                                      cancelled=cancelled, devices=devices):
+                                                      cancelled=cancelled, devices=devices, worker=worker):
                 if "infer_seconds" in fold.row:
                     fold.row["infer_seconds"] = round(time.monotonic() - started, 3)
                 if error is None:
@@ -121,10 +123,11 @@ def fold_chunk(root, groups, runner, log, cancelled, devices=None):
                     fold.failed(error, log)
 
 
-def stream_ef2(root, cases, worker, log, cancelled, notify):
+def stream_resident(root, cases, worker, log, cancelled, notify, seed_limit):
     # A process-wide precision change is only needed once for a ready queue
     # ordered from small to large. Reports retain the original case order.
-    cases.sort(key=lambda group: sum(map(len, group[0].sequences)))
+    if worker.model in config.ESMFOLD2_MODELS:
+        cases.sort(key=lambda group: sum(map(len, group[0].sequences)))
     started = {}
 
     def acquire(group, locks):
@@ -138,7 +141,7 @@ def stream_ef2(root, cases, worker, log, cancelled, notify):
         notify(fold.reference)
 
     for fold, method, error in resident_folds(worker, cases, log, cancelled or Event(),
-                                              acquire=acquire, released=released):
+                                              acquire=acquire, released=released, seed_limit=seed_limit):
         if "infer_seconds" in fold.row and fold.reference in started:
             fold.row["infer_seconds"] = round(time.monotonic() - started[fold.reference], 3)
         if error is None:
@@ -172,12 +175,10 @@ def run_predictions(root, references, rows, jobs, alignments, args, *, on_ready=
     log_path = managed_path(root, config.STAGE_LOG_PATTERN.format(stage=stage))
     with log_path.open("a", encoding="utf-8", buffering=1) as log, ExitStack() as session:
         if own_cache:
-            session.callback(cache.close_ef2)
+            session.callback(cache.close)
         if devices:
             print(f"CUDA_VISIBLE_DEVICES={','.join(devices)}", file=log)
         for model, items in groupby(enumerate(jobs), key=lambda item: item[1].model):
-            if model != "esmfold2":
-                cache.close_ef2()
             if cancelled and cancelled.is_set():
                 raise KeyboardInterrupt
             if progress:
@@ -213,7 +214,7 @@ def run_predictions(root, references, rows, jobs, alignments, args, *, on_ready=
                 try:
                     case = getattr(ref, "case_dir", Path(config.BENCH_CASES_DIR) / path.name)
                     folder = case / config.RESULT_DIRS["infer"]
-                    a3ms = case_alignments(ref, alignments, args)
+                    a3ms = case_alignments(ref, alignments, args) if spec.supports_msa else []
                     digests = [cache.digest(p) for p in a3ms]
                     identity = getattr(ref, "inputs", None) or complex_identity(ref.sequences)
                     group = []
@@ -242,13 +243,19 @@ def run_predictions(root, references, rows, jobs, alignments, args, *, on_ready=
 
             if not cases:
                 continue
-            if model == "esmfold2" and isinstance(runner, CudaRunner) and cache.ef2 is None:
-                cache.ef2 = runner.resident_worker(devices)
-                if cache.ef2 is None and gpu_count == 1:
-                    print("cf-ef2 featuriser unavailable, using the standalone runner", file=log)
-            if cache.ef2 is not None:
-                stream_ef2(root, cases, cache.ef2, log, cancelled, notify)
+            cache.worker = select_worker(cache.worker, runner, devices)
+            if isinstance(cache.worker, LocalFoldWorker):
+                stream_resident(root, cases, cache.worker, log, cancelled, notify, seed_limit)
+            elif cache.worker is not None:
+                # Finish all requested seeds for this case before moving on.
+                for group in cases:
+                    for start in range(0, len(group), seed_limit):
+                        fold_chunk(root, [group[start:start + seed_limit]], runner, log,
+                                   cancelled, devices, cache.worker)
+                    notify(group[0].reference)
             else:
+                if isinstance(runner, CudaRunner) and gpu_count == 1:
+                    print(f"{spec.binary} featuriser unavailable, using the standalone runner", file=log)
                 count = min(args.batch_size, len(cases)) if gpu_count == 1 else 1
                 seeds = min(seed_limit, max(map(len, cases))) if gpu_count == 1 else 1
                 batch_size, width = runner.limits(cache.capabilities, count, seeds)

@@ -32,12 +32,13 @@ def compiler():
 
 
 @lru_cache(maxsize=4)
-def build(root, nvcc):
-    """Build one PTX fatbin per source/toolkit. The driver JIT targets the visible GPU."""
+def build(root, nvcc, *, baseline=False):
+    """Build PTX for driver JIT. The optional regression baseline uses plain attention and cuBLAS."""
     if not nvcc:
         raise RuntimeError("CUDA compiler unavailable")
     nvcc = Path(nvcc).resolve()
-    key = hashlib.sha256(f"{ABI}:{fingerprint()}:{nvcc}:{nvcc.stat().st_mtime_ns}".encode()).hexdigest()
+    spec = f"{ABI}:{fingerprint()}:{nvcc}:{nvcc.stat().st_mtime_ns}:{baseline}"
+    key = hashlib.sha256(spec.encode()).hexdigest()
     cache = Path(root) / "native"
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     destination = cache / f"sf2-{key[:24]}.so"
@@ -51,6 +52,7 @@ def build(root, nvcc):
                         str(nvcc),
                         "-std=c++17",
                         "-O3",
+                        *(["-DSF2_BASELINE"] if baseline else []),
                         "--shared",
                         "--cudart=shared",
                         "-Xcompiler=-fPIC",
@@ -62,6 +64,7 @@ def build(root, nvcc):
                         str(nvcc.parent.parent / "lib64"),
                         str(SOURCE / "simplefold2.cu"),
                         "-lcublas",
+                        "-lcublasLt",
                         "-o",
                         str(library),
                     ],

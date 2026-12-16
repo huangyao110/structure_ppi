@@ -23,6 +23,7 @@ SUBCOMMANDS = {
     "infer": ("infer_cuda", "用指定模型进行结构预测"),
     "score": ("calc_ipsae", "对项目结果或外部预测目录计算界面评分"),
     "export": ("export", "按指定配对或全组合导出 ProteinX 或 Boltz 输入"),
+    "models": ("models", "列出模型、版本、简写、MSA 支持及权重目录，models install 安装权重"),
     "doctor": ("environment", "验证运行环境和模型，doctor create 可创建受管环境"),
     "update": ("environment", "从 GitHub 更新当前安装"),
 }
@@ -68,8 +69,8 @@ def run_subcommand(sub_cmd: str, script_args: list[str]) -> int:
     if sub_cmd == "rename-msa":
         tools = f"{__package__}.tools" if __package__ else "tools"
         return importlib.import_module(f"{tools}.rename_msa").main(script_args)
-    # Local table conversion and offline evaluation only use the standard library.
-    offline = sub_cmd == "export" or (sub_cmd == "bench" and script_args[:1] in (["screen"], ["--help"], ["-h"]))
+    # These commands only need the standard library and never activate the prediction runtime.
+    offline = sub_cmd in {"models", "export"} or (sub_cmd == "bench" and script_args[:1] in (["screen"], ["--help"], ["-h"]))
     try:
         if not offline:
             environment.apply_runtime(sub_cmd)

@@ -12,8 +12,24 @@
 
 ```bash
 python -m pip install "git+https://github.com/huangyao110/structure_ppi.git@main"
+structppi models install --model af2
 structppi doctor --quick
 ```
+
+默认权重目录是 `~/weights/structppi`。`pip install` 安装程序，`models install` 把所选模型推理所需的权重直接装到此目录，无需启动 GPU 推理。跳过预下载时，首次推理会在同一目录补齐所缺文件。运行 `structppi models` 可查看当前路径和模型列表。
+
+```bash
+structppi models install --model af2 boltz-2 ptx ptxm --weights-dir /data/weights
+structppi models install --model sf2 --sf-version 3b
+structppi doctor --quick --model all
+```
+
+第一条命令成功后，后续安装、诊断和推理会沿用 `/data/weights`。可用 `structppi models install --model all` 安装全部默认推理权重。SimpleFold2 的其他规格需分别选择 `--sf-version`。Protenix Mini 还需要支持 Mini 的 CUDA 后端，见下文的 `doctor create` 命令。
+
+- 路径优先级从高到低依次为本次命令的 `--weights-dir`、环境变量 `STRUCTPPI_WEIGHTS_DIR`、上次安装保存的路径和默认路径。普通推理和诊断的 `--weights-dir` 只对本次命令生效。显式指定的模型文件、语言模型和兼容选项 `--cache-dir` 仍可单独覆盖相应组件。
+- `models install` 与 `doctor create` 在指定目录安装成功后，将绝对路径写入当前受管环境的 `weights-dir` 文件，通常位于 `~/.local/share/structppi-tools/`。安装其他模型时沿用同一目录即可。目录内的 `af3am-*` 和 `model-multimer` 供 LocalFold 使用，`simplefold2_*` 供 Apple 模型使用，`models--*` 保存语言模型和 Python 后端的 Hugging Face 快照。
+- 升级后可执行 `models install` 导入可复用的旧缓存。程序保留旧文件，同一文件系统优先使用硬链接，跨盘时复制。请勿手工原地修改权重。切换目录可能触发已有结果的权重一致性检查，建议新任务使用独立结果目录。
+- `doctor create --model ...` 默认在创建环境时一并安装所选权重。只需要准备程序时可加 `--skip-weights`。安装器只下载当前后端所需的版本，额外存档的原始或量化文件不参与自动切换。
 
 ESMFold2 的推理程序随包安装。首次使用 SimpleFold2、DockQ 评分或末端裁剪时，StructPPI 会按需准备相应的依赖，首次使用各模型时还会下载缺少的权重。请为第一次运行留出网络、磁盘空间和准备时间。`doctor` 和 `doctor --quick` 都会检查本地依赖、裁剪组件和权重缓存。加上 `--quick` 后，检查结束即退出，跳过权重下载、样例推理和评分。`run --dry-run` 只预览任务。
 
@@ -31,7 +47,6 @@ ESMFold2 的推理程序随包安装。首次使用 SimpleFold2、DockQ 评分�
 | 两个模型的实际推理 | `structppi doctor --model af2 boltz-2` |
 | 指定权重缓存和样例结果目录 | `structppi doctor --model af2 --weights-dir /data/weights -o results/doctor` |
 
-LocalFold 默认使用 `~/.cache/localfold`。SimpleFold2 的结构和置信模型默认使用 `~/.cache/simplefold2`，语言模型使用 Hugging Face 缓存。如果指定了其他目录，在后续的 `run` 或 `infer` 命令中传入同一个 `--weights-dir` 即可复用。
 
 </details>
 
@@ -43,7 +58,9 @@ LocalFold 默认使用 `~/.cache/localfold`。SimpleFold2 的结构和置信模�
 structppi run -q query.fa -t target.fa --model af2 -o results/pair-ab
 ```
 
-`run` 先准备 MSA，再启动推理。每份预测保存或复用后就可以开始评分，同时 GPU 继续运行后续任务。缺少比对的序列会发送给配置的 [MSA 服务](#msa-服务与认证)。未指定服务且没有本机配置时，程序会使用公共服务。运行后先打开结果目录顶层的 `summary.tsv`。其中的 `af2.structure` 可直接定位代表结构，`tasks.tsv` 记录每个模型和种子的进度、错误及缓存复用情况。
+支持多序列比对（MSA）的模型默认使用 MSA。`esmfold2-fast` 和 `esmfold2.1-fast` 只使用序列，单独运行时跳过比对。`run`、`bench pairs`、`bench structure` 和 `screen` 会把缓存中缺少的序列提交给配置的 [MSA 服务](#msa-服务与认证)。**未配置服务时会使用公共服务。** 仅使用本地比对请加 `--msa-offline`，只用序列推理请加 `--no-msa`。独立的 `infer` 只读取已有比对。
+
+`run` 先准备 MSA，再启动推理。每份预测保存或复用后就可以开始评分，同时 GPU 继续运行后续任务。运行后先打开结果目录顶层的 `summary.tsv`。其中的 `af2.structure` 可直接定位代表结构，`tasks.tsv` 记录每个模型和种子的进度、错误及缓存复用情况。
 
 ### 先预览任务数量
 
@@ -75,6 +92,7 @@ structppi run -q queries.fa -t targets.fa --model af2 boltz-2 \
 
 | 用途 | 入口 |
 | --- | --- |
+| 列出模型、版本、项目简写和 MSA 支持情况 | `models` |
 | 单对或批量预测及评分 | `run` |
 | 初筛、导出候选和可选复筛 | `screen` |
 | 逐行追加分数、DockQ 结构基准、离线筛选评估 | [`bench pairs`](#带标签的蛋白对)、[`bench structure`](#dockq-基准比较)、[`bench screen`](#离线评估初筛) |
@@ -109,14 +127,21 @@ python -m pip install --upgrade "git+https://github.com/huangyao110/structure_pp
 
 ```bash
 # 单独预测，默认 3B
-structppi run -q query.fa -t target.fa --model simplefold2 --no-msa -o results/sf2
+structppi run -q query.fa -t target.fa --model simplefold2 -o results/sf2
 
 # 用较小的主干做初筛
 structppi screen -q query.fa -t targets.fa --sf-version 155m --top-k 10 -o results/screen-155m
 
 # 在同一份带标签数据上比较两个模型
 structppi bench pairs -i pairs.tsv --model af2 simplefold2 --sf-version 850m -o results/bench-850m
+
+# 单独评估减少采样步数后，初筛速度与召回率的变化
+structppi bench pairs -i pairs.tsv --model simplefold2 --sf-steps 50 -o results/bench-3b-50
 ```
+
+`--sf-steps` 控制 SimpleFold2 的扩散步数。官方版本默认 200 步。减少步数会改变坐标、ipTM 和排序，请使用独立的输出目录，在有标签的数据上比较召回率后再决定是否用于初筛。不同步数的预测不会相互复用。
+
+托管环境中的 SimpleFold2 在单模型和混合模型任务中都能复用预测进程。每对结果单独校验、保存。中断后用原命令和同一目录继续即可。显存紧张时按阶段调入权重，详见 [SimpleFold2 显存管理](doc/simplefold2_cuda.md)。
 
 `run`、`infer`、`screen`、`bench pairs`、`bench structure` 和 `doctor` 统一使用 `--sf-version`。每条命令选择一个 SimpleFold2 版本，切换版本请换结果目录。`prediction.json`、`screen.tsv`、`screen_metrics.json` 和基准明细中的 `checkpoint` 记录实际版本。普通预测在 `infer/simplefold2/` 中保存结构、PAE 和置信度，修改评分阈值后可直接用 `score` 重算。
 
@@ -126,19 +151,23 @@ structppi bench pairs -i pairs.tsv --model af2 simplefold2 --sf-version 850m -o 
 
 ## 初筛与复筛
 
-`screen` 对两个 FASTA 的记录做笛卡尔积，用一个模型的 ipTM 排名。为减少初筛耗时，默认选择 SimpleFold2，每个候选只保留结构和排名所需的置信度结果，省去完整 PAE 的导出。用 `--model` 可以选择六个模型中的任意一个。需要为全部候选计算界面分数时，直接用 `run`。
+`screen` 对两个 FASTA 的记录做笛卡尔积，用一个模型的 ipTM 排名。为减少初筛耗时，默认选择 SimpleFold2，每个候选只保留结构和排名所需的置信度结果，省去完整 PAE 的导出。用 `--model` 可以选择下表中的任意模型。需要为全部候选计算界面分数时，直接用 `run`。
 
 ```bash
 # 默认用 SimpleFold2 初筛，取前 10 对交给 AF2
 structppi screen -q queries.fa -t targets.fa -o results/screen \
   --top-k 10 --refine-model af2
 
-# 也可以用 Boltz-2 初筛，再用 SimpleFold2 复筛
+# 用 Fast 初筛，只有入围的配对才为 ESMFold2.1 复筛准备 MSA
+structppi screen -q queries.fa -t targets.fa -o results/ef21-screen \
+  --model esmfold2.1-fast --top-k 10 --refine-model esmfold2.1
+
+# 用 Boltz-2 初筛，再用 SimpleFold2 复筛，两个阶段都只用序列
 structppi screen -q queries.fa -t targets.fa -o results/reverse \
   --model boltz-2 --top-k 10 --refine-model simplefold2 --refine-seed 11 22 --no-msa
 ```
 
-初筛默认使用单序列。`--msa-dir` 可复用本地 A3M。SimpleFold2 初筛允许部分链缺少比对，其他初筛模型需要两条链的缓存都齐备。复筛默认按 `run` 的规则补齐 MSA，加 `--no-msa` 让两个阶段都只使用序列。
+使用 MSA 的初筛模型会先按序列去重，为每条链准备 A3M。任一条链缺少比对且无法补齐时，初筛会报错。复筛时，需要 MSA 的模型优先复用初筛的比对。用 Fast 初筛时，程序会等排名完成后再为需要比对的复筛模型准备入围序列的 A3M。传入 `--no-msa` 可让两个阶段都只用序列。续跑旧的单序列任务时也要加上 `--no-msa`，切换到 MSA 模式请换一个结果目录。
 
 `screen.tsv` 记录初筛模型、种子、ipTM、排名、结构路径和失败原因。`--top-k` 将入围配对的双链 FASTA 写入 `selected/`。可用 `--refine-model af2 boltz-2` 同时指定多个复筛模型，或用 `--refine-model all` 选择全部模型。结果沿用 `selected/<pair>/af/`，明细见 `pair_tasks.tsv`。`--seed` 指定初筛种子，`--refine-seed` 指定复筛种子。旧选项 `--af-model` 和 `--af-seed` 仍可用。
 
@@ -177,15 +206,21 @@ structppi screen -q queries.fa -t targets.fa -o results/screen4 \
   --devices 0,1,2,3 --top-k 20 --refine-model af2 boltz-2
 ```
 
-默认每个任务独占一张卡。若单个长复合物需要跨卡，可给 Boltz-2、Mol-1 或 ESMFold2 指定 `--devices 0,1 --gpus-per-fold 2`。四张卡加 `--gpus-per-fold 2` 会形成两个互不重叠的双卡组。每个跨卡预测单独调用支持 `--gpus=N` 的原生后端。分片宽度写入预测元数据，比较不同宽度时请使用不同结果目录。
+默认每个预测使用一张卡。所有模型在默认后端下都按**每卡一个常驻进程、一次一个复合物**运行。相同模型连续接收已就绪的任务，包括后续才完成 MSA 的输入。即使设置 `--batch-size 1`，也会复用进程。换模型前先退出旧进程，推理队列清空后释放显存，CPU 可继续评分。全部命中缓存时无需启动推理进程。
 
-SimpleFold2 在多卡上并行处理不同复合物或种子，每个预测使用一张卡。在 `screen` 中，`--gpus-per-fold` 仅作用于支持跨卡的复筛模型。SimpleFold2 初筛按双链总长度的平方均衡分片，每个副本只加载一次 predictor。多分片的查询、日志及 Apple 元数据在 `simplefold2/shard_*/`。程序按估算的主机可用内存限制副本数，也可用 `--sf-workers N`（别名 `--screen-workers`）设置上限。复筛分别用 `--msa-cpu`、`--devices` 和 `--score-workers` 控制比对、推理、评分的并发，评分进程数不会限制 GPU 工作进程数。
+AF2、Boltz-2、OpenDDE-v2、Mol-1、Protenix 系列和 ESMFold2 使用 LocalFold 的 `--serve` 接口。GPU 推理时，CPU 可准备下一份输入并校验上一份输出。SimpleFold2 由托管 Python 进程逐对预测，按可用显存安排权重。常驻期间各模型仍需为当前输入分配临时显存，长序列可能超出单卡容量。
+
+若单个长复合物需要跨卡，可给 Boltz-2、Mol-1 或 ESMFold2 指定 `--devices 0,1 --gpus-per-fold 2`。四张卡加 `--gpus-per-fold 2` 会形成两个互不重叠的双卡组。每个跨卡预测单独调用支持 `--gpus=N` 的原生后端。分片宽度写入预测元数据，比较不同宽度时请使用不同结果目录。
+
+SimpleFold2 在多卡上并行处理不同复合物或种子，每个预测使用一张卡。在 `screen` 中，`--gpus-per-fold` 仅作用于支持跨卡的复筛模型。SimpleFold2 初筛按双链总长度的平方均衡分片，每个副本只加载一次 predictor。多分片的查询、日志及 Apple 元数据在 `simplefold2/shard_*/`。程序按估算的主机可用内存限制副本数，也可用 `--sf-workers N`（别名 `--screen-workers`）设置上限。用 `--msa-cpu` 控制比对并发。复筛分别用 `--devices` 和 `--score-workers` 控制推理和评分的并发，评分进程数不会限制 GPU 工作进程数。
 
 可选的 `--gpu-profile /data/structppi/gpu-history.jsonl` 在标准预测队列中记录卡组、长度和 MSA 深度区间、模型参数、批次墙钟时间和显存样本。后续运行使用同一文件，可按历史耗时和可用显存选择卡组。显存由 `nvidia-smi` 对后端进程和子进程抽样，短时峰值可能漏采。SimpleFold2 初筛的耗时及显存可查 Apple 的 `run_metadata.json`。[调度设计与性能验收](doc/multi_gpu_inference.md)
 
 ## 模型与参数
 
-`run`、`infer`、`bench pairs`、`bench structure` 和 `doctor` 支持在一次调用中选择多个模型。例如 `--model af2 simplefold2` 与旧写法 `--model af2 --model simplefold2` 等效。模型按首次出现的顺序去重，`--model all` 选择下表全部六个模型。`screen` 的初筛阶段只选一个模型。
+运行 `structppi models`（源码目录中用 `python main.py models`）可在终端查看模型、默认版本和 MSA 支持情况。表中的名称和短别名都可传给 `--model`。此命令直接读取项目配置，无需 GPU 或下载权重。
+
+`run`、`infer`、`bench pairs`、`bench structure` 和 `doctor` 支持在一次调用中选择多个模型。例如 `--model af2 simplefold2` 与旧写法 `--model af2 --model simplefold2` 等效。模型按首次出现的顺序去重，`--model all` 选择下表全部模型。`screen` 的初筛阶段只选一个模型。
 
 | 模型参数 | 检查点 | CUDA 后端 | 默认种子 | 其他默认参数 |
 | --- | --- | --- | ---: | --- |
@@ -193,16 +228,49 @@ SimpleFold2 在多卡上并行处理不同复合物或种子，每个预测使�
 | `boltz-2` | `boltz2` | `cf-af3` | 42 | 3 次 recycle，200 个扩散步，每个种子 1 个样本 |
 | `opendde-v2` | `opendde_v2` | `cf-af3` | 42 | 3 次 recycle，200 个扩散步，每个种子 1 个样本 |
 | `mol-1` | `mol1` | `cf-af3` | 42 | 3 次 recycle，200 个扩散步，每个种子 1 个样本 |
-| `esmfold2` | `ef2`（ESM-C 6B） | `cf-ef2` | 0 | 主干运行 4 遍，扩散调度为 200 步 |
+| `protenix-v2` / `ptx` | `protenix2` | `cf-af3` | 42 | 主干运行 10 遍，200 个扩散步，每个种子 5 个样本 |
+| `protenix-mini` / `ptxm` | `protenix_mini` | `cf-af3` | 42 | 主干运行 4 遍，5 个扩散步，每个种子 5 个样本 |
+| `esmfold2` | `ef2` | `cf-ef2` | 0 | 默认使用 MSA，主干运行 4 遍，调度 200 步 |
+| `esmfold2.1` | `ef2.1` | `cf-ef2` | 0 | 默认使用 MSA，主干运行 4 遍，调度 200 步 |
+| `esmfold2-fast` | `ef2-fast` | `cf-ef2` | 0 | 仅序列，主干运行 4 遍，调度 200 步 |
+| `esmfold2.1-fast` | `ef2.1-fast` | `cf-ef2` | 0 | 仅序列，主干运行 4 遍，调度 200 步 |
 | [`simplefold2`](#simplefold2-模型) | `simplefold2_3b` | 自动选择 | 42 | 默认 3B，开启置信模型 |
 
 模型版本、权重来源和默认推理参数集中在 `scripts/config.py` 的 `MODELS` 中。每个模型使用各自上游发布的权重和许可。[项目配置](scripts/config.py) · [上游权重说明](https://github.com/sokrypton/colabfold-cuda#weights-and-their-terms) · [AlphaFold 参数许可](https://github.com/google-deepmind/alphafold#model-parameters)
 
+### Protenix 模型
+
+`ptx`、`ptx2` 和 `ptx2.0` 都选择 Protenix-v2。`ptxm` 选择支持 MSA 的 Protenix Mini v0.5.0 默认版。两者默认复用本地 MSA，支持 `--no-msa`。单卡推理使用原生 `cf-af3 --serve`，同一模型连续处理不同复合物和种子。每个种子分别从 5 个样本中选出排名最高的结构用于评分。
+
+在新机器上，若已有的 `cf-af3` 缺少 Mini 支持，先运行以下命令。构建需要 Git、C++17 编译器和 CUDA 工具链。项目会在受管环境中单独编译支持 Mini 的 `cf-af3` 和配套特征处理程序，保留已安装的 LocalFold。显式指定的 `--cuda-dir` 或 `COLABFOLD_CUDA_DIR` 优先，需要指向支持所选模型的构建。
+
+```bash
+structppi doctor create --model ptx ptxm
+structppi doctor --model ptx ptxm
+structppi bench pairs -i pairs.tsv --model ptx ptxm -o results/protenix
+```
+
+首次推理从 [af3-any-model](https://huggingface.co/sokrypton/af3-any-model/tree/main/protenix) 下载两个独立的 INT8 权重包，默认放在 `~/weights/structppi/` 下。原生后端无需 PyTorch `.pt` 文件。量化、采样和浮点运算会影响数值，结果可能与官方 PyTorch 推理有差异。
+
 ### ESMFold2 模型
 
-使用 `--model esmfold2` 即可。程序随 LocalFold 安装，自动完成嵌入和结构预测。多卡运行可以用 `--devices` 分配不同预测，或用 `--gpus-per-fold` 指定单个预测使用的 GPU 数量。
+四个版本共用 ESM-C 6B，每个版本使用独立的结构权重、输出目录和预测缓存。原有的 `--model esmfold2` 仍选择标准版 ESMFold2。Biohub 的 [ESMFold2.1 和 ESMFold2.1-Fast](https://huggingface.co/biohub/ESMFold2.1-Fast) 更新了置信度预测头，以改善无序区的 pLDDT 高估。命令行也接受表中的短名称，例如 `ef2.1-fast`。
 
-每个预测使用一张卡时，CUDA 后端默认在每张卡上启动一个常驻的 `cf-ef2 --serve` 进程。进程在本次命令内跨复合物和种子复用，切换模型或结束命令时释放显存。CPU 在 GPU 推理期间准备下一份输入，并校验、保存上一份结果。每个复合物的结果就绪后即可评分。即使设置 `--batch-size 1`，模型也会保持加载。单个预测跨卡或本机缺少配套特征生成工具时，沿用原有命令行方式。
+```bash
+# 仅用序列预测，自动跳过 MSA 搜索
+structppi run -q query.fa -t target.fa --model esmfold2.1-fast -o results/ef21-fast
+
+# 比较四个版本，两个标准版共享比对
+structppi bench pairs -i pairs.tsv --model esmfold2 esmfold2.1 esmfold2-fast esmfold2.1-fast -o results/ef2
+```
+
+Fast 模型不接收 A3M。单独选择 Fast 并显式要求 `--msa` 时会报错。另行指定 `--crop` 时，裁剪步骤仍需要 MSA，Fast 模型只接收裁剪后的序列。给标准版传 `--no-msa` 只会关闭比对输入，模型权重保持不变。
+
+程序随 LocalFold 安装，自动完成嵌入和结构预测。多卡运行可以用 `--devices` 分配不同预测，或用 `--gpus-per-fold` 指定单个预测使用的 GPU 数量。
+
+当前 `cf-ef2` 的[噪声调度](https://github.com/sokrypton/colabfold-cuda/blob/d136a12e8f5b71f02815318601f29fe069fb5177/ef2/src/sampler.cuh#L41-L54)会移除高于检查点上限的噪声级，并从上限开始采样。因此日志中的 `Parameters` 记录 200 步，`sampler` 记录实际执行的 134 步。比较后端速度时请使用后者计算每步耗时。
+
+单卡预测使用常驻的 `cf-ef2 --serve` 进程。显式选择 `--backend python` 时，每个版本使用对应的 Biohub 仓库。用 `--esm-model` 或 `ESMFOLD2_MODEL` 指定自定义权重时，一次只能选择一个 ESMFold2 版本。
 
 常驻模式按总长度从短到长处理当前已就绪的复合物，报告仍按输入顺序排列。较长的输入可能触发后端的分片计算。如果已经处理过其他样本的进程报出分片三角乘法不支持 FP8，程序会先用新进程按原精度重试一次。只有新进程也出现该错误时，程序才会用 `--no-fp8` 重试，并让同一张卡后续达到该长度的输入也关闭 FP8。较短输入仍用默认精度。关闭 FP8 可能影响数值结果，记录在 `prediction.json` 的 `execution.no_fp8` 中。真正的显存分配失败会单独报告，其他待算项仍会继续。
 
@@ -226,9 +294,11 @@ structppi run -q query.fa -t target.fa \
 | --- | --- | --- |
 | `--seed-batch-size N` | `run`、`infer`、`screen` 复筛、`bench` | 每个模型每次最多合并 8 个待计算的种子。设为 1 可逐种子运行。 |
 | `--score-workers N` | `run`、`score`、`bench` | 同时最多运行 4 个评分进程。`bench` 按参考文件或蛋白对并发。长序列或可用内存较少时可以先设为 1。 |
-| `--batch-size N` | 批量 `run`、`screen` 复筛、`bench` | 每批最多合并 16 个复合物。配合 `--seed-batch-size`，两项都设为 1 可逐项运行。 |
+| `--batch-size N` | 批量 `run`、`screen` 复筛、`bench` | 多卡调度时每次最多分配给一个卡组的复合物数，默认 16。独立启动的后端也用它限制原生批次大小。 |
 
-程序先检查缓存，再根据本机后端支持的参数合并任务。Boltz-2、OpenDDE-v2 和 Mol-1 使用 `cf-af3` 的独立种子样本，ESMFold2 常驻进程逐个接收预测请求。SimpleFold2 将种子列表相同的复合物合并成批，分阶段计算语言模型特征、结构和置信度。AF2 逐种子运行。每个种子的目录、模型参数和报告格式保持不变。重跑时只调度尚未完成或校验失败的预测。
+调度器先跳过已完成且校验通过的预测。常驻进程逐个处理复合物。同一复合物的多个种子按后端能力处理，`--seed-batch-size 1` 可逐种子提交。AF2 按种子准备 MSA 特征，ESMFold2 逐个接收种子。Boltz-2、OpenDDE-v2 和 Mol-1 可共享输入特征并按种子分别保存样本。SimpleFold2 接收同一复合物的种子列表。每个种子的目录、参数和报告格式保持不变。
+
+单个预测跨卡、缺少配套特征工具、显式指定 SimpleFold2 外部解释器，或主机内存限制了可保留的 SimpleFold2 副本数时，标准队列沿用独立调用方式。日志中的 `Started resident` 记录进程号，报告的 `inference` 列用 `resident` 标记常驻预测，`reused` 表示复用已有结果。
 
 为避免评分进程同时占用过多 CPU 线程，ipSAE 和 DockQ 子进程默认将 `OPENBLAS_NUM_THREADS`、`MKL_NUM_THREADS` 和 `OMP_NUM_THREADS` 设为 1。已设置的环境变量优先，推理后端的线程设置保持不变。
 
@@ -279,7 +349,7 @@ results/pair-ab/
 
 三个日志均在结果目录顶层，按 PLINK 风格记录生效选项、起止时间、耗时、状态和退出码。同目录重跑时追加日志。遇到 `SKIPPED`，先查前一步的日志。如果只是一部分预测失败，`run` 会为成功的预测打分，并返回非零退出码。解决报错后，以相同命令和目录重跑即可。[PLINK 日志说明](https://www.cog-genomics.org/plink/2.0/general_usage)
 
-同一批次的 `infer_seconds` 都从本批开始计时，到各自输出就绪为止，时间有重叠。`run` 的 `score.log` 记录推理期间已提交的评分数，耗时只覆盖推理结束后的等待和汇总。比较整轮耗时可用 `time structppi run ...`，请勿累加各行的时间。
+常驻推理的 `infer_seconds` 可包含输入准备、等待前一份请求结束和输出校验。不同任务的计时可能重叠。`run` 的 `score.log` 记录推理期间已提交的评分数，耗时只覆盖推理结束后的等待和汇总。比较整轮耗时可用 `time structppi run ...`，请勿累加各行的时间。
 
 ### 结果校验和历史重算
 
@@ -307,11 +377,11 @@ structppi run -q inputs/query.fa -t inputs/target.fa --model af2 \
   --msa-dir results/shared/msa --result-dir results/new-pair
 ```
 
-`run`、`msa` 和 DockQ 模式的 `bench` 优先使用结果目录的比对，再从 `--msa-dir` 指定的共享目录复制缺项。程序会校验 `0.a3m` 的首条序列，索引缺失或过期时仍可按内容查找。未命中的序列会提交到 MSA 服务，所得比对只写入本次输出目录。共享目录保持只读。启用裁剪时，裁剪和推理使用同一份本地比对。
+`msa`、`run`、`bench pairs`、`bench structure` 和 `screen` 优先使用结果目录的比对，再从 `--msa-dir` 指定的共享目录复制缺项。程序会校验 `0.a3m` 的首条序列，索引缺失或过期时仍可按内容查找。各模型和种子共享同一份比对。新生成的比对只写入本次输出目录，共享目录保持只读。启用裁剪时，裁剪和推理使用同一份本地比对。
 
-**禁止外发序列。** 在 `msa`、`run`、`bench` 或 `screen` 复筛时使用 `--msa-offline`，缺少的比对会报告失败，不会向 MSA 服务发起请求。单独指定 `--msa-dir` 时，带标签的 `bench` 表格仅用缓存，其他工作流仍允许联网补齐。该选项仅限制 MSA 请求，首次运行时模型和依赖仍可能需要下载。
+**只使用本地比对时请加 `--msa-offline`。** 单独指定 `--msa-dir` 仍允许向 MSA 服务请求缺少的比对。`--msa-offline` 下缺少比对会报告失败，不会自动改成单序列推理。该选项仅限制 MSA 请求，首次运行时模型和依赖仍可能需要下载。
 
-若希望完全离线地使用已有比对，也可以用 `infer --msa-dir` 并提前备好权重。该命令要求两条链都命中缓存，缺少时会报错。要直接用两条查询序列推理，可单独指定输出目录，例如 `structppi infer -q query.fa -t target.fa --model af2 -o results/sequence-only/infer`。
+独立的 `infer` 不发起 MSA 搜索。启用 MSA 的模型要求两条链都有匹配的 A3M，Fast 模型可直接读取序列。使用 `--result-dir DIR` 或 `-o DIR` 时，默认从 `DIR/msa` 读取比对。如果 `-o` 指向名为 `infer` 的子目录，则读取与它同级的 `msa` 目录。可用 `--msa-dir` 指定其他缓存。只用序列时可运行 `structppi infer -q query.fa -t target.fa --model af2 --no-msa -o results/sequence-only/infer`。
 
 **调整评分阈值。** 在已有结果目录运行 `structppi score --result-dir results/pair-ab --pae-cutoff 8 --dist-cutoff 10` 即可重新打分。两项阈值的默认值均为 10 Å。`scores.csv` 汇总本次评分，详细报告按阈值分别保存。已有 Boltz 或兼容布局的预测可用 `structppi ipsae -i /path/to/predictions -o results/scores.csv` 评分。
 
@@ -388,7 +458,7 @@ url = "http://192.168.1.10:8000"
 
 三项都未配置时，程序依次使用 ColabFold（`https://api.colabfold.com`）和 DeepFold plmMSA（`https://plmmsa.deepfold.org/v2/colabfold/plmmsa`）。只有在首个服务失败时才把受影响的序列提交给备用服务。两个公共服务均使用匿名请求。[ColabFold](https://github.com/sokrypton/ColabFold#faq) · [DeepFold plmMSA](https://github.com/DeepFoldProtein/plmMSA#drop-in-msa-server-for-folding-engines)
 
-| 需求 | `msa` | `run` |
+| 需求 | `msa` | `run`、`bench`、`screen` |
 | --- | --- | --- |
 | 只向指定服务发送序列 | `--msa-server URL` | `--msa-server URL` |
 | 设置每条序列在每个服务的超时（默认 3600 秒） | `--timeout` | `--msa-timeout` |
@@ -442,11 +512,11 @@ structppi bench pairs -i labelled.csv --fasta proteins.fa -o results/labelled \
 | 选项 | 行为 |
 | --- | --- |
 | `--fasta proteins.fa` | 按 FASTA 标题的第一个字段匹配两列 ID。也接受目录中的 `.fa`、`.faa` 和 `.fasta` 文件，单记录文件还可按文件名去掉后缀匹配。找不到 ID 或同名 ID 对应不同序列时会在推理前报错。 |
-| `--model` | 默认 `af2`，可重复指定。`all` 包含[全部六个模型](#模型与参数)。每个模型都处理全部蛋白对。 |
+| `--model` | 默认 `af2`，可重复指定。`all` 包含[全部模型](#模型与参数)。每个模型都处理全部蛋白对。 |
 | `--reuse-from DIR` | 从另一次 `bench pairs` 的结果目录、`.work` 目录或对应的 TSV 只读复用预测。可重复指定，按命令行顺序选取第一个通过校验的结果。默认只检查当前输出目录。 |
-| `--msa` | 默认只传序列。加此参数或指定 `--msa-server` 后允许向 MSA 服务提交缺少比对的序列。各模型共享同一份比对。 |
-| `--msa-dir DIR`、`--msa-offline` | 单独指定任一选项时只使用缓存。`--msa --msa-dir DIR` 允许联网补齐，`--msa-offline` 始终禁止联网检索比对。 |
-| `--crop` | 等同于 `--trim-disorder`，用 [DISOPRED3](#可选的无序末端裁剪) 裁剪两条链。裁剪需要含同源序列的 MSA。可用 `--msa` 生成或用 `--msa-dir` 提供。配合 `--no-msa` 时只用缓存裁剪，模型仅接收裁剪后的序列。 |
+| `--msa`、`--no-msa` | 支持 MSA 的模型默认共享比对，可用 `--no-msa` 关闭。ESMFold2 系列的两个 Fast 模型始终只接收序列。续跑旧的单序列任务时也要加 `--no-msa`。 |
+| `--msa-dir DIR`、`--msa-offline` | 从共享目录导入已有比对，缺项默认由 MSA 服务补齐。加 `--msa-offline` 可禁止发送序列。 |
+| `--crop` | 等同于 `--trim-disorder`，用 [DISOPRED3](#可选的无序末端裁剪) 裁剪两条链。裁剪需要含同源序列的 MSA。配合 `--no-msa` 时只用缓存裁剪，模型仅接收裁剪后的序列。 |
 | `--seed 11 22 33` | 每个模型运行三个种子。默认使用模型各自的种子，SimpleFold2 默认 42。主表对每项指标取各种子的中位数，逐种子原值保存在明细表。 |
 | `--pae-cutoff`、`--dist-cutoff` | 调整 ipSAE 的 PAE 和距离阈值，默认各 10 Å。改阈值后重跑会复用已校验的预测。 |
 
@@ -463,7 +533,7 @@ structppi bench pairs -i labelled.csv --fasta proteins.fa -o results/labelled \
 
 ## DockQ 基准比较
 
-`bench structure` 批量预测目录中的复合物，并用已知结构检验预测结果。每个参考文件是一个复合物，程序自动读取第一个坐标模型中的全部蛋白链，保留链的顺序和拷贝数。每个模型、每个种子对这份复合物预测一次。默认使用序列和 MSA，传入 `--no-msa` 可只用序列。随后 DockQ 将整份预测与参考结构对齐，为参考中有接触的每个链界面分别评分，并给出整个复合物的 GlobalDockQ。[DockQ](https://github.com/wallnerlab/DockQ)
+`bench structure` 批量预测目录中的复合物，并用已知结构检验预测结果。每个参考文件是一个复合物，程序自动读取第一个坐标模型中的全部蛋白链，保留链的顺序和拷贝数。每个模型、每个种子对这份复合物预测一次。支持 MSA 的模型默认使用序列和 MSA，传入 `--no-msa` 可只用序列。随后 DockQ 将整份预测与参考结构对齐，为参考中有接触的每个链界面分别评分，并给出整个复合物的 GlobalDockQ。[DockQ](https://github.com/wallnerlab/DockQ)
 
 若当前环境没有 DockQ，程序会在首次评分时自动准备 DockQ 2.1.3。仅使用 `bench pairs` 时无需 DockQ。
 
@@ -481,13 +551,13 @@ structppi bench structure -i 4INS.pdb --model boltz-2 -o results/bench-4ins
 
 目录模式读取一级目录内的结构文件，扩展名忽略大小写。每个文件可以有不同的链名和链数。同一条序列在整批数据中共用一份 MSA。序列优先取自 mmCIF 聚合物记录或 PDB 的 `SEQRES`，缺少记录时使用有坐标的残基。若要评估生物学组装，请直接提供该组装的坐标文件。只想单独预测某个子复合物时，可加 `--chains A B`。仅含一条蛋白链的文件会在结果表中标出原因。[4INS 参考结构](https://www.rcsb.org/structure/4INS)
 
-一个复合物的所有比对齐备后，就可以开始预测，无需等待其他复合物。程序从就绪的案例中筛出未完成项，按模型和待计算的种子分组。支持 `--batch` 的 CUDA 后端一次加载权重，连续处理多个复合物。批次异常退出后，程序会核对已写出的结构、链序列和置信度，只单独重试缺失或校验失败的项。[ColabFold-CUDA 批量推理说明](https://github.com/sokrypton/colabfold-cuda/blob/d136a12e8f5b71f02815318601f29fe069fb5177/af3/README.md#many-folds)
+一个复合物的所有比对齐备后，就可以开始预测，无需等待其他复合物。常驻进程异常退出时会记录失败，后续请求可以重启进程。对于 `cf-af3` 一次返回的多个种子，程序会检查各自的结构、链序列和置信度，只单独重试缺失或校验失败的种子。
 
 每个案例的推理结束后，DockQ 可以与后续推理并行。相同案例内的多个种子按顺序评分，独立案例最多同时处理 `--score-workers` 个。汇总文件按参考文件、模型和种子的原始顺序写入。
 
 | 结果目录中的文件 | 用途 |
 | --- | --- |
-| `bench.tsv` | 每个复合物、模型、种子一行。`DockQ` 是该复合物所有参考界面的平均分（0–1），`n_interfaces` 是参与评分的界面数。`prediction` 给出整份预测的路径，`inference` 显示原生批处理、逐份运行或缓存复用。 |
+| `bench.tsv` | 每个复合物、模型、种子一行。`DockQ` 是该复合物所有参考界面的平均分（0–1），`n_interfaces` 是参与评分的界面数。`prediction` 给出整份预测的路径，`inference` 显示常驻推理、原生批处理、逐份运行或缓存复用。 |
 | `bench_interfaces.tsv` | 每个参考界面一行，含原文件链名、匹配的模型链名、该界面的 DockQ、原生接触恢复比例 `fnat`、界面 `iRMSD` 和配体链 `LRMSD`（Å）。同一份预测的各界面使用同一个整复合物链映射。 |
 | `bench_summary.tsv` | 按模型和种子报告成功数及平均 DockQ。`n_common` 和 `mean_DockQ_common` 仅使用所有模型和种子都成功评分的参考文件，便于直接比较。 |
 | `msa/`、`cases/<参考文件名>/` | 整批共享的 A3M，以及每个复合物的输入序列、用于评分的 `native.cif` 和模型预测。多链序列保存在 `chains.fa`，双链输入沿用 `query.fa` 和 `target.fa`。 |
@@ -515,7 +585,7 @@ CSV 还保留后端提供的原始置信度摘要。对旧的多链输入，CSV 
 | 遇到的情况 | 下一步 |
 | --- | --- |
 | `doctor` 找不到 CUDA 后端 | 激活安装项目的环境，运行 `structppi update`，用 `structppi doctor --quick` 检查驱动和程序路径。 |
-| 权重下载失败或磁盘空间不足 | 用 `structppi doctor --quick --weights-dir /path/to/weights` 查看缓存位置和可用空间，在后续推理中指定同一目录。 |
+| 权重下载失败或磁盘空间不足 | 用 `structppi doctor --quick` 查看当前路径和可用空间。可用 `structppi models install --model af2 --weights-dir /path/to/weights` 选择并保存其他路径。 |
 | MSA 超时、认证失败或缺少 `0.a3m` | 从 `msa.log` 找到失败的序列、服务地址和错误原因。检查自建服务的凭据或切换服务，再用原结果目录重试。 |
 | CUDA 后端报告显存不足 | 查看 `infer.log` 和 `nvidia-smi`。单独运行失败的模型，确认可用显存。 |
 | 更新后遇到 `Legacy prediction has no recorded parameters` | 旧预测仍可用 `score` 打分。需要一份带参数记录的新预测时，在同一目录显式指定 `--seed`。 |

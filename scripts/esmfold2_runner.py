@@ -51,16 +51,17 @@ def normalize_output(work, name, result, sequences):
 
 
 class PythonEsmRunner:
-    def __init__(self, args):
+    def __init__(self, args, model):
         python = args.esm_python or os.environ.get("ESMFOLD2_PYTHON") or sys.executable
         self.python = shutil.which(os.path.expanduser(python))
         if not self.python:
             raise ValueError(f"Cannot execute ESMFold2 Python: {python}")
         self.device = args.device
+        self.weights = config.weights_dir(getattr(args, "weights_dir", None))
         self.cache = str(args.esm_cache_dir.expanduser().resolve()) if args.esm_cache_dir else None
         self.parameters = dict(loops=args.num_loops, steps=args.num_sampling_steps,
                                chunk_size=args.chunk_size, lm_dropout=args.lm_dropout)
-        self.settings = dict(name="esm-python", model=model_path(args.esm_model), esmc=model_path(args.esmc),
+        self.settings = dict(name="esm-python", model=model_path(config.checkpoint_name(model, args)), esmc=model_path(args.esmc),
                              ccd=model_path(args.ccd), precision=args.esmc_precision, max_msa=args.max_msa_sequences,
                              seed=args.embed_seed, device_type=args.device.split(":")[0],
                              interpreter=file_identity(Path(self.python)),
@@ -71,7 +72,7 @@ class PythonEsmRunner:
 
     def metadata(self):
         return dict(checkpoint=self.settings["model"], binary=self.python, backend=self.settings, output_format="cif",
-                    binary_mtime_ns=WORKER.stat().st_mtime_ns, weights_dir=self.settings["model"],
+                    binary_mtime_ns=WORKER.stat().st_mtime_ns, weights_dir=str(self.weights),
                     parameters=self.parameters)
 
     def limits(self, capabilities, batch_size, seed_limit):
@@ -93,11 +94,14 @@ class PythonEsmRunner:
                 work = Path(temp)
                 manifest = work / "request.json"
                 embedding = dict(self.settings, weights=first.metadata["weights"])
+                embedding["model"], embedding["esmc"], embedding["ccd"] = config.esm_sources(
+                    self.weights, embedding["model"], embedding["esmc"], embedding["ccd"])
                 manifest.write_text(json.dumps(dict(embedding=embedding, device=self.device, cache=self.cache,
                                                     queries=queries, **self.parameters)))
                 # ESMFold2 and SimpleFold2 use incompatible esm releases. Ignore
                 # the launcher's PYTHONPATH when starting the ESM interpreter.
                 code = gpu_run([self.python, "-EB", str(WORKER), str(manifest)], devices, cancelled, stdout=log,
+                               env={**os.environ, **config.hub_environment(self.weights)},
                                stderr=subprocess.STDOUT if log else None).returncode
                 if code in (-2, 130):
                     raise KeyboardInterrupt

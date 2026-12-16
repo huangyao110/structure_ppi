@@ -19,7 +19,7 @@ def successful(root, *args):
 
 
 def test_public_commands_and_compatibility(tmp_path):
-    names = {"run", "screen", "bench", "msa", "trim", "infer", "score", "export", "doctor", "update"}
+    names = {"run", "screen", "bench", "msa", "trim", "infer", "score", "export", "models", "doctor", "update"}
     assert set(SUBCOMMANDS) == names
     help_text = successful(tmp_path, "--help")
     for old in ("create", "ipsae", "rename-msa", "to-infer", "to-infer-pairs", "to-proteinx",
@@ -31,6 +31,34 @@ def test_public_commands_and_compatibility(tmp_path):
         assert successful(tmp_path, old, "--help") == successful(tmp_path, *route, "--help")
     assert "--chains" not in successful(tmp_path, "bench", "pairs", "--help")
     assert "--crop" not in successful(tmp_path, "bench", "structure", "--help")
+
+
+def test_models_is_offline_and_lists_usable_names(tmp_path, monkeypatch):
+    from unicodedata import east_asian_width
+
+    # Even a broken managed runtime should not prevent reading model help.
+    monkeypatch.setenv("STRUCTPPI_ENV_DIR", str(tmp_path))
+    (tmp_path / config.RUNTIME_FILENAME).write_text("invalid json")
+    listing = successful(tmp_path, "models")
+    assert listing.strip() in successful(tmp_path, "models", "--help")
+    assert "models" in successful(tmp_path, "--help")
+    table = listing.split("\n\n", 1)[0].splitlines()
+    assert len(table) == len(config.MODELS) + 2
+    assert "支持 MSA" in table[0] and "--model" in table[0]
+    assert len(table[1]) <= 80
+    expected = [i for i, char in enumerate(table[1]) if char == "+"]
+    for line in [table[0], *table[2:]]:
+        assert [sum(2 if east_asian_width(c) in "WF" else 1 for c in line[:i])
+                for i, char in enumerate(line) if char == "|"] == expected
+    for line, (key, spec) in zip(table[2:], config.MODELS.items(), strict=True):
+        name, release, option, alias, msa = [cell.strip() for cell in line.split("|")]
+        assert (name, release, option) == (spec.name, spec.release, key)
+        assert config.model_name(option) == key
+        assert msa == ("是" if spec.supports_msa else "否")
+        assert alias == "-" if not spec.aliases else config.model_name(alias) == key
+    assert "ef2.1-fast" in listing and "sf2" in listing and "2.0.0" in listing
+    assert all(variant in listing for variant in config.SF2_VARIANTS)
+    assert run_cli(tmp_path, "models", "--unknown").returncode == 2
 
 
 @pytest.mark.parametrize("route", [("run",), ("infer",), ("trim",), ("bench", "pairs")])
@@ -165,9 +193,34 @@ def test_python_only_managed_runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(environment, "cuda_driver", lambda: (True, "ready"))
     monkeypatch.setattr(environment, "gpu_information", lambda: (True, "ready", []))
     monkeypatch.setattr(environment, "find_cuda_backend", lambda *args: pytest.fail("unexpected native dependency"))
-    assert environment.main(["doctor", "create", "--model", "esmfold2", "--backend", "python"]) == 0
+    assert environment.main(["doctor", "create", "--skip-weights", "--model", "esmfold2", "--backend", "python"]) == 0
     assert environment.read_runtime(root)["esm_backend"] == "python"
     assert environment.main(["doctor", "--quick"]) == 0
+
+
+def test_python_esmfold2_variants_resolve_independent_checkpoints(monkeypatch):
+    import argparse
+    from scripts import cli_options, infer_cuda
+
+    monkeypatch.delenv("ESMFOLD2_MODEL", raising=False)
+    monkeypatch.delenv("ESMFOLD2_PYTHON", raising=False)
+    parser = argparse.ArgumentParser()
+    cli_options.add_models(parser)
+    cli_options.add_msa_options(parser)
+    cli_options.add_execution(parser)
+    models = ("esmfold2", "esmfold2.1", "esmfold2-fast", "esmfold2.1-fast")
+    flags = ["--backend", "python", "--model", *models]
+    args = cli_options.parse_prediction_args(parser, flags)
+    runners = {}
+    assert [infer_cuda.resolve_backend(m, args, runners).metadata()["checkpoint"] for m in models] == [
+        "biohub/ESMFold2", "biohub/ESMFold2.1", "biohub/ESMFold2-Fast", "biohub/ESMFold2.1-Fast"]
+    assert not environment.selected_binaries(models, "python")
+    assert environment.selected_binaries(models, "cuda") == ("cf-ef2",)
+    with pytest.raises(SystemExit):
+        cli_options.parse_prediction_args(parser, [*flags, "--esm-model", "custom"])
+    with pytest.raises(SystemExit):
+        cli_options.parse_prediction_args(parser, ["--backend", "python", "--model", "ef2-fast",
+                                                  "--esm-model", "biohub/ESMFold2"])
 
 
 def test_python_esmfold2_uses_standard_jobs(tmp_path):

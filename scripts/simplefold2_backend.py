@@ -5,6 +5,8 @@ import fcntl
 import json
 import os
 import shutil
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 
@@ -108,6 +110,9 @@ def configure_predictor(engine, library=None):
         def __init__(self, model, **kwargs):
             super().__init__(model, **kwargs)
             self.host_weights = {}
+            self.transfer_stream = None
+            self.overlap_disabled = False
+            self.packed_host = False
             self.use_bf16 = torch.cuda.get_device_capability(self.device)[0] >= 8
             self.native_plm = library is not None and self.use_bf16
             self.stages = {"plm": model.embedder, "trunk": model.arch, "confidence": self.confidence_model}
@@ -141,7 +146,7 @@ def configure_predictor(engine, library=None):
             # StructPPI emits explicit seeds, protein-only JSON and fresh output
             # directories. Leave other inputs to the upstream sequential loop.
             if (library and self.offload_plm and self.confidence_model is not None and seeds
-                    and isinstance(queries, list) and len(queries) > 1
+                    and isinstance(queries, list) and queries
                     and all(c.molecule_type == "protein" for q in queries for c in q.chains)
                     and not any((Path(out_dir)/q.name).exists() for q in queries)):
                 queries = sf2_batch.staged_queries(self, queries, Path(out_dir), seeds,
@@ -173,45 +178,151 @@ def configure_predictor(engine, library=None):
             for encoder in self._encoders():
                 sf2_native.pack_plm(encoder, self.device)
 
-        def _resident(self, phase, n_tokens):
-            # Reuse any weights that fit across phases. Reserve space for
-            # activations and account for other processes on the same GPU.
+        def _available_gib(self):
             free, _ = torch.cuda.mem_get_info(self.device)
-            available = (free + torch.cuda.memory_reserved(self.device)) / 2**30
-            plm, trunk = predict._activations_gib(self.model, n_tokens)
+            return (free + torch.cuda.memory_reserved(self.device)) / 2**30
+
+        def _need_gib(self, phase, n_tokens):
             if phase == "confidence":
-                need = predict.estimate_confidence_memory_gib(self.model, self.confidence_model,
-                                                             n_tokens, offload_plm=True)
-            else:
-                need = self.sizes[phase] + (plm if phase == "plm" else trunk) + 1.
+                return predict.estimate_confidence_memory_gib(
+                    self.model, self.confidence_model, n_tokens, offload_plm=True
+                )
+            plm, trunk = predict._activations_gib(self.model, n_tokens)
+            return self.sizes[phase] + (plm if phase == "plm" else trunk) + 1.
+
+        def can_overlap(self, tokens):
+            if not self.native_plm or self.overlap_disabled or self.confidence_model is None:
+                return False
+            # Keep the denoiser resident. The PLM and confidence weights take
+            # turns sharing the remaining space. Estimates include activations
+            # and 1 GiB of slack. Leave at least one additional GiB free.
+            peak = max(
+                self._need_gib("plm", tokens) + self.sizes["trunk"],
+                self._need_gib("trunk", tokens) + self.sizes["confidence"],
+                self._need_gib("confidence", tokens) + self.sizes["trunk"],
+            )
+            return peak + 1. < self._available_gib()
+
+        def _resident(self, phase, n_tokens):
             keep = {self.stages[phase]}
-            for key, module in self.stages.items():
-                if module not in keep and module in self.host_weights and need + self.sizes[key] < 0.9 * available:
+            if self.overlap_disabled:
+                return keep
+            available = self._available_gib()
+            need = self._need_gib(phase, n_tokens)
+            budget = available - 1. if self.can_overlap(n_tokens) else 0.9 * available
+            for key in ("trunk", "plm", "confidence"):
+                module = self.stages[key]
+                if module not in keep and module in self.host_weights and need + self.sizes[key] < budget:
                     keep.add(module)
                     need += self.sizes[key]
             return keep
 
-        def _place(self, phase, n_tokens):
+        def _release(self, keep):
             # Keep the original CPU mappings. Copying frozen weights back after
             # every phase would allocate another full checkpoint in host RAM.
-            if not self.offload_plm:
-                return
-            active = self.stages[phase]
-            keep = self._resident(phase, n_tokens)
             for module in list(self.host_weights):
                 if module not in keep:
                     module.load_state_dict(self.host_weights.pop(module), assign=True)
                     module.cpu()  # restore nonpersistent buffers as well
-            if active not in self.host_weights:
-                self.host_weights[active] = active.state_dict()
+
+        def _upload(self, phase):
+            active = self.stages[phase]
+            self.host_weights[active] = active.state_dict()
+            try:
+                if phase == "plm" and self.use_bf16 and not self.packed_host:
+                    self._pack_encoders()
+                active.to(self.device, non_blocking=self.packed_host)
+            except Exception:
+                active.load_state_dict(self.host_weights.pop(active), assign=True)
+                active.cpu()
+                raise
+
+        def _place(self, phase, n_tokens):
+            if not self.offload_plm:
+                return
+            self._release(self._resident(phase, n_tokens))
+            if self.stages[phase] not in self.host_weights:
                 try:
-                    if phase == "plm" and self.use_bf16:
-                        self._pack_encoders()
-                    active.to(self.device)
-                except Exception:
-                    active.load_state_dict(self.host_weights.pop(active), assign=True)
-                    active.cpu()
-                    raise
+                    self._upload(phase)
+                except torch.cuda.OutOfMemoryError:
+                    if not self.host_weights:
+                        raise
+                    self.overlap_disabled = True
+                    self._release(set())
+                    torch.cuda.empty_cache()
+                    self._upload(phase)
+
+        def _pack_host_once(self):
+            """Store frozen projections at their existing inference dtype between requests."""
+            if self.packed_host or not getattr(self, "resident_worker", False):
+                return
+            try:
+                available = sf2_batch.available_host_bytes() / 2**30
+            except (OSError, ValueError, IndexError):
+                return
+            size = self.sizes["plm"]
+            if available < 2 * size + 8:
+                return
+            # One allocation avoids rounding each of hundreds of matrices up
+            # to a separate pinned allocator block. Keep most host RAM pageable.
+            buffer = None
+            if available >= 4 * size + 8:
+                weights = list(dict.fromkeys(
+                    p for encoder in self._encoders() for layer in encoder.modules()
+                    if isinstance(layer, torch.nn.Linear) for p in layer.parameters(recurse=False)
+                ))
+                try:
+                    buffer = torch.empty(sum(p.numel() for p in weights), dtype=torch.bfloat16, pin_memory=True)
+                except (RuntimeError, MemoryError):
+                    # Some containers restrict page locking independently of RAM.
+                    pass
+            if buffer is None:
+                for encoder in self._encoders():
+                    sf2_native.pack_plm(encoder, "cpu")
+            else:
+                offset = 0
+                with torch.no_grad():
+                    for weight in weights:
+                        view = buffer.narrow(0, offset, weight.numel()).view_as(weight)
+                        # Preserve shared parameter identity, as Module.to does.
+                        weight.data = view.copy_(weight)
+                        offset += weight.numel()
+            self.packed_host = True
+
+        @contextmanager
+        def prefetch(self, phase, tokens):
+            """Overlap a frozen weight transfer with independent CPU or GPU work."""
+            if not self.can_overlap(tokens) or self.stages[phase] in self.host_weights:
+                yield
+                return
+            keep = self._resident(phase, tokens)
+            if phase == "confidence" and self.stages["trunk"] not in keep:
+                yield
+                return
+            if self.transfer_stream is None:
+                self.transfer_stream = torch.cuda.Stream(device=self.device)
+            stream = self.transfer_stream
+            stream.wait_stream(torch.cuda.current_stream(self.device))
+            self._release(keep)
+
+            def transfer():
+                with torch.cuda.device(self.device), torch.cuda.stream(stream):
+                    if phase == "plm":
+                        self._pack_host_once()
+                    self._upload(phase)
+                    stream.synchronize()
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(transfer)
+                try:
+                    yield
+                finally:
+                    try:
+                        future.result()
+                    except torch.cuda.OutOfMemoryError:
+                        # _upload restored the CPU mapping. The next _place
+                        # will evict other stages before retrying the transfer.
+                        self.overlap_disabled = True
 
     predict.Predictor = Predictor
 

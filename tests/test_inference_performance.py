@@ -95,11 +95,14 @@ def test_all_models_native_calls_and_cached_seed_subsets(tmp_path):
     run = run_cli(tmp_path, *args, "--seed", "11", "22", "33")
     assert not run.returncode, run.stdout + run.stderr
     records = calls(tmp_path)
-    assert len(records) == 7
+    assert len(records) == 16
+    for seed in ("11", "22", "33"):
+        # Protenix ranks five samples per seed. Keep each winner separate.
+        assert records.count(["cf-af3", [seed]]) == 2
     assert records.count(["cf-af3", ["11,22,33"]]) == 3
-    assert ["cf-ef2", ["11", "22", "33"]] in records
+    assert records.count(["cf-ef2", ["11", "22", "33"]]) == 4
     rows = read_table(tmp_path / "out/tasks.tsv")
-    assert len(rows) == 18 and all(r["status"] == "ok" for r in rows)
+    assert len(rows) == 3 * len(config.MODELS) and all(r["status"] == "ok" for r in rows)
     for row in rows:
         folder = tmp_path / "out/infer" / row["job"]
         summary = json.loads((folder / config.CONFIDENCE_SUMMARY_FILENAME).read_text())
@@ -116,11 +119,11 @@ def test_all_models_native_calls_and_cached_seed_subsets(tmp_path):
     assert not (tmp_path / "shared, msa/hash_dir_map.tsv").exists()
     extended = run_cli(tmp_path, *args, "--seed", "11", "44", "22", "55")
     assert not extended.returncode, extended.stdout + extended.stderr
-    added = calls(tmp_path)[7:]
+    added = calls(tmp_path)[len(records):]
     assert added.count(["cf-af3", ["44,55"]]) == 3
-    assert ["cf-ef2", ["44", "55"]] in added
-    assert sum(row["inference"] == "reused" for row in read_table(tmp_path / "out/tasks.tsv")) == 12
-    assert len((tmp_path / "out/score/scores.csv").read_text().splitlines()) == 31
+    assert added.count(["cf-ef2", ["44", "55"]]) == 4
+    assert sum(row["inference"] == "reused" for row in read_table(tmp_path / "out/tasks.tsv")) == 2 * len(config.MODELS)
+    assert len((tmp_path / "out/score/scores.csv").read_text().splitlines()) == 1 + 5 * len(config.MODELS)
     assert [r.split()[0] for r in (tmp_path / "requests").read_text().splitlines()] == ["11,22,33", "44,55"]
 
 

@@ -20,6 +20,7 @@ if __package__:
     from .infer_cuda import profile_signature
     from .msa_cache import a3m_query, find_cached_alignments
     from .progress import InferenceProgress
+    from .simplefold2_runner import BatchWorker
     from .utils import md5_str
     from .workflow import complex_identity, managed_path, register_inputs, result_directory, run_logged_stage
 else:
@@ -30,6 +31,7 @@ else:
     from infer_cuda import profile_signature
     from msa_cache import a3m_query, find_cached_alignments
     from progress import InferenceProgress
+    from simplefold2_runner import BatchWorker
     from utils import md5_str
     from workflow import complex_identity, managed_path, register_inputs, result_directory, run_logged_stage
 
@@ -213,7 +215,11 @@ def run_cases(root, refs, rows, jobs, args, score_case, fail, *, prepare, predic
         pending = []
         active = {}
         ended = False
-        with ThreadPoolExecutor(len(lanes)) as workers:
+        # Reap GPU processes as soon as inference drains. CPU scoring can
+        # continue after the GPU has been returned to the caller.
+        with ExitStack() as sessions, ThreadPoolExecutor(len(lanes)) as workers:
+            for cache in caches.values():
+                sessions.callback(cache.close)
             try:
                 while not cancelled.is_set():
                     events = [queue.get()]
@@ -259,13 +265,16 @@ def run_cases(root, refs, rows, jobs, args, score_case, fail, *, prepare, predic
 
     with (
         InferenceProgress(sum(map(len, rows.values())), label) as progress,
-        ExitStack() as workers,
         ThreadPoolExecutor(args.score_workers) as scoring,
         ThreadPoolExecutor(1) as coordinator,
     ):
-        # ESMFold2 servers are created lazily, and closed before changing models.
-        for cache in caches.values():
-            workers.callback(cache.close_ef2)
+        # Profiling, streamed alignments and seed splitting can dispatch several
+        # batches even when all cases fit within the configured batch size.
+        if ((len(refs) > 1 or len(jobs) > getattr(args, "seed_batch_size", config.SEED_BATCH_SIZE))
+                and not getattr(args, "simplefold2_python", None)
+                and all(getattr(job, "model", None) == config.SIMPLEFOLD2 for job in jobs)):
+            for cache in caches.values():
+                cache.worker = BatchWorker()
         dispatcher = coordinator.submit(dispatch_ready)
         try:
             try:

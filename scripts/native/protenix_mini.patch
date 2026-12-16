@@ -1,0 +1,206 @@
+diff --git a/af3/src/trunk.cuh b/af3/src/trunk.cuh
+index f3cbb1b..419381e 100644
+--- a/af3/src/trunk.cuh
++++ b/af3/src/trunk.cuh
+@@ -2020,7 +2020,9 @@ void msaBlock(Trunk& t, int k) {
+   bool updateFirst = M.flag("trunk.dialect.msaUpdateBeforeOuterProduct");
+   T *lnOpm = nullptr, *lnAtt = nullptr;
+   // (the outer product's and the attention's LayerNorms in one pass where both fit whole, at the most rows a pass reads)
+-  if (!updateFirst && !sharded(t) && !shortPair((size_t)t.n * t.n, t.C)
++  // Mini's only MSA block updates the pair through OPM and the pair stack. It has no row update.
++  const bool updateRows = M.has(B + ".msaAttention1.heads");
++  if (updateRows && !updateFirst && !sharded(t) && !shortPair((size_t)t.n * t.n, t.C)
+       && roomFor(2 * (size_t)t.Smax * t.n * t.Cm * sizeof(T), {"opm.ln", "msaatt.ln"})) {
+     size_t rows = (size_t)t.S * t.n;
+     lnOpm = scratch<T>("opm.ln", rows * t.Cm);
+@@ -2030,9 +2032,11 @@ void msaBlock(Trunk& t, int k) {
+                              B + ".msaAttention1.actNormScale", B + ".msaAttention1.actNormOffset");
+   }
+   if (!updateFirst) { outerProductMean<T>(t, B + ".outerProductMean", lnOpm); stage("msa.opm"); }
+-  msaAttention<T>(t, B + ".msaAttention1", "", lnAtt); stage("msa.attention");
+-  transition<T>(t.msa, (size_t)t.S * t.n, t.Cm, 4, B + ".msaTransition", nullptr,
+-                t.Smax > 1024 ? NEVER_WHOLE : (size_t)t.Smax * t.n); stage("msa.transition");   // (deep: chunks, msaAttention)
++  if (updateRows) {
++    msaAttention<T>(t, B + ".msaAttention1", "", lnAtt); stage("msa.attention");
++    transition<T>(t.msa, (size_t)t.S * t.n, t.Cm, 4, B + ".msaTransition", nullptr,
++                  t.Smax > 1024 ? NEVER_WHOLE : (size_t)t.Smax * t.n); stage("msa.transition");
++  }
+   if (updateFirst) { outerProductMean<T>(t, B + ".outerProductMean"); stage("msa.opm"); }
+   PAIR16 = t.p16;
+   // (a sharded rank short of room: the MSA side's scratch given back before the pair's updates - held into the triangle
+diff --git a/cpp/featurise/af3_export.h b/cpp/featurise/af3_export.h
+index 8c64a57..e2424b9 100644
+--- a/cpp/featurise/af3_export.h
++++ b/cpp/featurise/af3_export.h
+@@ -143,6 +143,8 @@ inline void clearUnknownMsa(Batch& b, const std::vector<int>& masked) {
+ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, const FamilyFlags& D, const std::vector<std::string>& chains,
+                          const std::vector<std::vector<JobTemplate>>& jobTemplates, const Expanded* request, const SearchState& found) {
+   Entries& E = out.entries;
++  // Mini has no template stack, including for empty template slots.
++  if (D.name == "protenix_mini") { E.m("template.passes", 0); return; }
+   // (--template-slots=N: a training entry's hits, more than the four slots a fold reads - train-of3 draws its four
+   // from them a step; the divisor stays the four slots, N_TEMPLATES)
+   const int N_TEMPLATES = 4;
+diff --git a/cpp/featurise/af3_weights.h b/cpp/featurise/af3_weights.h
+index 23e3f6b..a867379 100644
+--- a/cpp/featurise/af3_weights.h
++++ b/cpp/featurise/af3_weights.h
+@@ -225,13 +225,13 @@ inline void templateWeights(Walk& w, const std::string& p, const Dialect& d) {
+   if (w.S.has(TEMPLATE_SINGLE + "/template_feature_bias")) T(".templateFeatureBias", TEMPLATE_SINGLE + "/template_feature_bias");
+ }
+ 
+-inline void msaBlockWeights(Walk& w, const std::string& p, long long index) {
++inline void msaBlockWeights(Walk& w, const std::string& p, long long index, bool updateRows) {
+   auto at = [&](const std::string& path, const std::string& leaf) { w.stacked(p + path, MSA_STACK + "/" + leaf, index); };
+   auto has = [&](const std::string& leaf) { return w.S.has(MSA_STACK + "/" + leaf); };
+-  const auto& v = w.S.dims(MSA_STACK + "/msa_attention1/v_projection/weights");
+-  long long outerChannels = w.S.dims(MSA_STACK + "/outer_product_mean/left_projection/weights")[2];
+-  w.num(p + ".pairChannels", w.S.dims(MSA_STACK + "/msa_attention1/pair_logits/weights")[1]);
+-  w.num(p + ".msaChannels", v[1]);
++  const auto& left = w.S.dims(MSA_STACK + "/outer_product_mean/left_projection/weights");
++  long long outerChannels = left[2];
++  w.num(p + ".pairChannels", w.S.dims(MSA_STACK + "/outer_product_mean/output_b")[1]);
++  w.num(p + ".msaChannels", left[1]);
+   pairTrack(w, p, MSA_STACK, index);
+   std::string o = ".outerProductMean.";
+   w.num(p + o + "outerChannels", outerChannels);
+@@ -248,6 +248,8 @@ inline void msaBlockWeights(Walk& w, const std::string& p, long long index) {
+     at(o + "productNormOffset", "outer_product_mean/product_norm/offset");
+     w.num(p + o + "groups", (double)(outerChannels * outerChannels) / w.S.dims(MSA_STACK + "/outer_product_mean/product_norm/scale")[1]);
+   }
++  if (!updateRows) return;
++  const auto& v = w.S.dims(MSA_STACK + "/msa_attention1/v_projection/weights");
+   std::string a = ".msaAttention1.";
+   w.num(p + a + "heads", v[2]); w.num(p + a + "dimension", v[3]);
+   at(a + "actNormScale", "msa_attention1/act_norm/scale"); at(a + "actNormOffset", "msa_attention1/act_norm/offset");
+@@ -317,8 +319,12 @@ inline void trunkWeights(Walk& w, const Dialect& d, bool& dialectWritten) {
+   for (auto& [k, v] : dialectWalk(*d.t)) w.raw("m trunk.dialect." + k + " " + v);
+   dialectWritten = true;
+   embedderWeights(w, "trunk.embedder");
+-  templateWeights(w, "trunk.template", d);
+-  for (long long i = 0; i < msaBlocks; ++i) msaBlockWeights(w, "trunk.msaBlocks." + std::to_string(i), i);
++  const bool mini = d.t->name == "protenix_mini";
++  if (mini && (pairformerBlocks != 16 || msaBlocks != 1 || w.S.has(TEMPLATE + "/a_proj/weights") ||
++               w.S.has(MSA_STACK + "/msa_attention1/v_projection/weights")))
++    throw std::runtime_error("expected a Protenix Mini v0.5.0 checkpoint");
++  if (!mini) templateWeights(w, "trunk.template", d);
++  for (long long i = 0; i < msaBlocks; ++i) msaBlockWeights(w, "trunk.msaBlocks." + std::to_string(i), i, !mini);
+   if (hasMixer) {
+     long long mixerBlocks = w.S.dims(PAIRMIXER + "/single_attention_q_projection/bias")[0];
+     for (long long i = 0; i < mixerBlocks; ++i) pairformerBlockWeights(w, "trunk.pairMixerBlocks." + std::to_string(i), i, PAIRMIXER);
+@@ -560,6 +566,11 @@ inline void diffusionWeights(Walk& w, const std::string& p, const Dialect& d, bo
+   bool atomPerBlock = d.is("perBlockAtomPairLayerNorm");
+   std::string atomStack = atomPerBlock ? "/__layer_stack_no_per_layer" : "";
+   PairNorm enc = atomPairNorm(w, ENCODER + atomStack, atomPerBlock), dec = atomPairNorm(w, DECODER + atomStack, atomPerBlock);
++  if (d.t->name == "protenix_mini") {
++    if (w.S.dims(enc.projName)[0] != 1 || w.S.dims(dec.projName)[0] != 1)
++      throw std::runtime_error("Protenix Mini needs one diffusion atom block on each side");
++    enc.blocks = dec.blocks = 1;
++  }
+   std::string projectionName = perBlockPair ? TX + "/" + sn + "/" + sn + "/pair_logits_projection/weights" : TX + "/" + sn + "/pair_logits_projection/weights";
+   const auto& projShape = w.S.dims(projectionName);
+   long long superBlocks = projShape[0], projectionStride = w.S.size(projectionName) / superBlocks;
+@@ -655,7 +666,7 @@ inline void diffusionWeights(Walk& w, const std::string& p, const Dialect& d, bo
+   w.wholeIfPresent(e + ".atomChiralToFeatures", HEAD + "/diffusion_atom_chiral_to_features/weights");
+   TE(".projectAtomFeaturesForAggr", "diffusion_project_atom_features_for_aggr/weights");
+   std::string encStack = ENCODER + "/" + stackName(atomPerBlock) + "/diffusion_atom_transformer_encoder";
+-  for (int b = 0; b < 3; ++b) atomBlockWith(w, e + ".blocks." + std::to_string(b), encStack, b, d);
++  for (int b = 0; b < enc.blocks; ++b) atomBlockWith(w, e + ".blocks." + std::to_string(b), encStack, b, d);
+   std::string c = p + ".decoder";
+   w.num(c + ".channels", 128); w.num(c + ".pairChannels", 16); w.num(c + ".heads", 4); w.num(c + ".dimension", 32);
+   w.num(c + ".perTokenChannels", 768);
+@@ -672,7 +683,7 @@ inline void diffusionWeights(Walk& w, const std::string& p, const Dialect& d, bo
+     TD(".postAtomCondLayerNormOffset", "diffusion_post_atom_cond_layer_norm/offset");
+   }
+   std::string decStack = DECODER + "/" + stackName(atomPerBlock) + "/diffusion_atom_transformer_decoder";
+-  for (int b = 0; b < 3; ++b) atomBlockWith(w, c + ".blocks." + std::to_string(b), decStack, b, d);
++  for (int b = 0; b < dec.blocks; ++b) atomBlockWith(w, c + ".blocks." + std::to_string(b), decStack, b, d);
+ }
+ 
+ inline void targetFeatureWeights(Walk& w, const std::string& p, const Dialect& d) {
+diff --git a/cpp/featurise/dialect.h b/cpp/featurise/dialect.h
+index da5d7b3..a8450e0 100644
+--- a/cpp/featurise/dialect.h
++++ b/cpp/featurise/dialect.h
+@@ -42,6 +42,10 @@ inline const std::vector<DialectRow>& dialectRows() {
+       for (const auto& [key, value] : v.set) {
+         bool found = false;
+         for (auto& kv : r.values) if (kv.first == key) { kv.second = value; found = true; }
++        // A variant may specify a sampler constant that the base leaves at its default.
++        if (!found) for (const auto& k : dialectKeys()) if (std::string(k.key) == key) {
++          r.values.push_back({key, value}); found = true; break;
++        }
+         if (!found) throw std::runtime_error(std::string("variant ") + v.name + " overrides " + key +
+                                              ", which dialects.inc does not have: add the row first");
+       }
+diff --git a/cpp/featurise/fetch.h b/cpp/featurise/fetch.h
+index 78e3420..21a8d28 100644
+--- a/cpp/featurise/fetch.h
++++ b/cpp/featurise/fetch.h
+@@ -73,6 +73,7 @@ inline const std::vector<BlobEntry>& blobTable() {
+     {"chai1", "chai1/chai1.int8.bin.zst", chaiRestraints},
+     {"boltz2", "boltz2/boltz2.int8.bin.zst", boltzDn},       // (Boltz's DN rows, the DNA unknown)
+     {"protenix2", "protenix/protenix2.int8.bin.zst", r2},
++    {"protenix_mini", "protenix/protenix_mini.int8.bin.zst", "e469ca1e7cb5c2fe0a86d80aeb873b2f4ded5438"},
+     {"intellifold2", "intellifold2/intellifold2.int8.bin.zst", r2},
+     {"rosettafold3", "rosettafold3/rosettafold3.int8.bin.zst", rf3Absent},   // (its absent s_inputs rows)
+     {"openbind0", "openfold3/openbind0.int8.bin.zst", r2},
+@@ -411,11 +412,11 @@ inline std::string ccd(const std::string& root) {
+ // float32 blobs with its ESM-C 6B, every one read as published.
+ struct ModelWeights { std::string port; std::vector<std::string> dirs; };
+ inline const std::vector<std::string>& af3Models() {
+-  static const std::vector<std::string> m = {"af3", "boltz2", "chai1", "protenix2", "intellifold2", "rosettafold3", "opendde", "opendde_v2", "openbind0", "mol1"};
++  static const std::vector<std::string> m = {"af3", "boltz2", "chai1", "protenix2", "protenix_mini", "intellifold2", "rosettafold3", "opendde", "opendde_v2", "openbind0", "mol1"};
+   return m;
+ }
+ inline std::string modelNames() {
+-  return "af3, boltz2, chai1, protenix2, intellifold2, rosettafold3, opendde, opendde_v2, openbind0, mol1 (af3); model_1_ptm ... model_5_ptm, "
++  return "af3, boltz2, chai1, protenix2, protenix_mini, intellifold2, rosettafold3, opendde, opendde_v2, openbind0, mol1 (af3); model_1_ptm ... model_5_ptm, "
+          "model_1_multimer_v3 ... model_5_multimer_v3 (af2); ef2-fast-600m, ef2-fast-300m, ef2-fast, ef2, ef2.1-fast, ef2.1 (ef2); bioemu2 (bioemu2); rfd4p (rfd4p)";
+ }
+ // which binary folds a model, by name alone - nothing fetched (a binary asks this before downloading anything)
+diff --git a/cpp/featurise/run_defaults.h b/cpp/featurise/run_defaults.h
+index 6eda3fb..aeb7dd9 100644
+--- a/cpp/featurise/run_defaults.h
++++ b/cpp/featurise/run_defaults.h
+@@ -17,10 +17,10 @@ struct RunDefaults { int recycles, samples, steps; };
+ inline bool nativeRunSettings(const std::string& dialect, RunDefaults& d) {
+   struct Row { const char* name; RunDefaults d; };
+   static const Row table[] = { {"alphafold3", {10, 5, 200}}, {"boltz2", {3, 1, 200}}, {"chai1", {3, 5, 200}},
+-                               {"protenix2", {9, 5, 200}}, {"opendde", {9, 5, 200}},
++                               {"protenix2", {9, 5, 200}}, {"protenix_mini", {3, 5, 5}}, {"opendde", {9, 5, 200}},
+                                {"opendde_v2", {9, 5, 200}} };
+   for (const Row& r : table) if (dialect == r.name) { d = r.d; return true; }
+   return false;
+ }
+-inline const char* nativeRunFamilies() { return "alphafold3, boltz2, chai1, protenix2, opendde, opendde_v2"; }
++inline const char* nativeRunFamilies() { return "alphafold3, boltz2, chai1, protenix2, protenix_mini, opendde, opendde_v2"; }
+ }  // namespace lf
+diff --git a/cpp/featurise/standalone.cpp b/cpp/featurise/standalone.cpp
+index 04186a7..7d90361 100644
+--- a/cpp/featurise/standalone.cpp
++++ b/cpp/featurise/standalone.cpp
+@@ -37,7 +37,7 @@ fold writes the structure and its confidences.
+ MODELS (--model=)
+   af3            AlphaFold 3 (default) - Google DeepMind's parameters, academic non-commercial use only: the
+                  first download asks you to accept the terms, or pass --accept-model-terms=alphafold3
+-  boltz2  chai1  protenix2  intellifold2  rosettafold3  opendde  openbind0  mol1
++  boltz2  chai1  protenix2  protenix_mini  intellifold2  rosettafold3  opendde  openbind0  mol1
+                  (chai1 also downloads ESM2 3B, 2.5 GB)
+   opendde_v2     OpenDDE-v2 (Aureka, OpenDDE-v2 Community License): free for research and internal use; running it
+                  as a service for others needs prior notice to Aureka (ai@aureka.com)
+diff --git a/cpp/featurise/variants.h b/cpp/featurise/variants.h
+index 945716d..7d7404b 100644
+--- a/cpp/featurise/variants.h
++++ b/cpp/featurise/variants.h
+@@ -20,6 +20,10 @@ struct FamilyVariant {
+ 
+ inline const std::vector<FamilyVariant>& familyVariants() {
+   static const std::vector<FamilyVariant> v = {
++      // ByteDance protenix_mini_default_v0.5.0: deterministic EDM updates after the initial noise.
++      {"protenix_mini", "protenix2", {{"fusedTemplateEmbedder", "false"},
++         {"sampler.gamma0", "0"}, {"sampler.gammaMin", "1"}, {"sampler.noiseScale", "1.003"},
++         {"sampler.stepScale", "1"}, {"sampler.rho", "7"}, {"sampler.sigmaMin", "0.0004"}, {"sampler.sigmaMax", "160"}}},
+       {"opendde_v2", "opendde", {{"emptyTemplateGapAll", "true"}, {"unknownMasked", "true"}}},
+   };
+   return v;

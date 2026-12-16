@@ -4,19 +4,27 @@
 #include <cmath>
 #include <climits>
 #include <cublas_v2.h>
+#include <cublasLt.h>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include "kernels.cuh"
 #include "confidence.cuh"
 #include "encoders.cuh"
-#include <unordered_set>
 
 namespace sf2 {
 using std::string;
 using Ptr = float *;
+#ifdef SF2_BASELINE
+constexpr bool optimize_structure = false;
+#else
+constexpr bool optimize_structure = true;
+#endif
 
 void check(cudaError_t e) {
     if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
@@ -82,6 +90,121 @@ struct Execution {
     }
 };
 
+// Plans live for exactly one trajectory. Only the warm-up iteration may
+// benchmark kernels. The captured iteration contains just the chosen GEMMs.
+struct ProjectionPlans {
+    struct Plan {
+        cublasLtMatmulDescOpaque_t op{};
+        cublasLtMatrixLayoutOpaque_t a{}, b{}, c{};
+        cublasLtMatmulAlgo_t algo{};
+        bool selected = false;
+
+        int candidates(cublasLtHandle_t lt, int m, int n, int k, cublasLtMatmulHeuristicResult_t *results,
+                       int limit) {
+            cublasOperation_t trans = CUBLAS_OP_T;
+            cublasLtMatmulPreferenceOpaque_t pref{};
+            int count = 0;
+            // Same column-major TN operation as linear_into. The default
+            // preference requires zero additional cuBLASLt workspace.
+            if (cublasLtMatmulDescInit(&op, CUBLAS_COMPUTE_32F_FAST_TF32, CUDA_R_32F) ||
+                cublasLtMatmulDescSetAttribute(&op, CUBLASLT_MATMUL_DESC_TRANSA, &trans, sizeof(trans)) ||
+                cublasLtMatrixLayoutInit(&a, CUDA_R_32F, k, m, k) ||
+                cublasLtMatrixLayoutInit(&b, CUDA_R_32F, k, n, k) ||
+                cublasLtMatrixLayoutInit(&c, CUDA_R_32F, m, n, m) || cublasLtMatmulPreferenceInit(&pref) ||
+                cublasLtMatmulAlgoGetHeuristic(lt, &op, &a, &b, &c, &c, &pref, limit, results, &count))
+                return 0;
+            return count;
+        }
+    };
+    std::map<std::tuple<int, int, int>, Plan> plans;
+    cublasLtHandle_t lt = nullptr;
+    cudaEvent_t start = nullptr, stop = nullptr;
+
+    void enable() {
+        cublasLtHandle_t handle;
+        if (cublasLtCreate(&handle) != CUBLAS_STATUS_SUCCESS) return;
+        lt = handle;
+        check(cudaEventCreate(&start));
+        check(cudaEventCreate(&stop));
+    }
+    ~ProjectionPlans() {
+        if (start) cudaEventDestroy(start);
+        if (stop) cudaEventDestroy(stop);
+        if (lt) cublasLtDestroy(lt);
+    }
+    static bool eligible(const cublasLtMatmulHeuristicResult_t &result) {
+        int splits;
+        uint64_t flags;
+        size_t written;
+        // Splitting K changes summation order even for otherwise identical TF32 tiles.
+        constexpr uint64_t tf32 = CUBLASLT_NUMERICAL_IMPL_FLAGS_HMMA |
+                                  CUBLASLT_NUMERICAL_IMPL_FLAGS_INPUT_TF32 |
+                                  CUBLASLT_NUMERICAL_IMPL_FLAGS_ACCUMULATOR_32F;
+        return result.state == CUBLAS_STATUS_SUCCESS && !result.workspaceSize &&
+               !cublasLtMatmulAlgoConfigGetAttribute(&result.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
+                                                     &splits, sizeof(splits), &written) && splits == 1 &&
+               !cublasLtMatmulAlgoCapGetAttribute(&result.algo, CUBLASLT_ALGO_CAP_NUMERICAL_IMPL_FLAGS,
+                                                  &flags, sizeof(flags), &written) && flags == tf32;
+    }
+    template<typename DefaultGemm>
+    void run(Execution &gpu, Arena &mem, Matrix x, Matrix w, Matrix out, DefaultGemm standard) {
+        if (!lt || x.rows < 128 || x.cols < 512 || w.rows < 512 || x.cols % 64 || w.rows % 64)
+            return standard();
+        // Match the default Lt preference even for offset views supplied via the C ABI.
+        auto aligned = [](Ptr p) { return reinterpret_cast<uintptr_t>(p) % 256 == 0; };
+        if (!aligned(x.data) || !aligned(w.data) || !aligned(out.data) || !aligned(mem.base))
+            return standard();
+        const auto key = std::make_tuple(w.rows, x.rows, x.cols);
+        auto [it, fresh] = plans.try_emplace(key);
+        auto &p = it->second;
+        auto stream = gpu.stream;
+        auto launch = [&](const cublasLtMatmulAlgo_t &algo, Ptr dest) {
+            const float alpha = 1, beta = 0;
+            return cublasLtMatmul(lt, &p.op, &alpha, w.data, &p.a, x.data, &p.b, &beta, dest, &p.c,
+                                  dest, &p.c, &algo, nullptr, 0, stream);
+        };
+        if (p.selected) {
+            check(launch(p.algo, out.data));
+            return;
+        }
+        // Always keep the original output for the first call, including when
+        // a candidate cannot run, fails validation, or no spare space remains.
+        standard();
+        if (!fresh || gpu.capturing || mem.capacity - mem.used <= size_t(out.count())) return;
+        cublasLtMatmulHeuristicResult_t choices[8];
+        int count = p.candidates(lt, w.rows, x.rows, x.cols, choices, 8);
+        if (!count) return;
+        Ptr trial = mem.base + mem.used;
+        int *flags = reinterpret_cast<int *>(trial + out.count());
+        auto measure = [&](auto fn) {
+            check(cudaEventRecord(start, stream));
+            for (int j = 0; j < 3; ++j) fn();
+            check(cudaEventRecord(stop, stream));
+            check(cudaEventSynchronize(stop));
+            float ms;
+            check(cudaEventElapsedTime(&ms, start, stop));
+            return ms;
+        };
+        float best = measure(standard) * 0.95f;
+        for (int i = 0; i < count; ++i) {
+            auto &candidate = choices[i];
+            if (!eligible(candidate) || launch(candidate.algo, trial) != CUBLAS_STATUS_SUCCESS) continue;
+            float ms = measure([&] { check(launch(candidate.algo, trial)); });
+            if (ms >= best) continue;
+            check(cudaMemsetAsync(flags, 0, sizeof(int), stream));
+            compare_projection<<<grid(out.count()), BLOCK, 0, stream>>>(out.data, trial, out.count(), flags);
+            int result;
+            check(cudaMemcpyAsync(&result, flags, sizeof(int), cudaMemcpyDeviceToHost, stream));
+            check(cudaStreamSynchronize(stream));
+            if (result == 1) {
+                p.algo = candidate.algo;
+                p.selected = true;
+                best = ms;
+            }
+        }
+    }
+};
+
 __global__ void select_row(Ptr row, const float *table, int width, const int *index) {
     int i = blockIdx.x * BLOCK + threadIdx.x;
     if (i < width) row[i] = table[*index * width + i];
@@ -89,6 +212,7 @@ __global__ void select_row(Ptr row, const float *table, int width, const int *in
 
 class Network {
     Execution &gpu;
+    ProjectionPlans projections;
     cudaStream_t stream;
     Arena mem;
     std::unordered_set<string> bf16;
@@ -114,17 +238,23 @@ class Network {
     }
     Ptr weight(const string &name, int size) const { return get(name, 1, size).data; }
 
-    void linear_into(Matrix x, const string &name, Matrix out) {
+    // Consumers which can apply a bias while reading the projection avoid
+    // another full read/write of the intermediate activation.
+    Ptr linear_into(Matrix x, const string &name, Matrix out, bool defer_bias = false) {
         auto w = get(name + ".weight", out.cols, x.cols);
         require(out.rows == x.rows, "Invalid linear output: " + name);
         const float alpha = 1, beta = 0;
-        check(cublasGemmEx(gpu.handle, CUBLAS_OP_T, CUBLAS_OP_N, w.rows, x.rows, x.cols, &alpha, w.data,
-                           CUDA_R_32F, x.cols, x.data, CUDA_R_32F, x.cols, &beta, out.data, CUDA_R_32F,
-                           out.cols, precision, CUBLAS_GEMM_DEFAULT));
+        projections.run(gpu, mem, x, w, out, [&] {
+            check(cublasGemmEx(gpu.handle, CUBLAS_OP_T, CUBLAS_OP_N, w.rows, x.rows, x.cols, &alpha, w.data,
+                               CUDA_R_32F, x.cols, x.data, CUDA_R_32F, x.cols, &beta, out.data, CUDA_R_32F,
+                               out.cols, precision, CUBLAS_GEMM_DEFAULT));
+        });
         string b = name + ".bias";
-        if (dict.count(b))
-            add_bias<<<grid(out.count()), BLOCK, 0, stream>>>(out.data, out.count(), out.cols,
-                                                              weight(b, out.cols));
+        if (!dict.count(b)) return nullptr;
+        Ptr bias = weight(b, out.cols);
+        if (optimize_structure && defer_bias) return bias;
+        add_bias<<<grid(out.count()), BLOCK, 0, stream>>>(out.data, out.count(), out.cols, bias);
+        return nullptr;
     }
     Matrix linear(Matrix x, const string &name) {
         Matrix out = mem.take(x.rows, get(name + ".weight").rows);
@@ -178,35 +308,58 @@ class Network {
         select_row<<<grid(row.cols), BLOCK, 0, stream>>>(row.data, table.data, row.cols, step);
         return row.data;
     }
+    template<int lanes>
+    void attend(Matrix qkv, Matrix out, Ptr packed, bool local, const float *bias, const float *qw,
+                const float *kw) {
+        int n = out.rows, heads = out.cols / WIDTH;
+        rope_norm<lanes><<<grid(n * heads * 2 * 32), BLOCK, 0, stream>>>(
+            qkv.data, n, heads, local ? atom_rope : token_rope, qw, kw, packed);
+        if constexpr (lanes == 0) {
+            attention<<<dim3((n + 3) / 4, heads), 128, 0, stream>>>(qkv.data, out.data, n, heads, local, bias);
+        } else {
+            constexpr int queries = 128 / lanes;
+            structure_attention<lanes><<<dim3((n + queries - 1) / queries, heads), 128, 0, stream>>>(
+                qkv.data, reinterpret_cast<const float4 *>(packed), out.data, n, heads, local);
+        }
+    }
     void block(Matrix x, const string &name, bool local, bool dit, const float *bias = nullptr) {
         Arena::Scope frame(mem);
         int n = x.rows, d = x.cols, heads = d / WIDTH;
         auto mod = dit ? current(modulations.at(name)) : nullptr;
-        auto input = mem.take(n, d);
-        auto branch = mem.take(n, d);
+        // Neither buffer is live between the QKV and output projections.
+        // Reuse their combined space for packed K/V without growing the arena.
+        Ptr scratch = mem.take(n, 2 * d).data;
+        Matrix input{scratch, n, d}, branch{scratch + n * d, n, d};
         for (int part = 0; part < 2; ++part) {
             Arena::Scope layer(mem);
             auto params = mod ? mod + part * 3 * d : nullptr;
             layer_norm<<<n, BLOCK, 0, stream>>>(input.data, x.data, d, 1.e-6f, nullptr, nullptr, params);
+            Ptr branch_bias;
             if (part == 0) {
                 auto qkv = mem.take(n, 3 * d);
+                bool pack = optimize_structure && !bias && n * heads >= 2048;
                 linear_into(input, name + ".attn.qkv", qkv);
-                rope_norm<<<grid(n * heads * 2 * 32), BLOCK, 0, stream>>>(
-                    qkv.data, n, heads, local ? atom_rope : token_rope,
-                    weight(name + ".attn.q_norm.scale", WIDTH), weight(name + ".attn.k_norm.scale", WIDTH));
                 auto attended = mem.take(n, d);
-                attention<<<dim3((n + 3) / 4, heads), 128, 0, stream>>>(qkv.data, attended.data, n, heads,
-                                                                        local, bias);
-                linear_into(attended, name + ".attn.proj", branch);
+                auto qw = weight(name + ".attn.q_norm.scale", WIDTH);
+                auto kw = weight(name + ".attn.k_norm.scale", WIDTH);
+                if (!pack)
+                    attend<0>(qkv, attended, nullptr, local, bias, qw, kw);
+                else if (!local && n * heads >= 24576)
+                    attend<4>(qkv, attended, scratch, local, nullptr, qw, kw);
+                else
+                    attend<8>(qkv, attended, scratch, local, nullptr, qw, kw);
+                branch_bias = linear_into(attended, name + ".attn.proj", branch, true);
             } else {
-                auto left = linear(input, name + ".mlp.w1");
+                auto left = mem.take(n, get(name + ".mlp.w1.weight").rows);
+                auto lb = linear_into(input, name + ".mlp.w1", left, true);
                 auto right = mem.take(n, left.cols);
-                linear_into(input, name + ".mlp.w3", right);
-                silu<<<grid(left.count()), BLOCK, 0, stream>>>(left.data, left.data, left.count(), right.data);
-                linear_into(left, name + ".mlp.w2", branch);
+                auto rb = linear_into(input, name + ".mlp.w3", right, true);
+                silu<<<grid(left.count()), BLOCK, 0, stream>>>(left.data, left.data, left.count(), right.data,
+                                                              left.cols, lb, rb);
+                branch_bias = linear_into(left, name + ".mlp.w2", branch, true);
             }
             residual<<<grid(x.count()), BLOCK, 0, stream>>>(x.data, branch.data, x.count(), d,
-                                                            params ? params + 2 * d : nullptr);
+                                                            params ? params + 2 * d : nullptr, branch_bias);
         }
     }
     void trunk(Matrix x, const string &name, int depth, bool local, bool dit = true) {
@@ -509,6 +662,9 @@ public:
                                                      schedule.data, step, atoms);
                 next_step<<<1, 1, 0, stream>>>(step);
             };
+            // Amortize plan selection only over long TF32 sampling runs.
+            if (optimize_structure && steps >= 16 && precision == CUBLAS_COMPUTE_32F_FAST_TF32)
+                projections.enable();
             // First pass checks every weight shape and warms up cuBLAS before capture.
             iteration();
             if (steps > 1) {

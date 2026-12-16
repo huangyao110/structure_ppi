@@ -65,6 +65,11 @@ from pathlib import Path
 here = Path(sys.argv[0]).parent
 out = Path(sys.argv[sys.argv.index("--out")+1])
 queries = json.loads(Path(sys.argv[sys.argv.index("--input")+1]).read_text())["queries"]
+assert sys.argv[sys.argv.index("--msa-mode")+1] == "provided"
+for pair in queries.values():
+    for chain in pair["chains"]:
+        path = Path(chain["main_msa_file_paths"])
+        assert (here / "out/msa") in path.parents and path.read_text().splitlines()[1] == chain["sequence"]
 with (here / "requests").open("a") as log:
     print(" ".join(queries), file=log)
 for name, pair in queries.items():
@@ -79,7 +84,7 @@ for name, pair in queries.items():
     with serve_msa() as server:
         args += ["--msa-server", server.url]
         first = run_cli(tmp_path, *args)
-        assert first.returncode == 1 and not server.submitted
+        assert first.returncode == 1 and sorted(server.submitted) == ["A", "C", "G"]
         assert "failed=1" in first.stderr and "Refine:" not in first.stderr
         assert not any(r["selected"] == "1" for r in read_table(root / "screen.tsv"))
         (tmp_path / "recover").touch()

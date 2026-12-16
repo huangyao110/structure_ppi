@@ -122,7 +122,7 @@ def test_doctor_checks_crop_in_both_modes_and_create_can_install(tmp_path, monke
         assert environment.main(["doctor", *options, *flags]) == 0
         assert "[INFO] Crop (--crop): DISOPRED3, dso_lib, PSI-BLAST" in capsys.readouterr().out
     assert len(samples) == 1 and not packages and not root.exists()
-    assert environment.main(["doctor", "create", *options, "--with-crop"]) == 0
+    assert environment.main(["doctor", "create", "--skip-weights", *options, "--with-crop"]) == 0
     assert "[OK] Crop (--crop)" in capsys.readouterr().out
     assert environment.main(["doctor", *options, "--quick"]) == 0
     assert "[OK] Crop (--crop)" in capsys.readouterr().out
@@ -131,7 +131,7 @@ def test_doctor_checks_crop_in_both_modes_and_create_can_install(tmp_path, monke
     monkeypatch.setenv("DISOPRED_HOME", str(tmp_path / "invalid"))
     assert environment.main(["doctor", *options, "--quick"]) == 0
     assert "[WARN] Optional crop" in capsys.readouterr().out
-    assert environment.main(["doctor", "create", *options, "--with-crop"]) == 1
+    assert environment.main(["doctor", "create", "--skip-weights", *options, "--with-crop"]) == 1
     assert "[FAIL] Crop (--crop)" in capsys.readouterr().out
 
 

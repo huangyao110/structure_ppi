@@ -298,7 +298,7 @@ def main(argv=None):
         parser.add_argument("--chains", nargs="+", metavar="ID", help="可选。仅评估指定的蛋白链，默认读取各文件的全部蛋白链")
     cli.add_models(parser, default=config.BENCH_DEFAULT_MODEL)
     cli.add_seeds(parser)
-    cli.add_msa_options(parser, benchmark=True)
+    cli.add_msa_options(parser)
     cli.add_execution(parser)
     cli.add_scoring(parser, cutoffs=mode != "structure")
     if mode != "pairs":
@@ -309,7 +309,7 @@ def main(argv=None):
     args = cli.parse_prediction_args(parser, argv)
     if args.chains and len(args.chains) < 2:
         parser.error("--chains requires at least two distinct chain IDs")
-    if args.msa_dir:
+    if args.msa_dir and (not args.no_msa or args.trim_disorder):
         args.msa_dir = args.msa_dir.expanduser().resolve()
         if not args.msa_dir.is_dir():
             parser.error(f"MSA cache directory does not exist: {args.msa_dir}")
@@ -321,9 +321,6 @@ def main(argv=None):
             return bench_pairs.benchmark(args, parser)
         if args.fasta or args.trim_disorder or getattr(args, "reuse_from", None):
             parser.error("FASTA IDs, --crop and --reuse-from require a labelled table")
-        args.no_msa = args.use_msa is False
-        if args.no_msa and args.msa_server:
-            parser.error("--no-msa conflicts with --msa-server")
         files = reference_files(args.input)
         jobs = list(predictions(args.model or [config.BENCH_DEFAULT_MODEL], args.seed))
         args.device_groups = device_groups(args, {job.model for job in jobs})

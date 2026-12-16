@@ -21,6 +21,10 @@ def test_screen_handoff_requires_complete_ranking(tmp_path, monkeypatch, missing
     msa.mkdir()
     alignment = msa / "0.a3m"
     alignment.write_text(">query\nACDE\n")
+    for seq in ("FGHIK", "LMNPQ"):
+        folder = msa / seq
+        folder.mkdir()
+        (folder / "0.a3m").write_text(f">target\n{seq}\n")
     root = tmp_path / "result"
     downstream = []
 
@@ -31,8 +35,11 @@ def test_screen_handoff_requires_complete_ranking(tmp_path, monkeypatch, missing
         output = Path(command[command.index("--out") + 1])
         assert len(queries) == 2
         for index, (name, pair) in enumerate(queries.items()):
-            assert pair["chains"][0]["main_msa_file_paths"] == str(alignment)
-            assert "main_msa_file_paths" not in pair["chains"][1]
+            assert command[command.index("--msa-mode") + 1] == "provided"
+            for chain in pair["chains"]:
+                a3m = Path(chain["main_msa_file_paths"])
+                assert root / "msa" in a3m.parents
+                assert a3m.read_text().splitlines()[1] == chain["sequence"]
             folder = output / name / "seed_42"
             folder.mkdir(parents=True)
             (folder / f"{name}_seed_42_sample_0.cif").write_text(fake_cif(pair["chains"]))
@@ -40,7 +47,8 @@ def test_screen_handoff_requires_complete_ranking(tmp_path, monkeypatch, missing
                 (folder / f"{name}_seed_42_confidences.json").write_text(json.dumps({"iptm": 0.3 + index * 0.5}))
         return CompletedProcess(command, 0)
 
-    def capture(root, pairs, jobs, args, *, selected):
+    def capture(root, pairs, jobs, args, *, selected, prepared_alignments):
+        assert set(prepared_alignments) == {"ACDE", "FGHIK", "LMNPQ"}
         assert selected and [job.model for job in jobs] == ["af2", "boltz-2"]
         downstream.extend(pairs.values())
         return 0

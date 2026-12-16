@@ -116,6 +116,7 @@ def test_bench_version_and_weight_directory(tmp_path):
     args = [
         "bench",
         "pairs",
+        "--no-msa",
         "-i",
         "cases.csv",
         "-o",
@@ -174,21 +175,35 @@ def small_architecture(cfg):
         trunk["block"]["self_attention_layer"].update(hidden_size=128, num_heads=2)
 
 
-def test_structure_and_sampler(cuda):
+def one_block_architecture(cfg):
+    """Keep the 3B projection shapes and atom windows, with just one block per stack."""
+    for name in ("atom_encoder", "atom_decoder", "encoding_trunk", "flow_trunk"):
+        trunk = cfg["architecture"][name]
+        trunk["depth"] = 1
+        if name.startswith("atom_"):
+            trunk["local_attn_impl"] = "sdpa"
+
+
+@pytest.mark.parametrize("tokens", [31, 257])
+def test_structure_and_sampler(cuda, tokens):
     from simplefold2.model.build import build_architecture, load_config
     from simplefold2.model.sampler import build_sampler
     from tools.benchmark_sf2_cuda import example
 
     torch, lib = cuda
     torch.manual_seed(18)
-    cfg = load_config("sf2_155m")
-    small_architecture(cfg)
+    cfg = load_config("sf2_155m" if tokens == 31 else "sf2_3b")
+    if tokens == 31:
+        small_architecture(cfg)
+    else:
+        # Exercise both eight-lane attention grids with a partial final warp.
+        one_block_architecture(cfg)
     arch = build_architecture(cfg).cuda().eval().requires_grad_(False)
     # Exercise non-zero modulation and velocity even with zero-initialized projections.
     for p in arch.parameters():
         if not torch.count_nonzero(p):
             p.normal_(0, 0.01)
-    features, noise = example(torch, arch, 31, "cuda")
+    features, noise = example(torch, arch, tokens, "cuda")
     time = torch.tensor([0.5], device="cuda")
     for cond in (None, noise * 2):
         exp = arch(noise, time, dict(features), self_cond_pos=cond)
@@ -206,6 +221,41 @@ def test_structure_and_sampler(cuda):
     with pytest.raises(ValueError, match="mapping"):
         bad = dict(features, atom_to_token_map=features["atom_to_token_map"] + 1)
         sf2_native.forward(lib, arch, noise, time, bad)
+
+
+@pytest.mark.parametrize("tokens", [64, 257, 769])
+def test_native_optimized_matches_baseline_bitwise(cuda, tokens):
+    """Exercise partial four/eight-lane groups, local windows and TF32 graph replay."""
+    from simplefold2.model.build import build_architecture, load_config
+    from simplefold2.model.sampler import build_sampler
+    from tools.benchmark_sf2_cuda import example
+
+    torch, lib = cuda
+    baseline = sf2_native.build(lib.parent.parent, sf2_native.compiler(), baseline=True)
+    assert baseline != lib
+    torch.manual_seed(198)
+    cfg = load_config("sf2_3b")
+    one_block_architecture(cfg)
+    arch = build_architecture(cfg).cuda().eval().requires_grad_(False)
+    for p in arch.parameters():
+        if not torch.count_nonzero(p):
+            p.normal_(0, 0.01)
+    features, noise = example(torch, arch, tokens, "cuda")
+    sampler = build_sampler(**cfg["sampler"], num_timesteps=16, progress=False)
+    sampler.setup(arch)
+    rng = torch.Generator(device="cuda")
+    previous = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("medium")
+        expected = sf2_native.sample(baseline, arch, sampler, noise, dict(features), rng.manual_seed(42))
+        state = rng.get_state()
+        actual = sf2_native.sample(lib, arch, sampler, noise, dict(features), rng.manual_seed(42))
+        assert torch.equal(state, rng.get_state())
+        coords = actual["denoised_coords"]
+        assert coords.isfinite().all()
+        assert torch.equal(coords.view(torch.int32), expected["denoised_coords"].view(torch.int32))
+    finally:
+        torch.set_float32_matmul_precision(previous)
 
 
 def test_confidence_logits(cuda):
@@ -310,6 +360,7 @@ def test_predictor_round_trip(cuda, tmp_path, monkeypatch):
     from simplefold2.model.build import build_architecture, instantiate, load_config
     from simplefold2.model.plm import E1MSAEmbedder, ESMCEmbedder, FusedEmbedder, PLM_DIMS
     from simplefold2.model.plm.e1 import import_e1_modeling
+    from scripts import sf2_batch
     from scripts.simplefold2_backend import configure_native
     from scripts.simplefold2_runner import normalize_output
 
@@ -397,3 +448,52 @@ def test_predictor_round_trip(cuda, tmp_path, monkeypatch):
         single = json.loads((tmp_path / "first/seed_42/first_seed_42_confidences.json").read_text())
         staged = json.loads((out / f"{name}/seed_42/{name}_seed_42_confidences.json").read_text())
         assert staged == single
+
+    # The same frozen model can now retain two stages. Exercise the resident
+    # PLM buffer, including its reuse after switching back from confidence.
+    predictor._release(set())
+    predictor.resident_worker = True
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (64 * 2**30, 64 * 2**30))
+    monkeypatch.setattr(sf2_batch, "available_host_bytes", lambda: 80 * 2**30)
+
+    def run_one(folder):
+        root = tmp_path / folder
+        result = predictor.run(queries[:1], root, seeds=[42], msa_mode="single")
+        assert "error" not in result["a"], result
+        assert json.loads((root / "a/seed_42/a_seed_42_confidences.json").read_text()) == single
+
+    for folder in ("overlap", "repeated"):
+        run_one(folder)
+        assert predictor.transfer_stream is not None and predictor.packed_host
+        assert not predictor.overlap_disabled
+
+    # A failed background upload is retried serially with no extra seed.
+    predictor._release(set())
+    upload = predictor._upload
+    attempts = []
+
+    def fail_upload(phase):
+        attempts.append(phase)
+        if attempts == ["plm"]:
+            raise torch.cuda.OutOfMemoryError("simulated transfer OOM")
+        upload(phase)
+
+    monkeypatch.setattr(predictor, "_upload", fail_upload)
+    run_one("upload-fallback")
+    assert attempts == ["plm", "plm", "trunk", "confidence"]
+    assert predictor.overlap_disabled and len(predictor.host_weights) == 1
+
+    # A foreground allocation can also fail while the other model transfers.
+    predictor.overlap_disabled = False
+    sample = model.sample
+    calls = []
+
+    def fail_sample(*args, **kwargs):
+        calls.append(kwargs["generator"].initial_seed())
+        if len(calls) == 1:
+            raise torch.cuda.OutOfMemoryError("simulated sampling OOM")
+        return sample(*args, **kwargs)
+
+    monkeypatch.setattr(model, "sample", fail_sample)
+    run_one("sampling-fallback")
+    assert calls == [42, 42] and predictor.overlap_disabled

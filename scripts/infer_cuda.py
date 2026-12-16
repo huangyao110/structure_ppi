@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import copy_context
 from dataclasses import dataclass
@@ -24,6 +24,7 @@ from uuid import uuid4
 if __package__:
     from . import cli_options as cli, config, simplefold2_runner
     from .ef2_worker import FP8_FALLBACK, Ef2Worker
+    from .localfold_worker import LocalFoldWorker
     from .gpu_profile import shape
     from .gpu_schedule import device_groups, dispatch, gpu_run, load_history
     from .progress import InferenceProgress, console
@@ -38,6 +39,7 @@ else:
     import config
     import simplefold2_runner
     from ef2_worker import FP8_FALLBACK, Ef2Worker
+    from localfold_worker import LocalFoldWorker
     from gpu_profile import shape
     from gpu_schedule import device_groups, dispatch, gpu_run, load_history
     from progress import InferenceProgress, console
@@ -118,13 +120,15 @@ def read_chain(path: Path) -> str:
 
 
 def find_alignments(msa_dir: Path, chains: tuple[str, str]) -> list[Path]:
+    msa_dir = msa_dir.expanduser()
     if not msa_dir.is_dir():
-        raise FileNotFoundError(f"MSA directory not found: {msa_dir}")
+        raise FileNotFoundError(f"MSA directory not found: {msa_dir}. Run msa first, provide --msa-dir, "
+                                "or explicitly use --no-msa for sequence-only prediction.")
     cached = find_cached_alignments(msa_dir, chains)
     alignments = []
     for role, sequence in zip(("query (chain A)", "target (chain B)"), chains):
         if sequence not in cached:
-            raise FileNotFoundError(f"No {config.A3M_FILENAME} matching {role} in {msa_dir}; run msa or provide --msa-dir")
+            raise FileNotFoundError(f"No {config.A3M_FILENAME} matching {role} in {msa_dir}; run msa, provide --msa-dir or use --no-msa")
         alignments.append(cached[sequence])
     return alignments
 
@@ -153,9 +157,9 @@ class CudaRunner:
                     binary_mtime_ns=self.binary.stat().st_mtime_ns, weights_dir=str(self.weights))
 
     def resident_worker(self, devices):
-        if self.model == "esmfold2":
-            return Ef2Worker.create(self.binary, self.weights, devices)
-        return None
+        if self.model in config.ESMFOLD2_MODELS:
+            return Ef2Worker.create(self.binary, self.weights, devices, self.model)
+        return LocalFoldWorker.create(self.binary, self.weights, devices, self.model)
 
     def limits(self, capabilities, batch_size, seed_limit):
         if batch_size > 1 or (seed_limit > 1 and config.MODELS[self.model].binary != "cf-af2"):
@@ -183,18 +187,19 @@ def resolve_backend(model, args, runners):
     """Share one runner per model across all device lanes in this workflow."""
     if model not in runners:
         spec = config.MODELS[model]
-        if model == "esmfold2" and getattr(args, "backend", None) == "python":
+        if model in config.ESMFOLD2_MODELS and getattr(args, "backend", None) == "python":
             if __package__:
                 from .esmfold2_runner import PythonEsmRunner
             else:
                 from esmfold2_runner import PythonEsmRunner
-            runner = PythonEsmRunner(args)
+            runner = PythonEsmRunner(args, model)
         elif spec.backend == "simplefold2":
             runner = simplefold2_runner.SimpleFold2Runner(args)
         else:
-            checkout = args.cuda_dir or os.environ.get(config.CUDA_DIR_ENV)
+            native = os.environ.get(config.PROTENIX_DIR_ENV) if model in config.PROTENIX_MODELS else None
+            checkout = args.cuda_dir or native or os.environ.get(config.CUDA_DIR_ENV)
             binary = find_binary(spec.binary, Path(checkout) if checkout else None)
-            runner = CudaRunner(model, binary, (args.weights_dir or config.WEIGHTS_DIR).expanduser().resolve())
+            runner = CudaRunner(model, binary, config.weights_dir(args.weights_dir))
         runners.setdefault(model, runner)
     return runners[model]
 
@@ -228,7 +233,7 @@ def prediction_metadata(model, runner, inputs, alignment_digests, seed, gpu_coun
 
 def recorded_execution(requested, previous):
     """The automatic precision fallback is a recorded outcome of the same CUDA request."""
-    if (requested.get("model") == "esmfold2" and "backend" not in requested
+    if (requested.get("model") in config.ESMFOLD2_MODELS and "backend" not in requested
             and previous.get("execution") == FP8_FALLBACK):
         return {**requested, "execution": FP8_FALLBACK}
     return requested
@@ -249,8 +254,13 @@ def import_prediction(case, fold, log):
             if not isinstance(record, dict) or not isinstance(record.get("artifacts"), dict):
                 continue
             requested = recorded_execution(fold.metadata, record)
-            if record != {**requested, "artifacts": record["artifacts"]}:
-                continue
+            expected = {**requested, "artifacts": record["artifacts"]}
+            if record != expected:
+                if model != config.SIMPLEFOLD2 or not simplefold2_runner.compatible_prediction(record, expected):
+                    continue
+                # Keep the originating runtime's fingerprint on a verified
+                # compatible copy. Publication still rechecks weights and bytes.
+                requested = {k: v for k, v in record.items() if k != "artifacts"}
             fmt = requested.get("output_format", config.MODELS[model].output_format)
             structure = f"{config.STRUCTURE_STEM}.{fmt}"
             # Native PDBs have no digest of their own. Rebuild their CIF and
@@ -294,7 +304,8 @@ def reuse_prediction(target: Path, prediction_info: dict, resume: bool, sequence
         weights = previous.pop("weights", None)
         requested = recorded_execution(prediction_info, previous).copy()
         current = requested.pop("weights")
-        if previous == requested:
+        if previous == requested or (requested.get("model") == config.SIMPLEFOLD2
+                                     and simplefold2_runner.compatible_prediction(previous, requested)):
             try:
                 if weights is not None and weights != current:
                     raise ValueError("checkpoint files changed")
@@ -431,7 +442,9 @@ def prepare_weights(model, weights, devices, cancelled):
         yield
         return
     weights.mkdir(parents=True, exist_ok=True)
-    with (weights / f".structppi-{model}.lock").open("a") as lock:
+    # Different ESMFold2 variants can start on different GPUs with the same cold ESM-C cache.
+    lock_name = "esmfold2" if model in config.ESMFOLD2_MODELS else model
+    with (weights / f".structppi-{lock_name}.lock").open("a") as lock:
         while not all(marker.is_file() for marker in markers):
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -447,11 +460,37 @@ def dispatch_folds(runner, groups, resume, log=None, *, cancelled=None, devices=
     yield from runner.run(groups, devices, cancelled or Event(), log, resume, **options)
 
 
-def resident_folds(worker, groups, log, cancelled, *, acquire=None, released=None):
-    """Queue one fold ahead. Keep each case locked through validation and atomic publication."""
+def select_worker(current, runner, devices):
+    """One live model per lane. A checkpoint switch must release the old GPU process first."""
+    if current is not None:
+        if current.model == getattr(runner, "model", None):
+            return current
+        current.close()
+    if isinstance(runner, (CudaRunner, simplefold2_runner.SimpleFold2Runner)):
+        return runner.resident_worker(devices)
+    return None
+
+
+def resident_request(worker, inputs, result, folds, cancelled, log):
+    """Send one complex, retaining the original seed list on cf-af3."""
+    # The first GPU request can lazily unpack the same bundle on multiple lanes.
+    cold = worker.child is None
+    with prepare_weights(worker.model, worker.weights, worker.devices, cancelled) if cold else nullcontext():
+        if len(folds) == 1:
+            worker.predict(inputs, result, folds[0], cancelled, log)
+        else:
+            try:
+                worker.predict(inputs, result, folds[0], cancelled, log, seeds=[f.seed for f in folds])
+            except FOLD_ERRORS as exc:
+                # Some seed files can be complete even after a native process failure.
+                print(f"Seed group failed: {exc}. Checking completed outputs.", file=log, flush=True)
+
+
+def resident_folds(worker, groups, log, cancelled, *, acquire=None, released=None, seed_limit=None):
+    """Queue one complex ahead. Keep each case locked through validation and atomic publication."""
     try:
         if worker.bundles is None:
-            with prepare_weights("esmfold2", worker.weights, worker.devices, cancelled):
+            with prepare_weights(worker.model, worker.weights, worker.devices, cancelled):
                 worker.load_bundles(log)
     except FOLD_ERRORS as exc:
         for group in groups:
@@ -470,19 +509,45 @@ def resident_folds(worker, groups, log, cancelled, *, acquire=None, released=Non
         if released:
             released(fold)
 
+    def submit(inputs, result, folds):
+        return gpu.submit(copy_context().run, resident_request, worker, inputs, result, folds, cancelled, log)
+
+    def publish(fold, inputs, result, split):
+        if split:
+            try:
+                output = result / str(fold.seed)
+                output.mkdir()
+                stage_seed_sample(result, output, f"{config.STRUCTURE_STEM}_seed{fold.seed}_sample0")
+                publish_prediction(output, fold.target, fold.metadata, fold.sequences)
+                return
+            except FOLD_ERRORS as exc:
+                print(f"Retrying {fold.target} individually: {exc}", file=log, flush=True)
+            # Serialize retries with the next queued request. Use a clean directory
+            # so no partial sample can fill in for a failed retry.
+            result = result / f"retry-{fold.seed}"
+            result.mkdir()
+            submit(inputs, result, [fold]).result()
+        publish_prediction(result, fold.target, fold.metadata, fold.sequences)
+
     def collect():
-        fold, result, future, last = waiting.popleft()
+        folds, inputs, result, future, last = waiting.popleft()
         try:
             future.result()
-            publish_prediction(result, fold.target, fold.metadata, fold.sequences)
         except FOLD_ERRORS as exc:
-            yield fold, "resident", exc
+            for fold in folds:
+                yield fold, "resident", exc
         else:
-            yield fold, "resident", None
+            for fold in folds:
+                try:
+                    publish(fold, inputs, result, len(folds) > 1)
+                except FOLD_ERRORS as exc:
+                    yield fold, "resident", exc
+                else:
+                    yield fold, "resident", None
         if last is not None:
-            release(last, fold)
+            release(last, folds[0])
 
-    gpu = ThreadPoolExecutor(1, thread_name_prefix="ef2-gpu")
+    gpu = ThreadPoolExecutor(1, thread_name_prefix="localfold-gpu")
     try:
         for group in groups:
             if cancelled.is_set():
@@ -494,28 +559,42 @@ def resident_folds(worker, groups, log, cancelled, *, acquire=None, released=Non
                 release(locks, group[0])
                 continue
             first = pending[0]
+            per_seed = worker.spec.binary == "cf-af2"
             try:
                 work = Path(locks.enter_context(TemporaryDirectory(
                     prefix=config.PREDICTION_WORK_PREFIX, dir=first.target.parent)))
                 flags = input_flags(work, Path(), first.sequences, first.alignments)
-                inputs = worker.prepare(work, flags, log)
+                inputs = None if per_seed else worker.prepare(work, flags, log, first)
             except FOLD_ERRORS as exc:
                 for fold in pending:
                     yield fold, "resident", exc
                 release(locks, first)
                 continue
-            for i, fold in enumerate(pending):
+            # cf-af3 publishes a ranked winner per request. Keep each multi-sample seed's own winner.
+            split_seeds = worker.spec.binary == "cf-af3" and worker.spec.inference_defaults["samples"] == 1
+            width = (seed_limit or len(pending)) if split_seeds else 1
+            for i in range(0, len(pending), width):
+                if cancelled.is_set():
+                    raise KeyboardInterrupt
+                folds = pending[i:i + width]
                 result = work / str(i)
-                result.mkdir()
-                future = gpu.submit(copy_context().run, worker.predict, inputs, result, fold, cancelled, log)
-                waiting.append((fold, result, future, locks if i + 1 == len(pending) else None))
+                try:
+                    if per_seed:
+                        inputs = worker.prepare(work, flags, log, folds[0])
+                    result.mkdir()
+                except FOLD_ERRORS as exc:
+                    # Preserve queue order so a failed final seed cannot release
+                    # the case while its preceding request is still running.
+                    future = Future()
+                    future.set_exception(exc)
+                else:
+                    future = submit(inputs, result, folds)
+                waiting.append((folds, inputs, result, future, locks if i + width >= len(pending) else None))
                 if len(waiting) == 2:
                     yield from collect()
         while waiting:
             yield from collect()
     finally:
-        # Signal the polling thread before joining it if the caller was
-        # interrupted while waiting for a result (including direct infer).
         if active:
             cancelled.set()
         gpu.shutdown(wait=True, cancel_futures=True)
@@ -587,8 +666,7 @@ def main(argv=None) -> int:
     add_output_arguments(parser, "直接将各个模型的预测写入指定目录")
     cli.add_models(parser, required=True)
     cli.add_seeds(parser)
-    parser.add_argument("-a3m", "--msa-dir", type=Path, metavar="DIR", help="复用两条链的本地 A3M")
-    parser.add_argument("--no-msa", action="store_true", help="只将序列传给模型")
+    cli.add_msa_options(parser, cached_only=True)
     cli.add_crop_options(parser.add_argument_group("末端裁剪"))
     cli.add_execution(parser, batch=False)
     parser.add_argument("--managed-root", type=Path, help=argparse.SUPPRESS)
@@ -646,7 +724,11 @@ def infer(args, trim, jobs, groups, progress):
         if args.no_msa:
             alignments = []
     else:
-        alignments = find_alignments(args.msa_dir, chains) if args.msa_dir is not None and not args.no_msa else []
+        # Standalone infer reads an existing cache only. Accept both a result
+        # directory's infer/ output and a self-contained output with msa/ inside.
+        cache_root = output.parent if output.name == config.RESULT_DIRS["infer"] else output
+        msa_dir = args.msa_dir or cache_root / config.RESULT_DIRS["msa"]
+        alignments = [] if args.no_msa else find_alignments(msa_dir, chains)
     if output.is_dir():
         active = {job.name for job in jobs}
         for record in output.glob(f"*/{config.PREDICTION_FILENAME}"):
@@ -695,11 +777,14 @@ def infer(args, trim, jobs, groups, progress):
 
     for model, group in groupby(jobs, key=lambda job: job.model):
         pending = []
+        use_msa = config.MODELS[model].supports_msa
+        model_alignments = alignments if use_msa else []
+        model_digests = alignment_digests if use_msa else []
         for name, _, seed in group:
             started = time.monotonic()
             try:
                 runner = resolve_backend(model, args, runners)
-                info = prediction_metadata(model, runner, pair, alignment_digests, seed, args.gpus_per_fold)
+                info = prediction_metadata(model, runner, pair, model_digests, seed, args.gpus_per_fold)
                 console(f"Inference parameters for {name} ({info['checkpoint']}): {json.dumps(info['parameters'])}")
                 console(f"Weights directory: {info['weights_dir']}")
                 if trim_record is not None:
@@ -708,7 +793,7 @@ def infer(args, trim, jobs, groups, progress):
                 if reuse_prediction(target, info, resume, chains):
                     finish(name, started, reused=True)
                 else:
-                    pending.append(Fold(chains, alignments, target, info))
+                    pending.append(Fold(chains, model_alignments, target, info))
             except FOLD_ERRORS as exc:
                 finish(name, started, exc)
         if not pending:
@@ -724,7 +809,7 @@ def infer(args, trim, jobs, groups, progress):
     if history:
         for _, chunk in batches:
             plan = [profile_signature(chunk[0].metadata["model"], args, runners, len(chunk))]
-            shapes[chunk[0].target] = shape(chains, alignments, plan)
+            shapes[chunk[0].target] = shape(chains, chunk[0].alignments, plan)
 
     def start(item, devices):
         with report_lock:
@@ -735,11 +820,7 @@ def infer(args, trim, jobs, groups, progress):
     def execute(item, devices, cancelled):
         runner, chunk = item
         started = time.monotonic()
-        if isinstance(runner, CudaRunner) and runner.model == "esmfold2":
-            if devices not in residents:
-                residents[devices] = runner.resident_worker(devices)
-        elif worker := residents.pop(devices, None):
-            worker.close()
+        residents[devices] = select_worker(residents.get(devices), runner, devices)
         path = terminal_log if devices is None else managed_path(output, f"gpu-{groups.index(devices)}.log")
         stream = path.open("a", encoding="utf-8", buffering=1) if path else nullcontext(None)
         with stream as log:

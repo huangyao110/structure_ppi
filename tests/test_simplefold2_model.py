@@ -18,11 +18,12 @@ def test_registry_aliases_and_dry_run(tmp_path):
     jobs = list(predictions(["simplefoldv2", "sf2", "simplefold-v2", "simplefold2", "af2"], None))
     assert jobs == [("simplefold2", "simplefold2", 42), ("af2", "af2", 0)]
     assert [j.model for j in predictions(["all"], None)] == list(config.MODELS)
-    assert len(config.MODELS) == 6
+    assert {"protenix-v2", "protenix-mini"} <= config.MODELS.keys()
     make_inputs(tmp_path)
     preview = run_cli(tmp_path, "run", "-q", "query.fa", "-t", "target.fa", "--dry-run",
                       "--model", "all", "--seed", "10", "11", "--simplefold2-python", "missing")
-    assert preview.returncode == 0 and "6 model(s)" in preview.stdout and "12 predictions" in preview.stdout
+    count = len(config.MODELS)
+    assert preview.returncode == 0 and f"{count} model(s)" in preview.stdout and f"{2 * count} predictions" in preview.stdout
 
 
 def test_apple_output_format_without_weights(tmp_path):
@@ -176,7 +177,7 @@ def test_simplefold2_managed_environment_without_native_binaries(tmp_path, monke
 
     monkeypatch.setattr(environment, "find_cuda_backend", unexpected)
     monkeypatch.setattr(environment, "cuda_build_compiler", unexpected)
-    assert environment.main(["create", "--model", "simplefoldv2", "--simplefold2-python", sys.executable]) == 0
+    assert environment.main(["create", "--skip-weights", "--model", "simplefoldv2", "--simplefold2-python", sys.executable]) == 0
     settings = environment.read_runtime(root)
     assert "cuda_dir" not in settings and settings["models"] == ["simplefold2"]
     assert environment.main(["doctor", "--quick"]) == 0

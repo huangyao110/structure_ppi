@@ -140,8 +140,11 @@ def reuse_index(source, directory):
 
 
 def execute(root, output, records, pairs, jobs, models, args, sources):
+    settings = dict(mode="labelled", msa=not args.no_msa, trim=args.trim_disorder)
+    if args.sf_steps is not None:
+        settings["sf_steps"] = args.sf_steps
     record_plan(root, [("query", q) for q, _ in pairs.values()], [("target", t) for _, t in pairs.values()],
-                dict(mode="labelled", msa=args.use_msa, trim=args.trim_disorder))
+                settings)
     refs = {}
     for path, seqs in pairs.items():
         inputs = pair_identity(seqs)
@@ -152,7 +155,7 @@ def execute(root, output, records, pairs, jobs, models, args, sources):
                          status="pending", stage="msa", log="",
                          pae_cutoff=args.pae_cutoff, dist_cutoff=args.dist_cutoff) for job in jobs] for path in refs}
     scorer_digest = file_sha256(ipsae_path)
-    prepare = prepare_msa if args.use_msa or args.trim_disorder else None
+    prepare = prepare_msa if not args.no_msa or args.trim_disorder else None
 
     def crop(path, alignments):
         ref = refs[path]
@@ -201,13 +204,6 @@ def execute(root, output, records, pairs, jobs, models, args, sources):
 def benchmark(args, parser):
     if args.chains or args.dockq_bin:
         parser.error("--chains and --dockq-bin require PDB/mmCIF references")
-    if args.use_msa is False and args.msa_server:
-        parser.error("--no-msa conflicts with --msa-server")
-    allow_search = bool(args.use_msa or args.msa_server)
-    if args.use_msa is None:
-        args.use_msa = bool(args.msa_dir or args.msa_server or args.msa_offline)
-    args.msa_offline = args.msa_offline or not allow_search
-    args.no_msa = not args.use_msa
     models = config.selected_models(args.model or [config.BENCH_DEFAULT_MODEL])
     jobs = list(predictions(models, args.seed))
     args.device_groups = device_groups(args, models)
