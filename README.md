@@ -43,7 +43,7 @@ LocalFold 默认使用 `~/.cache/localfold`。SimpleFold2 的结构和置信模�
 structppi run -q query.fa -t target.fa --model af2 -o results/pair-ab
 ```
 
-`run` 先准备 MSA，再启动推理。每份预测保存或复用后就可以开始评分，同时 GPU 继续运行后续任务。缺少比对的序列会发送给 ColabFold，失败或超时的序列由 DeepFold plmMSA 重试。运行后先打开结果目录顶层的 `summary.tsv`。其中的 `af2.structure` 可直接定位代表结构，`tasks.tsv` 记录每个模型和种子的进度、错误及缓存复用情况。[MSA 服务与认证](#msa-服务与认证)
+`run` 先准备 MSA，再启动推理。每份预测保存或复用后就可以开始评分，同时 GPU 继续运行后续任务。缺少比对的序列会发送给配置的 [MSA 服务](#msa-服务与认证)。未指定服务且没有本机配置时，程序会使用公共服务。运行后先打开结果目录顶层的 `summary.tsv`。其中的 `af2.structure` 可直接定位代表结构，`tasks.tsv` 记录每个模型和种子的进度、错误及缓存复用情况。
 
 ### 先预览任务数量
 
@@ -374,7 +374,19 @@ structppi infer -q query.fa -t target.fa --model af2 --crop \
 
 ### MSA 服务与认证
 
-默认依次使用 ColabFold（`https://api.colabfold.com`）和 DeepFold plmMSA（`https://plmmsa.deepfold.org/v2/colabfold/plmmsa`）。提交、轮询、下载或 A3M 校验失败时，只将受影响的序列提交给备用服务。两个公共服务均使用匿名请求。[ColabFold](https://github.com/sokrypton/ColabFold#faq) · [DeepFold plmMSA](https://github.com/DeepFoldProtein/plmMSA#drop-in-msa-server-for-folding-engines)
+**内网 MSA DB Server** 支持通过 `POST /msa/a3m` 直接返回比对。将服务根地址写入 `~/.config/structppi/msa.toml`，之后照常运行 `structppi msa` 即可。设置了 `XDG_CONFIG_HOME` 时，文件位置为 `$XDG_CONFIG_HOME/structppi/msa.toml`。
+
+```toml
+url = "http://192.168.1.10:8000"
+# Linux 上如需指定访问内网的网卡，取消下一行注释并填入实际名称
+# interface = "eth0"
+```
+
+本机配置使用可信内网的 HTTP 地址，需填写私有 IPv4 地址。客户端只把缓存中缺少的序列发给该服务，直接读取并校验 A3M。请求不使用 HTTP 代理，不跟随重定向。连接、超时或校验失败时会报错，不会自动切换到公共服务。指定网卡只影响发往该服务的连接。
+
+服务选择顺序为 `--msa-server`、环境变量 `MMSEQS_SERVICE_HOST_URL`、本机配置。显式选择其他地址时，使用该地址的 ColabFold 兼容接口。使用 `--msa-offline` 时只读缓存。
+
+三项都未配置时，程序依次使用 ColabFold（`https://api.colabfold.com`）和 DeepFold plmMSA（`https://plmmsa.deepfold.org/v2/colabfold/plmmsa`）。只有在首个服务失败时才把受影响的序列提交给备用服务。两个公共服务均使用匿名请求。[ColabFold](https://github.com/sokrypton/ColabFold#faq) · [DeepFold plmMSA](https://github.com/DeepFoldProtein/plmMSA#drop-in-msa-server-for-folding-engines)
 
 | 需求 | `msa` | `run` |
 | --- | --- | --- |
@@ -382,7 +394,7 @@ structppi infer -q query.fa -t target.fa --model af2 --crop \
 | 设置每条序列在每个服务的超时（默认 3600 秒） | `--timeout` | `--msa-timeout` |
 | 设置服务允许的并发数（配置默认 4） | `-n` 或 `--cpu` | `--msa-cpu` |
 
-使用公共 ColabFold 时，客户端按服务要求串行提交。同一公网 IP 下也请依次运行各批任务。要为当前终端指定服务，可设置 `MMSEQS_SERVICE_HOST_URL`，命令行的 `--msa-server` 优先。恢复默认服务顺序时，取消该变量并省略 `--msa-server`。
+使用公共 ColabFold 时，客户端按服务要求串行提交。同一公网 IP 下也请依次运行各批任务。
 
 <details>
 <summary>连接需要 HTTP Basic 认证的自建 MSA 服务</summary>

@@ -18,6 +18,13 @@ import pytest
 
 ENTRYPOINT = Path(__file__).resolve().parents[1] / "main.py"
 
+
+@pytest.fixture(autouse=True)
+def isolated_msa_config(tmp_path, monkeypatch):
+    # Never use the developer's real LAN service in CLI tests.
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+
+
 FAKE_CUDA = '''\
 import json
 from pathlib import Path
@@ -226,7 +233,7 @@ def test_failed_run_leaves_no_result_and_can_be_retried(tmp_path):
 @contextmanager
 def serve_msa():
     state = SimpleNamespace(submitted=[], requests=[], replacements={}, fail=False, auth=None, barrier=None, pending=False,
-                            submission_error=None, stall=False)
+                            submission_error=None, stall=False, direct_requests=[], direct_response=None)
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -234,6 +241,14 @@ def serve_msa():
             if not self.authorized():
                 return
             body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+            if self.path == "/api/msa/a3m":
+                state.direct_requests.append((self.headers.get("Content-Type"), self.headers.get("Authorization"),
+                                              json.loads(body)))
+                if state.fail:
+                    self.send_error(503)
+                    return
+                self.reply(state.direct_response)
+                return
             form = parse_qs(body)
             if self.path != "/api/ticket/msa" or form.get("mode") != ["env"] or "q" not in form:
                 self.send_error(400)
@@ -309,6 +324,68 @@ def msa_server(monkeypatch):
     with serve_msa() as server:
         monkeypatch.setenv(config.MSA_SERVER_ENV, server.url)
         yield server
+
+
+@pytest.fixture
+def local_msa_server(msa_server, monkeypatch):
+    from scripts import config
+
+    monkeypatch.delenv(config.MSA_SERVER_ENV)
+    folder = Path(os.environ["XDG_CONFIG_HOME"]) / "structppi"
+    folder.mkdir(parents=True)
+    (folder / "msa.toml").write_text(f'url = "{msa_server.url}/"\n')
+    msa_server.direct_response = b">101\nAG\n>hit\nA-\n"
+    return msa_server
+
+
+def test_local_msa_direct_request_and_cache(tmp_path, monkeypatch, local_msa_server):
+    from scripts import config, msa_client
+
+    server = local_msa_server
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+    monkeypatch.setenv("no_proxy", "")
+    monkeypatch.setenv("NO_PROXY", "")
+    monkeypatch.setenv(config.MSA_USERNAME_ENV, "test")
+    monkeypatch.setenv(config.MSA_PASSWORD_ENV, "test")
+    assert msa_client.server_urls() == (server.url,)
+    (tmp_path / "input.fa").write_text(">private-name\nAG\n>other\nAG\n")
+    args = ("msa", "-i", "input.fa", "--result-dir", "result")
+    result = run_cli(tmp_path, *args)
+    assert result.returncode == 0, result.stdout + result.stderr
+    output, = (tmp_path / "result/msa").rglob("0.a3m")
+    assert output.read_bytes() == server.direct_response
+    assert server.direct_requests == [("application/json", None, {"sequence": "AG", "name": "101"})]
+    assert run_cli(tmp_path, *args, "--msa-offline").returncode == 0
+    assert run_cli(tmp_path, *args).returncode == 0
+    assert server.requests == ["/api/msa/a3m"]
+
+
+@pytest.mark.parametrize("bad_result", [None, b">wrong\nCA\n", b">101\nAG\n>bad\nA\n"])
+def test_local_msa_failure_never_falls_back(tmp_path, monkeypatch, local_msa_server, bad_result):
+    from scripts import config, msa
+
+    server = local_msa_server
+    server.fail = bad_result is None
+    server.direct_response = bad_result
+    monkeypatch.setattr(config, "MSA_SERVER_URL", server.url + "/public")
+    monkeypatch.setattr(config, "MSA_FALLBACK_URL", server.url + "/fallback")
+    with pytest.raises(RuntimeError, match="MSA failed"):
+        msa.ensure_alignments([("input", "AG")], tmp_path / "msa", timeout=5)
+    assert server.requests == ["/api/msa/a3m"]
+    assert not list((tmp_path / "msa").rglob("0.a3m"))
+
+
+def test_local_msa_override_and_invalid_settings(tmp_path, monkeypatch, local_msa_server):
+    from scripts import config, msa_client
+
+    monkeypatch.setenv(config.MSA_SERVER_ENV, config.DEEPFOLD_MSA_URL)
+    assert msa_client.server_urls() == (config.DEEPFOLD_MSA_URL,)
+    msa_client.fetch_alignment("AG", tmp_path / "0.a3m", timeout=5, url=local_msa_server.url)
+    assert local_msa_server.requests == ["/api/msa/a3m"]
+    monkeypatch.delenv(config.MSA_SERVER_ENV)
+    (tmp_path / "config/structppi/msa.toml").write_text('url = ""\n')
+    with pytest.raises(ValueError, match="missing local MSA server url"):
+        msa_client.server_urls()
 
 
 @pytest.mark.parametrize("compression", ["w:gz", "w"])

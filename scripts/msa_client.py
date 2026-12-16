@@ -1,4 +1,4 @@
-"""Fetch one protein alignment from a ColabFold-compatible ticket server."""
+"""Fetch one alignment from a local MSA DB Server or a ColabFold ticket server."""
 
 import argparse
 import base64
@@ -6,9 +6,14 @@ import json
 import os
 import re
 import shutil
+import socket
 import tarfile
 import time
-from http.client import HTTPException
+import tomllib
+from contextlib import closing
+from dataclasses import dataclass
+from http.client import HTTPConnection, HTTPException
+from ipaddress import IPv4Address
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.error import HTTPError
@@ -19,6 +24,60 @@ if __package__:
     from . import config
 else:
     import config
+
+
+@dataclass(frozen=True)
+class LocalServer:
+    url: str
+    interface: str | None
+
+    def connect(self, timeout: float) -> HTTPConnection:
+        parsed = urlsplit(self.url)
+        conn = HTTPConnection(parsed.hostname, parsed.port, timeout=min(timeout, config.MSA_REQUEST_TIMEOUT))
+        if self.interface is None:
+            conn.connect()
+        else:
+            # A TUN route can intercept even requests that ignore HTTP_PROXY.
+            if not hasattr(socket, "SO_BINDTODEVICE"):
+                raise ValueError("MSA interface binding requires Linux")
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                sock.settimeout(conn.timeout)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, self.interface.encode() + b"\0")
+                sock.connect((conn.host, conn.port))
+            except OSError as exc:
+                sock.close()
+                raise OSError(f"Cannot reach {self.url} via {self.interface}: {exc}") from exc
+            conn.sock = sock
+        # The synchronous request can take longer than the connection timeout.
+        conn.sock.settimeout(timeout)
+        return conn
+
+
+def local_server(override: str | None = None) -> LocalServer | None:
+    root = Path(os.environ.get("XDG_CONFIG_HOME") or "~/.config").expanduser()
+    path = root / "structppi" / "msa.toml"
+    try:
+        settings = tomllib.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Cannot read {path}: {exc}") from exc
+    url = settings.get("url")
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError(f"{path}: missing local MSA server url")
+    url = url.rstrip("/")
+    selected = override or os.environ.get(config.MSA_SERVER_ENV)
+    if selected and selected.rstrip("/") != url:
+        return None
+    parsed = urlsplit(url)
+    if (parsed.scheme != "http" or not parsed.hostname or parsed.username is not None or parsed.query
+            or parsed.fragment or not IPv4Address(parsed.hostname).is_private or parsed.port == 0):
+        raise ValueError(f"{path}: expected an HTTP base URL with a private IPv4 address")
+    interface = settings.get("interface")
+    if interface is not None and (not isinstance(interface, str) or not re.fullmatch(r"[\w.:-]+", interface)):
+        raise ValueError(f"{path}: invalid network interface")
+    return LocalServer(url, interface)
 
 
 def server_settings(url: str | None = None) -> tuple[str, str | None]:
@@ -43,6 +102,8 @@ def server_settings(url: str | None = None) -> tuple[str, str | None]:
 
 
 def server_urls(override: str | None = None) -> tuple[str, ...]:
+    if local := local_server(override):
+        return (local.url,)
     override = override or os.environ.get(config.MSA_SERVER_ENV)
     urls = (override,) if override else (config.MSA_SERVER_URL, config.MSA_FALLBACK_URL)
     return tuple(dict.fromkeys(server_settings(url)[0] for url in urls if url))
@@ -82,9 +143,36 @@ def read_ticket(response) -> dict:
     return ticket
 
 
-def unpack_alignment(response, output: Path, sequence: str) -> None:
+def write_alignment(sources: list[Path], output: Path, sequence: str) -> None:
     from Bio.SeqIO.FastaIO import SimpleFastaParser
 
+    merged = sources[0].parent / "merged.a3m"
+    seen = set()
+    with merged.open("w", encoding="utf-8") as dest:
+        for source in sources:
+            if not source.is_file() or (source != sources[0] and source.stat().st_size == 0):
+                continue
+            with source.open(encoding="utf-8") as handle:
+                records = SimpleFastaParser(handle)
+                header, query = next(records, ("", ""))
+                if not header or query.rstrip("\x00").upper() != sequence.upper():
+                    raise ValueError(f"{source.name}: first sequence does not match the input")
+                if source == sources[0]:
+                    dest.write(f">{header}\n{sequence.upper()}\n")
+                for title, row in records:
+                    row = row.rstrip("\x00")
+                    columns = re.sub(r"[a-z.]", "", row)
+                    if not title or len(columns) != len(sequence) or not re.fullmatch(r"[A-Z-]+", columns):
+                        raise ValueError(f"{source.name}: invalid A3M alignment row")
+                    # DeepFold can return the same records in both database files.
+                    record = (title, row)
+                    if record not in seen:
+                        seen.add(record)
+                        dest.write(f">{title}\n{row}\n")
+    merged.replace(output)
+
+
+def unpack_alignment(response, output: Path, sequence: str) -> None:
     # Stage named regular files only. Archive order and compression differ by provider.
     filenames = (config.MSA_SERVER_A3M_FILENAME, *config.MSA_DATABASE_FILES)
     with TemporaryDirectory(dir=output.parent) as temporary:
@@ -101,33 +189,31 @@ def unpack_alignment(response, output: Path, sequence: str) -> None:
         sources = [legacy] if legacy.is_file() else databases
         if not sources[0].is_file():
             raise ValueError(f"MSA archive is missing {legacy.name} or {databases[0].name}")
-        merged = root / "merged.a3m"
-        seen = set()
-        with merged.open("w", encoding="utf-8") as dest:
-            for source in sources:
-                if not source.is_file() or (source != sources[0] and source.stat().st_size == 0):
-                    continue
-                with source.open(encoding="utf-8") as handle:
-                    records = SimpleFastaParser(handle)
-                    header, query = next(records, ("", ""))
-                    if not header or query.rstrip("\x00").upper() != sequence.upper():
-                        raise ValueError(f"{source.name}: first sequence does not match the input")
-                    if source == sources[0]:
-                        dest.write(f">{header}\n{sequence.upper()}\n")
-                    for title, row in records:
-                        row = row.rstrip("\x00")
-                        columns = re.sub(r"[a-z.]", "", row)
-                        if not title or len(columns) != len(sequence) or not re.fullmatch(r"[A-Z-]+", columns):
-                            raise ValueError(f"{source.name}: invalid A3M alignment row")
-                        # DeepFold can return the same records in both database files.
-                        record = (title, row)
-                        if record not in seen:
-                            seen.add(record)
-                            dest.write(f">{title}\n{row}\n")
-        merged.replace(output)
+        write_alignment(sources, output, sequence)
+
+
+def fetch_local_alignment(server: LocalServer, sequence: str, output: Path, timeout: float) -> None:
+    # Use a direct connection without proxy discovery, redirects or public failover.
+    path = urlsplit(server.url).path + "/msa/a3m"
+    payload = json.dumps({"sequence": sequence, "name": "101"}).encode("utf-8")
+    with closing(server.connect(timeout)) as conn:
+        conn.request("POST", path, body=payload, headers={"Content-Type": "application/json", "Accept": "text/plain"})
+        with conn.getresponse() as response:
+            if response.status != 200:
+                raise RuntimeError(f"Local MSA server returned HTTP {response.status} {response.reason}")
+            with TemporaryDirectory(dir=output.parent) as temporary:
+                source = Path(temporary) / config.MSA_SERVER_A3M_FILENAME
+                with source.open("wb") as dest:
+                    shutil.copyfileobj(response, dest)
+                if response.length:
+                    raise RuntimeError("Incomplete A3M response from local MSA server")
+                write_alignment([source], output, sequence)
 
 
 def fetch_alignment(sequence: str, output: Path, timeout: float, url: str | None = None) -> None:
+    if local := local_server(url):
+        fetch_local_alignment(local, sequence, output, timeout)
+        return
     base_url, authorization = server_settings(url)
     deadline = time.monotonic() + timeout
 

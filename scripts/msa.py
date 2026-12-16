@@ -276,7 +276,8 @@ def main(argv=None):
                        help='每条序列在每个服务上的超时秒数 (默认: %(default)s)')
     parser.add_argument('--depth', type=int, default=config.MSA_HASH_DEPTH,
                        help='统一 hash 分片深度 (默认: %(default)s)')
-    parser.add_argument('--msa-server', help='仅使用指定服务。默认优先 ColabFold，失败时切换到 DeepFold plmMSA')
+    parser.add_argument('--msa-server', metavar='URL',
+                        help='仅使用指定服务。省略时优先读取 MMSEQS_SERVICE_HOST_URL 和本机的 structppi/msa.toml 配置')
     parser.add_argument("--msa-offline", action="store_true", help="Use cached alignments only, never submit missing sequences")
     parser.add_argument('--msa-dir', type=Path, help='从共享目录导入已校验的 MSA，只补齐缺失项')
     parser.add_argument('--report-events', action='store_true', help=argparse.SUPPRESS)
