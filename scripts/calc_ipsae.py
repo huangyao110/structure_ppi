@@ -125,7 +125,13 @@ def run_ipsae(
 
 
 def score_prediction(pae_file: Path, structure_file: Path, pae_cutoff: float, dist_cutoff: float,
-                     details_dir: Path | None, scorer_digest: str) -> tuple[Path, dict]:
+                     details_dir: Path | None, scorer_digest: str, *,
+                     verified: dict[Path, str] | None = None) -> tuple[Path, dict]:
+    def digest(path):
+        if verified is not None and path in verified:
+            return verified[path]
+        return file_sha256(path)
+
     output_txt = build_ipsae_txt_path(structure_file, pae_cutoff, dist_cutoff)
     if details_dir is not None:
         details_dir.mkdir(parents=True, exist_ok=True)
@@ -133,8 +139,8 @@ def score_prediction(pae_file: Path, structure_file: Path, pae_cutoff: float, di
     cache_file = output_txt.with_suffix(".cache-key")
     cache_key = "\n".join([
         str(float(pae_cutoff)), str(float(dist_cutoff)),
-        file_sha256(structure_file), file_sha256(pae_file), scorer_digest,
-        *(file_sha256(path) if path is not None and path.is_file() else "-"
+        digest(structure_file), digest(pae_file), scorer_digest,
+        *(digest(path) if path is not None and path.is_file() else "-"
           for path in score_sidecars(pae_file)),
     ])
     details = (output_txt.with_suffix(".pml"), output_txt.with_name(output_txt.stem + "_byres.txt"))
@@ -167,6 +173,7 @@ def score_prediction(pae_file: Path, structure_file: Path, pae_cutoff: float, di
 def score_sample(path, pae_cutoff, dist_cutoff, details_dir, scorer_digest):
     """Each worker writes only its own staged reports. CSV publication stays in the caller."""
     summary = None
+    verified = None
     try:
         files = read_result(path)[path.name]
         if not files:
@@ -178,8 +185,12 @@ def score_sample(path, pae_cutoff, dist_cutoff, details_dir, scorer_digest):
             manifest = path / config.PREDICTION_FILENAME
             if files["json"].name == config.CONFIDENCE_SUMMARY_FILENAME and manifest.is_file():
                 prediction = read_json(manifest)
-                if "artifacts" in prediction and artifact_digests(path) != prediction["artifacts"]:
-                    raise ValueError(f"Prediction artifact checksum mismatch in {path}")
+                if "artifacts" in prediction:
+                    digests = artifact_digests(path)
+                    if digests != prediction["artifacts"]:
+                        raise ValueError(f"Prediction artifact checksum mismatch in {path}")
+                    # Reuse only this call's freshly verified bytes for the cache key.
+                    verified = {path / name: digest for name, digest in digests.items()}
                 if "parameters" in prediction:
                     raw.update(model=prediction["model"], seed=prediction["parameters"]["seed"])
             summary = raw
@@ -187,7 +198,8 @@ def score_sample(path, pae_cutoff, dist_cutoff, details_dir, scorer_digest):
         if structure is None or "pae" not in files:
             raise ValueError("Missing structure or PAE input")
         sample_details = details_dir / path.name if details_dir is not None else None
-        _, scores = score_prediction(files["pae"], structure, pae_cutoff, dist_cutoff, sample_details, scorer_digest)
+        _, scores = score_prediction(files["pae"], structure, pae_cutoff, dist_cutoff, sample_details,
+                                     scorer_digest, verified=verified)
         return summary, scores, None
     except (OSError, ValueError, TypeError, KeyError, RuntimeError, IndexError) as exc:
         return summary, None, str(exc)

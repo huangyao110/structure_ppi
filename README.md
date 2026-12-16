@@ -202,6 +202,10 @@ SimpleFold2 在多卡上并行处理不同复合物或种子，每个预测使�
 
 使用 `--model esmfold2` 即可。程序随 LocalFold 安装，自动完成嵌入和结构预测。多卡运行可以用 `--devices` 分配不同预测，或用 `--gpus-per-fold` 指定单个预测使用的 GPU 数量。
 
+每个预测使用一张卡时，CUDA 后端默认在每张卡上启动一个常驻的 `cf-ef2 --serve` 进程。进程在本次命令内跨复合物和种子复用，切换模型或结束命令时释放显存。CPU 在 GPU 推理期间准备下一份输入，并校验、保存上一份结果。每个复合物的结果就绪后即可评分。即使设置 `--batch-size 1`，模型也会保持加载。单个预测跨卡或本机缺少配套特征生成工具时，沿用原有命令行方式。
+
+常驻模式按总长度从短到长处理当前已就绪的复合物，报告仍按输入顺序排列。较长的输入可能触发后端的分片计算。如果已经处理过其他样本的进程报出分片三角乘法不支持 FP8，程序会先用新进程按原精度重试一次。只有新进程也出现该错误时，程序才会用 `--no-fp8` 重试，并让同一张卡后续达到该长度的输入也关闭 FP8。较短输入仍用默认精度。关闭 FP8 可能影响数值结果，记录在 `prediction.json` 的 `execution.no_fp8` 中。真正的显存分配失败会单独报告，其他待算项仍会继续。
+
 ### 推理默认值和随机种子
 
 要比较 AF2 和 Boltz-2 在不同种子下的结果，可以让两个模型分别使用种子 11、22 和 33。这样共用同一份 MSA，为同一对链生成 **6 份预测**。
@@ -224,7 +228,7 @@ structppi run -q query.fa -t target.fa \
 | `--score-workers N` | `run`、`score`、`bench` | 同时最多运行 4 个评分进程。`bench` 按参考文件或蛋白对并发。长序列或可用内存较少时可以先设为 1。 |
 | `--batch-size N` | 批量 `run`、`screen` 复筛、`bench` | 每批最多合并 16 个复合物。配合 `--seed-batch-size`，两项都设为 1 可逐项运行。 |
 
-程序先检查缓存，再根据本机后端支持的参数合并任务。Boltz-2、OpenDDE-v2 和 Mol-1 使用 `cf-af3` 的独立种子样本，ESMFold2 通过 `cf-ef2` 的批次文件逐行指定种子。SimpleFold2 将种子列表相同的复合物合并成批，分阶段计算语言模型特征、结构和置信度。AF2 逐种子运行。每个种子的目录、模型参数和报告格式保持不变。重跑时只调度尚未完成或校验失败的预测。
+程序先检查缓存，再根据本机后端支持的参数合并任务。Boltz-2、OpenDDE-v2 和 Mol-1 使用 `cf-af3` 的独立种子样本，ESMFold2 常驻进程逐个接收预测请求。SimpleFold2 将种子列表相同的复合物合并成批，分阶段计算语言模型特征、结构和置信度。AF2 逐种子运行。每个种子的目录、模型参数和报告格式保持不变。重跑时只调度尚未完成或校验失败的预测。
 
 为避免评分进程同时占用过多 CPU 线程，ipSAE 和 DockQ 子进程默认将 `OPENBLAS_NUM_THREADS`、`MKL_NUM_THREADS` 和 `OMP_NUM_THREADS` 设为 1。已设置的环境变量优先，推理后端的线程设置保持不变。
 
@@ -412,6 +416,10 @@ GSVTQANLSTGQVA	GSVTQANLSTGQVA	0
 # 直接输入序列，使用本地模型，输出 results/scores.tsv
 structppi bench pairs -i pairs.tsv -o results/scores.tsv --model af2 boltz-2
 
+# 更换表格或输出目录时，显式复用上次已完成的预测
+structppi bench pairs -i new_pairs.tsv -o results/new --model af2 boltz-2 \
+  --reuse-from results/scores.work
+
 # 使用 ID、共享比对、末端裁剪和多卡推理
 structppi bench pairs -i labelled.csv --fasta proteins.fa -o results/labelled \
   --model simplefold2 boltz-2 af2 --seed 11 22 33 \
@@ -423,6 +431,7 @@ structppi bench pairs -i labelled.csv --fasta proteins.fa -o results/labelled \
 | --- | --- |
 | `--fasta proteins.fa` | 按 FASTA 标题的第一个字段匹配两列 ID。也接受目录中的 `.fa`、`.faa` 和 `.fasta` 文件，单记录文件还可按文件名去掉后缀匹配。找不到 ID 或同名 ID 对应不同序列时会在推理前报错。 |
 | `--model` | 默认 `af2`，可重复指定。`all` 包含[全部六个模型](#模型与参数)。每个模型都处理全部蛋白对。 |
+| `--reuse-from DIR` | 从另一次 `bench pairs` 的结果目录、`.work` 目录或对应的 TSV 只读复用预测。可重复指定，按命令行顺序选取第一个通过校验的结果。默认只检查当前输出目录。 |
 | `--msa` | 默认只传序列。加此参数或指定 `--msa-server` 后允许向 MSA 服务提交缺少比对的序列。各模型共享同一份比对。 |
 | `--msa-dir DIR`、`--msa-offline` | 单独指定任一选项时只使用缓存。`--msa --msa-dir DIR` 允许联网补齐，`--msa-offline` 始终禁止联网检索比对。 |
 | `--crop` | 等同于 `--trim-disorder`，用 [DISOPRED3](#可选的无序末端裁剪) 裁剪两条链。裁剪需要含同源序列的 MSA。可用 `--msa` 生成或用 `--msa-dir` 提供。配合 `--no-msa` 时只用缓存裁剪，模型仅接收裁剪后的序列。 |
@@ -432,6 +441,8 @@ structppi bench pairs -i labelled.csv --fasta proteins.fa -o results/labelled \
 ### 表格输出
 
 `-o results/labelled` 在该目录写入 `bench.tsv` 和工作文件。`-o results/scores.tsv` 直接写入指定 TSV，工作文件保存在旁边的 `results/scores.work/`。再次运行可复用匹配的预测。更换序列对、切换裁剪或模型的 MSA 模式时请使用新的结果目录。
+
+使用 `--reuse-from` 时，程序先检查当前目录，再按有方向的序列对查找旧预测。行序和标签可以变化。程序会核对模型、后端、权重记录、种子、推理参数、比对和裁剪信息，校验结构及置信度文件，向新目录写入独立副本，并按本次阈值评分。缺失、损坏或不匹配的预测会重新计算。`bench_tasks.tsv` 中的 `inference` 列将复用项标为 `reused`，`infer*.log` 记录具体来源。请为副本预留磁盘空间。
 
 - 主表前三列为 `protein1`、`protein2`、`label`，后续列按 `模型名_指标名` 命名，例如 `af2_iptm`、`boltz-2_ipsae`、`simplefold2_lis`。每个模型提供 `iptm`、`ptm`、`mean_plddt` 和[七项界面分数](#界面评分) `ipsae`、`pdockq`、`pdockq2`、`lis`、`clis`、`ilis`、`reactifptm`。
 - 使用 `cf-af3` 的模型和 SimpleFold2 还提供 `ranking_score`、`has_clash` 和 `fraction_disordered`。SimpleFold2 额外提供 `gpde`、`complex_iplddt` 和 `complex_ipde`，并保留逐残基 PAE 文件用于界面评分。

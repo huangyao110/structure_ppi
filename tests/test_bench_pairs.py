@@ -120,6 +120,40 @@ def test_csv_all_models_single_sequence_and_resume(tmp_path):
     assert (tmp_path / "requests").read_text().splitlines() == ["4,5 pair_000000001", "5 pair_000000001"]
 
 
+def test_reuse_from_native_cif_requires_matching_backend_and_weights(tmp_path):
+    (tmp_path / "input.tsv").write_text("G G 1\n")
+    binary = tmp_path / "cf-af3"
+    make_runner(binary, FAKE_CUDA)
+    args = ("bench", "pairs", "-i", "input.tsv", "--model", "boltz-2", "--cuda-dir", ".",
+            "--weights-dir", "weights")
+    assert run_cli(tmp_path, *args, "-o", "prior", "--seed", "42").returncode == 0
+
+    def check(output, reuse):
+        run = run_cli(tmp_path, *args, "-o", output, "--reuse-from", "prior/bench.tsv")
+        assert run.returncode == 0, run.stderr
+        row, = read_table(tmp_path / output / "bench_tasks.tsv")
+        assert (row["inference"] == "reused") == reuse
+
+    check("same", True)
+    manifest = next((tmp_path / "prior/pairs").glob("*/infer/*/prediction.json"))
+    info = json.loads(manifest.read_bytes())
+    info["weights"] = {"changed": None}
+    manifest.write_text(json.dumps(info))
+    check("changed", False)
+
+
+def test_reuse_from_rejects_invalid_or_overlapping_directories(tmp_path):
+    (tmp_path / "input.tsv").write_text("G G 1\n")
+    source = tmp_path / "prior"
+    source.mkdir()
+    (source / "pair_plan.json").write_text('{"settings": {"mode": "other"}}')
+    for prev, output in [("missing", "out"), ("prior", "out"), ("prior", "prior"), ("prior", "prior/nested")]:
+        run = run_cli(tmp_path, "bench", "pairs", "-i", "input.tsv", "-o", output, "--reuse-from", prev)
+        assert run.returncode and "--reuse-from" in run.stderr
+    assert not (tmp_path / "out").exists()
+    assert list(source.iterdir()) == [source / "pair_plan.json"]
+
+
 def test_corrupt_pae_only_retries_failed_seed_and_retains_other_models(tmp_path):
     (tmp_path / "test.tsv").write_text("g\tG\t0\n")
     make_runner(tmp_path / "cf-af2", FAKE_CUDA)

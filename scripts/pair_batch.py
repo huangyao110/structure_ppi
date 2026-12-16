@@ -67,6 +67,7 @@ class Pair:
     chains = ("query", "target")
     a3ms: list | None = None
     trim: dict | None = None
+    reuse_dirs: tuple[Path, ...] = ()
 
 
 def export_pair(root, folder, pair):

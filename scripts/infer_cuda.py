@@ -1,6 +1,7 @@
 """Run local CUDA structure inference for one query–target protein pair."""
 
 import argparse
+import errno
 import fcntl
 import json
 import math
@@ -9,16 +10,20 @@ import shutil
 import subprocess
 import sys
 import time
-from uuid import uuid4
-from dataclasses import dataclass
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import copy_context
+from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Lock
+from uuid import uuid4
 
 if __package__:
     from . import cli_options as cli, config, simplefold2_runner
+    from .ef2_worker import FP8_FALLBACK, Ef2Worker
     from .gpu_profile import shape
     from .gpu_schedule import device_groups, dispatch, gpu_run, load_history
     from .progress import InferenceProgress, console
@@ -32,6 +37,7 @@ else:
     import cli_options as cli
     import config
     import simplefold2_runner
+    from ef2_worker import FP8_FALLBACK, Ef2Worker
     from gpu_profile import shape
     from gpu_schedule import device_groups, dispatch, gpu_run, load_history
     from progress import InferenceProgress, console
@@ -146,6 +152,11 @@ class CudaRunner:
         return dict(checkpoint=config.MODELS[self.model].checkpoint, binary=str(self.binary),
                     binary_mtime_ns=self.binary.stat().st_mtime_ns, weights_dir=str(self.weights))
 
+    def resident_worker(self, devices):
+        if self.model == "esmfold2":
+            return Ef2Worker.create(self.binary, self.weights, devices)
+        return None
+
     def limits(self, capabilities, batch_size, seed_limit):
         if batch_size > 1 or (seed_limit > 1 and config.MODELS[self.model].binary != "cf-af2"):
             if self.binary not in capabilities:
@@ -153,7 +164,10 @@ class CudaRunner:
         help_text = capabilities.get(self.binary, "")
         return batch_size if "--batch=" in help_text else 1, seed_group_size(self.model, help_text, seed_limit)
 
-    def run(self, groups, devices, cancelled, log, resume):
+    def run(self, groups, devices, cancelled, log, resume, worker=None):
+        if worker is not None:
+            yield from resident_folds(worker, groups, log, cancelled)
+            return
         with ExitStack() as locks:
             try:
                 locks.enter_context(prepare_weights(self.model, self.weights, devices, cancelled))
@@ -212,6 +226,61 @@ def prediction_metadata(model, runner, inputs, alignment_digests, seed, gpu_coun
     return dict(info, model=model, parameters=parameters, inputs=inputs, alignments=alignment_digests, weights=weights)
 
 
+def recorded_execution(requested, previous):
+    """The automatic precision fallback is a recorded outcome of the same CUDA request."""
+    if (requested.get("model") == "esmfold2" and "backend" not in requested
+            and previous.get("execution") == FP8_FALLBACK):
+        return {**requested, "execution": FP8_FALLBACK}
+    return requested
+
+
+def import_prediction(case, fold, log):
+    """Copy only a matching, verified prediction. Never repair or rename source files."""
+    model = fold.metadata["model"]
+    seeded = config.SEEDED_PREDICTION_PATTERN.format(model=model, seed=fold.seed)
+    # The default seed can be recorded with or without an explicit seed suffix.
+    for name in dict.fromkeys((fold.target.name, seeded, model)):
+        source = case / config.RESULT_DIRS["infer"] / name
+        try:
+            manifest = managed_path(source, config.PREDICTION_FILENAME)
+            if not manifest.is_file():
+                continue
+            record = json.loads(manifest.read_bytes())
+            if not isinstance(record, dict) or not isinstance(record.get("artifacts"), dict):
+                continue
+            requested = recorded_execution(fold.metadata, record)
+            if record != {**requested, "artifacts": record["artifacts"]}:
+                continue
+            fmt = requested.get("output_format", config.MODELS[model].output_format)
+            structure = f"{config.STRUCTURE_STEM}.{fmt}"
+            # Native PDBs have no digest of their own. Rebuild their CIF and
+            # require both the source and reconstructed CIF to match the manifest.
+            if fmt == "pdb":
+                cif = managed_path(source, config.STRUCTURE_CIF)
+                if not cif.is_file() or file_sha256(cif) != record["artifacts"].get(cif.name):
+                    raise ValueError("source structure checksum mismatch")
+            with TemporaryDirectory(prefix=config.PREDICTION_WORK_PREFIX, dir=fold.target.parent) as tmp:
+                work, ready = Path(tmp) / "work", Path(tmp) / "ready"
+                work.mkdir()
+                for filename in (structure, *CONFIDENCE_NAMES):
+                    path = managed_path(source, filename)
+                    if not path.is_file():
+                        raise ValueError(f"missing source file {filename}")
+                    shutil.copyfile(path, work / filename)
+                publish_prediction(work, ready, requested, fold.sequences)
+                if json.loads((ready / config.PREDICTION_FILENAME).read_bytes()) != record:
+                    raise ValueError("prediction checksum or weight mismatch")
+                ready.rename(fold.target)
+            print(f"Reused {fold.target} from {source}", file=log)
+            return True
+        except FOLD_ERRORS as exc:
+            if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EDQUOT, errno.EROFS):
+                # Recomputing on the GPU cannot fix an unwritable destination.
+                raise
+            print(f"Skipping reuse from {source}: {exc}", file=log)
+    return False
+
+
 def reuse_prediction(target: Path, prediction_info: dict, resume: bool, sequences) -> bool:
     if not target.exists() and not target.is_symlink():
         return False
@@ -223,7 +292,7 @@ def reuse_prediction(target: Path, prediction_info: dict, resume: bool, sequence
                                   "Use --seed N for a separate prediction or choose a new --result-dir.")
         expected = previous.pop("artifacts", None)
         weights = previous.pop("weights", None)
-        requested = prediction_info.copy()
+        requested = recorded_execution(prediction_info, previous).copy()
         current = requested.pop("weights")
         if previous == requested:
             try:
@@ -241,7 +310,7 @@ def reuse_prediction(target: Path, prediction_info: dict, resume: bool, sequence
                 console(f"Quarantined {target.name} at {backup}: {exc}")
                 return False
             if expected is None or weights is None:
-                write_json(info_file, {**prediction_info, "artifacts": digests})
+                write_json(info_file, {**requested, "weights": current, "artifacts": digests})
             console(f"Reused {target.name}: {target}", detail=resume)
             return True
     raise FileExistsError(f"Model output already exists without a matching completed prediction: {target}. "
@@ -373,8 +442,85 @@ def prepare_weights(model, weights, devices, cancelled):
         yield
 
 
-def dispatch_folds(runner, groups, resume, log=None, *, cancelled=None, devices=None):
-    yield from runner.run(groups, devices, cancelled or Event(), log, resume)
+def dispatch_folds(runner, groups, resume, log=None, *, cancelled=None, devices=None, worker=None):
+    options = {"worker": worker} if worker is not None else {}
+    yield from runner.run(groups, devices, cancelled or Event(), log, resume, **options)
+
+
+def resident_folds(worker, groups, log, cancelled, *, acquire=None, released=None):
+    """Queue one fold ahead. Keep each case locked through validation and atomic publication."""
+    try:
+        if worker.bundles is None:
+            with prepare_weights("esmfold2", worker.weights, worker.devices, cancelled):
+                worker.load_bundles(log)
+    except FOLD_ERRORS as exc:
+        for group in groups:
+            for fold in group:
+                yield fold, "resident", exc
+            if released:
+                released(group[0])
+        return
+
+    active = set()
+    waiting = deque()
+
+    def release(locks, fold):
+        locks.close()
+        active.remove(locks)
+        if released:
+            released(fold)
+
+    def collect():
+        fold, result, future, last = waiting.popleft()
+        try:
+            future.result()
+            publish_prediction(result, fold.target, fold.metadata, fold.sequences)
+        except FOLD_ERRORS as exc:
+            yield fold, "resident", exc
+        else:
+            yield fold, "resident", None
+        if last is not None:
+            release(last, fold)
+
+    gpu = ThreadPoolExecutor(1, thread_name_prefix="ef2-gpu")
+    try:
+        for group in groups:
+            if cancelled.is_set():
+                raise KeyboardInterrupt
+            locks = ExitStack()
+            active.add(locks)
+            pending = acquire(group, locks) if acquire else group
+            if not pending:
+                release(locks, group[0])
+                continue
+            first = pending[0]
+            try:
+                work = Path(locks.enter_context(TemporaryDirectory(
+                    prefix=config.PREDICTION_WORK_PREFIX, dir=first.target.parent)))
+                flags = input_flags(work, Path(), first.sequences, first.alignments)
+                inputs = worker.prepare(work, flags, log)
+            except FOLD_ERRORS as exc:
+                for fold in pending:
+                    yield fold, "resident", exc
+                release(locks, first)
+                continue
+            for i, fold in enumerate(pending):
+                result = work / str(i)
+                result.mkdir()
+                future = gpu.submit(copy_context().run, worker.predict, inputs, result, fold, cancelled, log)
+                waiting.append((fold, result, future, locks if i + 1 == len(pending) else None))
+                if len(waiting) == 2:
+                    yield from collect()
+        while waiting:
+            yield from collect()
+    finally:
+        # Signal the polling thread before joining it if the caller was
+        # interrupted while waiting for a result (including direct infer).
+        if active:
+            cancelled.set()
+        gpu.shutdown(wait=True, cancel_futures=True)
+        for locks in active:
+            locks.close()
 
 
 def run_folds(binary, weights, groups, resume, log, cancelled, devices):
@@ -572,6 +718,7 @@ def infer(args, trim, jobs, groups, progress):
         plans.append((runner, pending, size))
 
     batches = seed_batches(plans, len(groups))
+    residents = {}
     history = load_history(args, groups)
     shapes = {}
     if history:
@@ -588,6 +735,11 @@ def infer(args, trim, jobs, groups, progress):
     def execute(item, devices, cancelled):
         runner, chunk = item
         started = time.monotonic()
+        if isinstance(runner, CudaRunner) and runner.model == "esmfold2":
+            if devices not in residents:
+                residents[devices] = runner.resident_worker(devices)
+        elif worker := residents.pop(devices, None):
+            worker.close()
         path = terminal_log if devices is None else managed_path(output, f"gpu-{groups.index(devices)}.log")
         stream = path.open("a", encoding="utf-8", buffering=1) if path else nullcontext(None)
         with stream as log:
@@ -597,8 +749,9 @@ def infer(args, trim, jobs, groups, progress):
             def run_chunk():
                 success = True
                 for fold, method, error in dispatch_folds(runner, [chunk], resume, log,
-                                                          devices=devices, cancelled=cancelled):
-                    if error is None and method == "native_batch":
+                                                          devices=devices, cancelled=cancelled,
+                                                          worker=residents.get(devices)):
+                    if error is None and method in ("native_batch", "resident"):
                         print(f"Saved {fold.target}", file=log, flush=True)
                     finish(fold.target.name, started, error)
                     success = success and error is None
@@ -615,8 +768,13 @@ def infer(args, trim, jobs, groups, progress):
         return history.choose(idle, [shapes[chunk[0].target] for _, chunk in pending])
 
     enqueued = time.monotonic()
-    for _ in dispatch(groups, batches, execute, start, choose=choose if history else None):
-        pass
+    try:
+        for _ in dispatch(groups, batches, execute, start, choose=choose if history else None):
+            pass
+    finally:
+        for worker in residents.values():
+            if worker is not None:
+                worker.close()
     if succeeded == len(jobs):
         return 0
     return PARTIAL_INFERENCE if args.report_partial and succeeded else 1

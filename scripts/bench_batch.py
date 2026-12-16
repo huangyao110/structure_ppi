@@ -11,17 +11,20 @@ from datetime import datetime
 from functools import partial
 from itertools import groupby
 from pathlib import Path
+from threading import Event
 
 if __package__:
     from . import config
-    from .infer_cuda import (FOLD_ERRORS, Fold, dispatch_folds, resolve_backend,
-                             prediction_metadata, reuse_prediction)
+    from .ef2_worker import Ef2Worker
+    from .infer_cuda import (FOLD_ERRORS, CudaRunner, Fold, dispatch_folds, resolve_backend,
+                             import_prediction, prediction_metadata, resident_folds, reuse_prediction)
     from .utils import file_sha256
     from .workflow import complex_identity, managed_path, register_inputs, result_directory
 else:
     import config
-    from infer_cuda import (FOLD_ERRORS, Fold, dispatch_folds, resolve_backend,
-                            prediction_metadata, reuse_prediction)
+    from ef2_worker import Ef2Worker
+    from infer_cuda import (FOLD_ERRORS, CudaRunner, Fold, dispatch_folds, resolve_backend,
+                            import_prediction, prediction_metadata, resident_folds, reuse_prediction)
     from utils import file_sha256
     from workflow import complex_identity, managed_path, register_inputs, result_directory
 
@@ -51,6 +54,12 @@ class BatchCache:
     runners: dict = field(default_factory=dict)
     capabilities: dict = field(default_factory=dict)
     digests: dict = field(default_factory=dict)
+    ef2: Ef2Worker | None = None
+
+    def close_ef2(self):
+        if self.ef2 is not None:
+            self.ef2.close()
+            self.ef2 = None
 
     def digest(self, path):
         if path not in self.digests:
@@ -58,7 +67,7 @@ class BatchCache:
         return self.digests[path]
 
 
-def pending_folds(root, group, locks, log):
+def pending_folds(root, group, locks, log, *, sources=()):
     """Hold one lock per case, even if several seeds will be published together."""
     pending = []
     first = group[0]
@@ -77,6 +86,8 @@ def pending_folds(root, group, locks, log):
             if reuse_prediction(fold.target, fold.metadata, True, fold.sequences):
                 fold.ready(root, "reused")
                 print(f"Reused {fold.target}", file=log)
+            elif any(import_prediction(source, fold, log) for source in sources):
+                fold.ready(root, "reused")
             else:
                 pending.append(fold)
         except FOLD_ERRORS as exc:
@@ -110,6 +121,32 @@ def fold_chunk(root, groups, runner, log, cancelled, devices=None):
                     fold.failed(error, log)
 
 
+def stream_ef2(root, cases, worker, log, cancelled, notify):
+    # A process-wide precision change is only needed once for a ready queue
+    # ordered from small to large. Reports retain the original case order.
+    cases.sort(key=lambda group: sum(map(len, group[0].sequences)))
+    started = {}
+
+    def acquire(group, locks):
+        pending = pending_folds(root, group, locks, log)
+        if pending:
+            started[group[0].reference] = time.monotonic()
+        return pending
+
+    def released(fold):
+        started.pop(fold.reference, None)
+        notify(fold.reference)
+
+    for fold, method, error in resident_folds(worker, cases, log, cancelled or Event(),
+                                              acquire=acquire, released=released):
+        if "infer_seconds" in fold.row and fold.reference in started:
+            fold.row["infer_seconds"] = round(time.monotonic() - started[fold.reference], 3)
+        if error is None:
+            fold.ready(root, method)
+        else:
+            fold.failed(error, log)
+
+
 def case_alignments(ref, alignments, args):
     if getattr(args, "no_msa", False):
         return []
@@ -121,6 +158,7 @@ def run_predictions(root, references, rows, jobs, alignments, args, *, on_ready=
                     devices=None, locked_case=None, progress=None):
     """Dispatch a set of MSA-ready cases. Notify the scorer only after releasing case locks."""
     seed_limit = getattr(args, "seed_batch_size", config.SEED_BATCH_SIZE)
+    own_cache = cache is None
     cache = cache or BatchCache()
     notified = set()
 
@@ -132,10 +170,14 @@ def run_predictions(root, references, rows, jobs, alignments, args, *, on_ready=
     gpu_count = len(devices) if devices else 1
     stage = "infer" if devices is None else f"infer-gpu-{args.device_groups.index(devices)}"
     log_path = managed_path(root, config.STAGE_LOG_PATTERN.format(stage=stage))
-    with log_path.open("a", encoding="utf-8", buffering=1) as log:
+    with log_path.open("a", encoding="utf-8", buffering=1) as log, ExitStack() as session:
+        if own_cache:
+            session.callback(cache.close_ef2)
         if devices:
             print(f"CUDA_VISIBLE_DEVICES={','.join(devices)}", file=log)
         for model, items in groupby(enumerate(jobs), key=lambda item: item[1].model):
+            if model != "esmfold2":
+                cache.close_ef2()
             if cancelled and cancelled.is_set():
                 raise KeyboardInterrupt
             if progress:
@@ -184,9 +226,10 @@ def run_predictions(root, references, rows, jobs, alignments, args, *, on_ready=
                             info["trim"] = ref.trim
                         on_result = partial(progress.finish, id(row)) if progress and progress.active else None
                         group.append(BenchFold(ref.sequences, a3ms, target, info, path, row, locked_case, on_result))
-                    if any(f.target.exists() for f in group):
+                    sources = getattr(ref, "reuse_dirs", ())
+                    if sources or any(f.target.exists() for f in group):
                         with ExitStack() as locks:
-                            group = pending_folds(root, group, locks, log)
+                            group = pending_folds(root, group, locks, log, sources=sources)
                     if group:
                         cases.append(group)
                 except FOLD_ERRORS as exc:
@@ -199,20 +242,27 @@ def run_predictions(root, references, rows, jobs, alignments, args, *, on_ready=
 
             if not cases:
                 continue
-            count = min(args.batch_size, len(cases)) if gpu_count == 1 else 1
-            seeds = min(seed_limit, max(map(len, cases))) if gpu_count == 1 else 1
-            batch_size, width = runner.limits(cache.capabilities, count, seeds)
-            batches = defaultdict(list)
-            for group in cases:
-                for start in range(0, len(group), width):
-                    subset = group[start:start + width]
-                    batches[tuple(f.seed for f in subset)].append(subset)
-            for groups in batches.values():
-                for start in range(0, len(groups), batch_size):
-                    chunk = groups[start:start + batch_size]
-                    fold_chunk(root, chunk, runner, log, cancelled, devices)
-                    for group in chunk:
-                        notify(group[0].reference)
+            if model == "esmfold2" and isinstance(runner, CudaRunner) and cache.ef2 is None:
+                cache.ef2 = runner.resident_worker(devices)
+                if cache.ef2 is None and gpu_count == 1:
+                    print("cf-ef2 featuriser unavailable, using the standalone runner", file=log)
+            if cache.ef2 is not None:
+                stream_ef2(root, cases, cache.ef2, log, cancelled, notify)
+            else:
+                count = min(args.batch_size, len(cases)) if gpu_count == 1 else 1
+                seeds = min(seed_limit, max(map(len, cases))) if gpu_count == 1 else 1
+                batch_size, width = runner.limits(cache.capabilities, count, seeds)
+                batches = defaultdict(list)
+                for group in cases:
+                    for start in range(0, len(group), width):
+                        subset = group[start:start + width]
+                        batches[tuple(f.seed for f in subset)].append(subset)
+                for groups in batches.values():
+                    for start in range(0, len(groups), batch_size):
+                        chunk = groups[start:start + batch_size]
+                        fold_chunk(root, chunk, runner, log, cancelled, devices)
+                        for group in chunk:
+                            notify(group[0].reference)
             completed = sum("inference" in rows[path][idx] for path in references for idx, _ in indexed)
             print(f"Completed: {completed}/{len(references) * len(indexed)}\n"
                   f"End time: {datetime.now().astimezone().isoformat()}", file=log)

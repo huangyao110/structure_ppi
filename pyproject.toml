@@ -9,7 +9,7 @@ description = "Two-chain protein structure inference and interface scoring"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "biopython", "numpy", "pandas", "tqdm", "matplotlib", "seaborn",
+    "biopython", "numpy", "pandas", "tqdm", "matplotlib", "seaborn", "msgspec>=0.19",
     "localfold==0.1.4",
     "uv>=0.8", "gemmi>=0.7,<0.8",
 ]
@@ -47,6 +47,7 @@ include = [
     "/scripts/msa_client.py",
     "/scripts/trim_disorder.py",
     "/scripts/infer_cuda.py",
+    "/scripts/ef2_worker.py",
     "/scripts/prediction_io.py",
     "/scripts/bench.py",
     "/scripts/bench_pairs.py",

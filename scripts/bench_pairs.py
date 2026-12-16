@@ -1,5 +1,6 @@
 """Score only the ordered pairs listed in a labelled table, without using labels for inference."""
 
+import json
 import logging
 import math
 from pathlib import Path
@@ -43,6 +44,8 @@ ERRORS = (OSError, ValueError, TypeError, KeyError, RuntimeError)
 def add_arguments(parser):
     group = parser.add_argument_group("带标签的蛋白对表格")
     group.add_argument("--fasta", "--fasta-dir", type=Path, help="用 FASTA 文件或目录将前两列的蛋白 ID 映射到序列")
+    group.add_argument("--reuse-from", type=Path, metavar="DIR", action="append", default=[],
+                       help="只读复用其他 bench pairs 目录的匹配预测。可重复指定，按顺序查找，未命中时重新推理")
     cli.add_crop_options(group)
 
 
@@ -107,10 +110,44 @@ def write_reports(root, output, records, tasks, models):
     write_table(output, fields, ({**fields_in, **results[path]} for path, fields_in in records))
 
 
-def execute(root, output, records, pairs, jobs, models, args):
+def reuse_index(source, directory):
+    """Pair numbers are local to a plan. Look up candidates by ordered sequence digests."""
+    source = source.expanduser().resolve()
+    if source.suffix.lower() == ".tsv" and not source.is_dir():
+        if source.name == config.BENCH_RESULTS_FILENAME and (source.parent / "pair_plan.json").is_file():
+            source = source.parent
+        else:
+            source = source.with_suffix(".work").resolve()
+    destination = directory.resolve()
+    if destination.is_relative_to(source) or source.is_relative_to(destination):
+        raise ValueError("--reuse-from and output must be separate directories")
+    plan_path = managed_path(source, "pair_plan.json")
+    if not plan_path.is_file():
+        raise ValueError(f"--reuse-from requires a bench pairs result directory: {source}")
+    try:
+        plan = json.loads(plan_path.read_bytes())
+        if plan["schema"] != 1 or plan["settings"]["mode"] != "labelled":
+            raise ValueError("not a labelled pair plan")
+        pairs = zip(plan["queries"], plan["targets"], strict=True)
+        index = {}
+        for i, ((q, query), (t, target)) in enumerate(pairs, 1):
+            if (q, t) != Pair.chains or not all(isinstance(s, str) and len(s) == 64 for s in (query, target)):
+                raise ValueError("invalid pair identity")
+            index[query, target] = source / "pairs" / f"pair_{i:09d}"
+        return index
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid --reuse-from plan {plan_path}: {exc}") from exc
+
+
+def execute(root, output, records, pairs, jobs, models, args, sources):
     record_plan(root, [("query", q) for q, _ in pairs.values()], [("target", t) for _, t in pairs.values()],
                 dict(mode="labelled", msa=args.use_msa, trim=args.trim_disorder))
-    refs = {path: Pair(seqs, Path("pairs") / path, pair_identity(seqs)) for path, seqs in pairs.items()}
+    refs = {}
+    for path, seqs in pairs.items():
+        inputs = pair_identity(seqs)
+        key = inputs["query"], inputs["target"]
+        candidates = tuple(index[key] for index in sources if key in index)
+        refs[path] = Pair(seqs, Path("pairs") / path, inputs, reuse_dirs=candidates)
     tasks = {path: [dict(pair=path.name, model=job.model, seed=job.seed, checkpoint=config.checkpoint_name(job.model, args),
                          status="pending", stage="msa", log="",
                          pae_cutoff=args.pae_cutoff, dist_cutoff=args.dist_cutoff) for job in jobs] for path in refs}
@@ -188,8 +225,9 @@ def benchmark(args, parser):
     protected = {output.resolve(), *(directory.resolve() / name for name in ("bench_tasks.tsv", "bench_rows.tsv"))}
     if source in protected or output.is_symlink() or (args.fasta and args.fasta.expanduser().resolve() in protected):
         parser.error("Use a separate output TSV, distinct from the input")
+    sources = [reuse_index(path, directory) for path in args.reuse_from]
     with result_directory(directory) as root:
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", force=True,
                             handlers=[logging.FileHandler(managed_path(root, "bench.log"), encoding="utf-8"),
                                       logging.StreamHandler()])
-        return execute(root, output, records, pairs, jobs, models, args)
+        return execute(root, output, records, pairs, jobs, models, args, sources)

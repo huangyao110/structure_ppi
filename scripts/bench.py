@@ -319,8 +319,8 @@ def main(argv=None):
             parser.error("bench structure expects PDB/mmCIF files. Use bench pairs for a table.")
         if mode == "pairs" or (mode is None and table):
             return bench_pairs.benchmark(args, parser)
-        if args.fasta or args.trim_disorder:
-            parser.error("FASTA IDs and --crop require a labelled table")
+        if args.fasta or args.trim_disorder or getattr(args, "reuse_from", None):
+            parser.error("FASTA IDs, --crop and --reuse-from require a labelled table")
         args.no_msa = args.use_msa is False
         if args.no_msa and args.msa_server:
             parser.error("--no-msa conflicts with --msa-server")

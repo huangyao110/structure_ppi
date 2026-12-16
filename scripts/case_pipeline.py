@@ -7,6 +7,7 @@ import json
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Event
@@ -173,7 +174,7 @@ def run_cases(root, refs, rows, jobs, args, score_case, fail, *, prepare, predic
                 key["models"] = [[*item[:-1], subset_counts[model]] for model, item in zip(counts, plan, strict=True)
                                  if model in subset_counts]
                 history.measure(group, [json.dumps(key, sort_keys=True)], run,
-                                lambda _: all(r.get("inference") in ("native_batch", "individual") for r in entries),
+                                lambda _: all(r.get("inference") in ("native_batch", "individual", "resident") for r in entries),
                                 queue_seconds=time.monotonic() - ready_since[path])
             else:
                 run()
@@ -201,7 +202,7 @@ def run_cases(root, refs, rows, jobs, args, score_case, fail, *, prepare, predic
                           **({"devices": devices} if devices else {}))
         if history:
             def computed(_):
-                return all(r.get("inference") in ("native_batch", "individual") for p in paths for r in rows[p])
+                return all(r.get("inference") in ("native_batch", "individual", "resident") for p in paths for r in rows[p])
             delay = time.monotonic() - min(ready_since[path] for path in paths)
             history.measure(devices, [shapes[path] for path in paths], run, computed, queue_seconds=delay)
         else:
@@ -258,9 +259,13 @@ def run_cases(root, refs, rows, jobs, args, score_case, fail, *, prepare, predic
 
     with (
         InferenceProgress(sum(map(len, rows.values())), label) as progress,
+        ExitStack() as workers,
         ThreadPoolExecutor(args.score_workers) as scoring,
         ThreadPoolExecutor(1) as coordinator,
     ):
+        # ESMFold2 servers are created lazily, and closed before changing models.
+        for cache in caches.values():
+            workers.callback(cache.close_ef2)
         dispatcher = coordinator.submit(dispatch_ready)
         try:
             try:

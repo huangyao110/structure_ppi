@@ -34,7 +34,7 @@ else:
 PROJECT_DIR = Path(__file__).resolve().parents[1]
 CUDA_BINARIES = tuple(sorted({model.binary for model in config.MODELS.values() if model.binary}))
 ESMFOLD2_PYTHON = ".".join(map(str, config.ESMFOLD2_PYTHON_VERSION))
-CORE_PROBE = "import Bio, numpy, pandas, tqdm, matplotlib, seaborn"
+CORE_PROBE = "import Bio, numpy, pandas, tqdm, matplotlib, seaborn, msgspec"
 SIMPLEFOLD2_PROBE = (
     "import torch; from simplefold2 import cli; from simplefold2.confidence import scorer; "
     "from simplefold2.model import sampler, sf2; assert torch.cuda.is_available(), 'PyTorch CUDA unavailable'"

@@ -4,6 +4,12 @@ import json
 import math
 import shutil
 from pathlib import Path
+from typing import Annotated, Any
+
+try:
+    import msgspec
+except ImportError:  # Existing source checkouts can still use the standard decoder.
+    msgspec = None
 
 if __package__:
     from . import config
@@ -61,13 +67,14 @@ def weight_identity(model, weights, checkpoint=None, backend=None):
     return identities
 
 
-def structure_positions(path, sequences):
+def structure_positions(path, sequences, *, table=None):
     """Check coordinates and map the emitted protein C-alpha atoms to the requested chains."""
     from Bio.PDB.MMCIF2Dict import MMCIF2Dict
     from Bio.SeqUtils import seq1
 
     try:
-        table = MMCIF2Dict(str(path))
+        if table is None:
+            table = MMCIF2Dict(str(path))
         asym = "auth_asym_id" if "_atom_site.auth_asym_id" in table else "label_asym_id"
         fields = (asym, "label_atom_id", "label_comp_id", "label_seq_id", "Cartn_x", "Cartn_y", "Cartn_z")
         atoms = zip(*(table["_atom_site." + key] for key in fields), strict=True)
@@ -89,32 +96,62 @@ def structure_positions(path, sequences):
         raise ValueError(f"Invalid protein structure {path}: {exc}") from exc
 
 
-def validate_prediction(directory, sequences):
-    positions, atom_chains = structure_positions(directory / config.STRUCTURE_CIF, sequences)
-    n = len(positions)
+if msgspec is not None:
+    class _Confidence(msgspec.Struct):
+        # Check every PAE number while decoding. Skip unused fields, in
+        # particular the second N x N matrix (contact_probs) emitted by EF2.
+        pae: list[list[Annotated[float, msgspec.Meta(ge=0)]]]
+        token_chain_ids: Any
+        token_res_ids: Any
+        atom_chain_ids: Any = msgspec.UNSET
+        atom_plddts: Any = msgspec.UNSET
+        token_plddts: Any = msgspec.UNSET
 
-    def valid(value, high=math.inf):
-        return type(value) in (int, float) and math.isfinite(value) and 0 <= value <= high
+
+def _confidence_data(path, n):
+    raw = path.read_bytes()
+    if msgspec is not None:
+        try:
+            record = msgspec.json.decode(raw, type=_Confidence)
+        except msgspec.DecodeError:
+            # Preserve the existing field-specific errors and legacy JSON support.
+            pass
+        else:
+            if len(record.pae) != n or any(len(row) != n for row in record.pae):
+                raise ValueError("invalid PAE matrix")
+            return {k: v for k, v in msgspec.structs.asdict(record).items() if v is not msgspec.UNSET}
+
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("invalid confidence object")
+    pae = data["pae"]
+    if not isinstance(pae, list) or len(pae) != n or any(
+            not isinstance(r, list) or len(r) != n or not all(map(_valid, r)) for r in pae):
+        raise ValueError("invalid PAE matrix")
+    return data
+
+
+def _valid(value, high=math.inf):
+    return type(value) in (int, float) and math.isfinite(value) and 0 <= value <= high
+
+
+def validate_prediction(directory, sequences, *, table=None):
+    positions, atom_chains = structure_positions(directory / config.STRUCTURE_CIF, sequences, table=table)
+    n = len(positions)
 
     try:
         summary = json.loads((directory / config.CONFIDENCE_SUMMARY_FILENAME).read_text())
         metrics = [summary[k] for k in ("iptm", "ptm") if isinstance(summary, dict) and summary.get(k) is not None]
-        if not metrics or not all(valid(m, 1) for m in metrics):
+        if not metrics or not all(_valid(m, 1) for m in metrics):
             raise ValueError("missing or invalid confidence summary")
-        data = json.loads((directory / config.CONFIDENCE_FILENAME).read_text())
-        if not isinstance(data, dict):
-            raise ValueError("invalid confidence object")
-        pae = data["pae"]
-        if not isinstance(pae, list) or len(pae) != n or any(
-                not isinstance(r, list) or len(r) != n or not all(map(valid, r)) for r in pae):
-            raise ValueError("invalid PAE matrix")
+        data = _confidence_data(directory / config.CONFIDENCE_FILENAME, n)
         tokens = list(zip(data["token_chain_ids"], data["token_res_ids"], strict=True))
         if tokens != positions or data.get("atom_chain_ids", atom_chains) != atom_chains:
             raise ValueError("confidence order does not match structure")
         if "atom_plddts" not in data and "token_plddts" not in data:
             raise ValueError("missing pLDDT")
         for key, size in (("atom_plddts", len(atom_chains)), ("token_plddts", n)):
-            if key in data and (len(data[key]) != size or not all(valid(v, 100) for v in data[key])):
+            if key in data and (len(data[key]) != size or not all(_valid(v, 100) for v in data[key])):
                 raise ValueError(f"invalid {key}")
     except (KeyError, TypeError, IndexError, OverflowError) as exc:
         raise ValueError(f"Invalid confidence output in {directory}: {exc}") from exc
@@ -145,7 +182,8 @@ def read_pdb(path):
 
     try:
         return PDBParser(PERMISSIVE=False, QUIET=True).get_structure(config.STRUCTURE_STEM, path)
-    except PDBConstructionException as exc:
+    except (PDBConstructionException, IndexError) as exc:
+        # A truncated ATOM line can fail while Bio.PDB indexes fixed-width fields.
         raise ValueError(f"Invalid PDB: {exc}") from exc
 
 
@@ -157,6 +195,7 @@ def publish_prediction(result: Path, target: Path, prediction_info: dict, sequen
         path = result / filename
         if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
             raise RuntimeError(f"Inference backend did not write {filename}")
+    table = None
     if output_format == "pdb":
         from Bio.PDB import MMCIFIO
 
@@ -166,7 +205,10 @@ def publish_prediction(result: Path, target: Path, prediction_info: dict, sequen
         writer = MMCIFIO()
         writer.set_structure(structure)
         writer.save(str(result / config.STRUCTURE_CIF))
-    validate_prediction(result, sequences)
+        # MMCIFIO retains the exact formatted atom columns it just wrote. Native
+        # CIFs and previously published files still go through the file parser.
+        table = getattr(writer, "dic", None)
+    validate_prediction(result, sequences, table=table)
     # First use may have downloaded weights since planning.
     record = {**prediction_info, "artifacts": artifact_digests(result),
               "weights": weight_identity(prediction_info["model"], Path(prediction_info["weights_dir"]),

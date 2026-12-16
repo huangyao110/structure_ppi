@@ -23,7 +23,8 @@ MSA_WORKERS = 4
 MSA_TIMEOUT = 3600
 MSA_HASH_DEPTH = 2
 
-CORE_PACKAGES = ("biopython", "numpy", "pandas", "tqdm", "matplotlib", "seaborn", "uv>=0.8", "gemmi>=0.7,<0.8")
+CORE_PACKAGES = ("biopython", "numpy", "pandas", "tqdm", "matplotlib", "seaborn", "msgspec>=0.19",
+                 "uv>=0.8", "gemmi>=0.7,<0.8")
 RUNTIME_HOME = Path("~/.local/share")
 RUNTIME_DIRNAME = "structppi-tools"
 RUNTIME_FILENAME = "runtime.json"
