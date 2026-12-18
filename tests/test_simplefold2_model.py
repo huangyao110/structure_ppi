@@ -114,11 +114,12 @@ def test_batched_mixed_workflow_uses_one_shared_queue(tmp_path):
     assert all((root / r["structure"]).is_file() for r in rows)
 
 
-def test_af2_ranks_and_simplefold2_refines(tmp_path):
+@pytest.mark.parametrize("model,checkpoint", [("af2", "model_1_ptm"), ("af2m", "model_1_multimer_v3")])
+def test_af2_ranks_and_simplefold2_refines(tmp_path, model, checkpoint):
     make_inputs(tmp_path)
     make_runner(tmp_path / "cf-af2", FAKE_CUDA)
     apple_backend(tmp_path)
-    args = ["screen", "-q", "query.fa", "-t", "target.fa", "-o", "out", "--model", "af2", "--top-k", "1",
+    args = ["screen", "-q", "query.fa", "-t", "target.fa", "-o", "out", "--model", model, "--top-k", "1",
             "--cuda-dir", ".", "--refine-model", "sf2", "--refine-seed", "4", "5", "--no-msa",
             "--simplefold2-python", str(tmp_path / "apple")]
     root = tmp_path / "out"
@@ -126,7 +127,8 @@ def test_af2_ranks_and_simplefold2_refines(tmp_path):
         run = run_cli(tmp_path, *args)
         assert run.returncode == 0, run.stdout + run.stderr
         row, = read_table(root / "screen.tsv")
-        assert (row["model"], row["seed"], row["selected"], row["inference"]) == ("af2", "0", "1", inference)
+        assert (row["model"], row["checkpoint"]) == (model, checkpoint)
+        assert (row["seed"], row["selected"], row["inference"]) == ("0", "1", inference)
         tasks = read_table(root / "pair_tasks.tsv")
         assert [(r["model"], r["seed"]) for r in tasks] == [("simplefold2", "4"), ("simplefold2", "5")]
         assert all(r["status"] == "ok" and r["inference"] == inference for r in tasks)

@@ -242,9 +242,12 @@ def test_explicit_struct_is_identical_to_default_mode(tmp_path):
     assert run.returncode == 0, run.stderr
     root = tmp_path / "out"
     expected = (root / "bench.tsv").read_bytes()
-    assert "af2_iptm" in read_table(root / "bench.tsv")[0]
+    row = read_table(root / "bench.tsv")[0]
+    assert "af2m_iptm" in row and "af2_iptm" not in row
+    assert "Checkpoint: model_1_multimer_v3" in (root / "infer.log").read_text()
     explicit = run_cli(tmp_path, *args, "--mode", "struct")
     assert explicit.returncode == 0, explicit.stderr
     assert (root / "bench.tsv").read_bytes() == expected
     task, = read_table(root / "bench_tasks.tsv")
+    assert (task["model"], task["checkpoint"]) == ("af2m", "model_1_multimer_v3")
     assert task["inference"] == "reused" and "score" not in task

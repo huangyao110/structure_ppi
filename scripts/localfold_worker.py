@@ -61,7 +61,7 @@ class LocalFoldWorker:
         self.bundles = paths
 
     def prepare(self, directory, flags, log, fold):
-        """Only AF2 draws MSA rows using the prediction seed during featurisation."""
+        """Both cf-af2 checkpoints use the prediction seed during featurisation."""
         name = "input"
         if self.spec.binary == "cf-af2":
             name += f"-{fold.seed}"

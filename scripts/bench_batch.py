@@ -292,7 +292,7 @@ class PredictionBatch:
             logging.error("%s: %s", model, exc)
             print(f"Failed: {exc}", file=self.log)
             return
-        print(f"Backend: {runner}\nWeights: {template['weights_dir']}", file=self.log)
+        print(f"Checkpoint: {template['checkpoint']}\nBackend: {runner}\nWeights: {template['weights_dir']}", file=self.log)
         for _, job in indexed:
             params = {**template["parameters"], "seed": job.seed}
             print(f"Parameters: {json.dumps(params)}", file=self.log)

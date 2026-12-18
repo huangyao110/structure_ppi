@@ -24,7 +24,7 @@ if not name.endswith("-featurise"):
 else:
     flags = dict(arg.split("=", 1) for arg in sys.argv[2:] if "=" in arg)
     if name == "af2-featurise":
-        assert Path(flags["--bundle"]).name == "model_1_multimer_v3"
+        assert Path(flags["--bundle"]).name in ("model_1_ptm", "model_1_multimer_v3")
         assert [flags["--recycles"], flags["--max-msa"], flags["--max-extra"]] == ["3", "512", "1024"]
         if flags["--seed"] == "99":
             sys.exit(5)
@@ -71,6 +71,7 @@ while time.monotonic() < deadline:
     assert options.pop("--recycles") == ("9" if key == "protenix2" else "3")
     out = Path(options.pop("--out"))
     if binary.name == "cf-af2":
+        assert features["--bundle"] == startup["--bundle"]
         assert not options
         seeds = [features["--seed"]]
     else:
@@ -166,7 +167,7 @@ def test_protenix_keeps_one_server_and_ranks_each_seed(tmp_path, alias, checkpoi
 def test_infer_switches_checkpoints_and_groups_only_seeds(tmp_path, wheel):
     install(tmp_path, wheel)
     make_inputs(tmp_path)
-    models = ["af2", "boltz-2", "mol-1", "opendde-v2"]
+    models = ["af2", "af2m", "boltz-2", "mol-1", "opendde-v2"]
     args = ("infer", "-q", "query.fa", "-t", "target.fa", "--no-msa", "--output", "out",
             "--cuda-dir", ".", "--weights-dir", "weights", "--model", *models,
             "--seed", "7", "9", "13", "--seed-batch-size", "2")
@@ -179,7 +180,7 @@ def test_infer_switches_checkpoints_and_groups_only_seeds(tmp_path, wheel):
         subset = [row for row in calls if row[1] == config.MODELS[model].checkpoint]
         assert len({row[2] for row in subset}) == 1
         assert [row[3] for row in subset if row[0] == "request"] == (
-            [["7"], ["9"], ["13"]] if model == "af2" else [["7", "9"], ["13"]])
+            [["7"], ["9"], ["13"]] if model in ("af2", "af2m") else [["7", "9"], ["13"]])
         for seed in (7, 9, 13):
             directory = tmp_path / "out" / f"{model}_seed-{seed}"
             summary = json.loads((directory / config.CONFIDENCE_SUMMARY_FILENAME).read_text())

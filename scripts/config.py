@@ -85,7 +85,7 @@ def hub_environment(root):
     return env
 
 
-DOCTOR_DEFAULT_MODEL = "af2"
+DOCTOR_DEFAULT_MODEL = "af2m"
 DOCTOR_RESULTS_DIR = "doctor-results"
 DOCTOR_SAMPLE_CHAINS = {"query": "AEKLAEELAKKLAE", "target": "GSVTQANLSTGQVA"}
 
@@ -197,6 +197,33 @@ def checkpoint_name(model, args):
     return spec.checkpoint
 
 
+def validate_model_checkpoint(model, checkpoint):
+    """A fixed native model identifier must describe the weights used in its report."""
+    spec = MODELS.get(model)
+    if spec and spec.binary and not spec.python_model and checkpoint != spec.checkpoint:
+        raise ValueError(f"Recorded checkpoint {checkpoint} for {model}, expected {spec.checkpoint}")
+
+
+def _af2(*, multimer: bool) -> Model:
+    """The two checkpoints share a binary, but have distinct LocalFold bundles."""
+    if multimer:
+        family, folder = "multimer", "model-multimer"
+        name, release = "AlphaFold-Multimer", "v3 model 1 INT5"
+        revision, checkpoint = "b61b5a3ed56470025daeac7986f884bb5451d2fd", "model_1_multimer_v3"
+    else:
+        family, folder = "monomer", "model"
+        name, release = "AlphaFold2 Monomer", "pTM model 1 INT5"
+        revision, checkpoint = "8a8aa55554b71e8e867a197e84f382cad3f444ad", "model_1_ptm"
+    files = [f"{folder}/weights-{index:02d}.int5.bin" for index in range(8)]
+    if not multimer:
+        files.append(f"{folder}/weights-08.f32.bin")
+    return Model(
+        name, release, f"https://huggingface.co/sokrypton/localfold/tree/{revision}/af2-{family}-int5",
+        "cf-af2", checkpoint, "pdb", (*files, f"{folder}/manifest.json"),
+        {"seed": 0, "recycles": 3, "max-msa": 512, "max-extra": 1024}, provider="Google DeepMind",
+    )
+
+
 def _esmfold2(*, revised=False, fast=False):
     """LocalFold publishes the 2.1 trunks as int8 and shares ESM-C 6B across all four."""
     revision = ("a6d5b4833d57d5707dd1c22653e9de9e5da186be" if revised else
@@ -245,13 +272,8 @@ MODELS = {
         "cf-af3", "mol1", "cif", ("af3am-mol1/mol1.int8.bin.zst",),
         {**AF3_INFERENCE_DEFAULTS}, score_fields=RANKING_FIELDS, provider="Molence Bio",
     ),
-    "af2": Model(
-        "AlphaFold-Multimer", "v3 (model 1)",
-        "https://huggingface.co/sokrypton/localfold/tree/b61b5a3ed56470025daeac7986f884bb5451d2fd/af2-multimer-int5",
-        "cf-af2", "model_1_multimer_v3", "pdb",
-        tuple(f"model-multimer/weights-{index:02d}.int5.bin" for index in range(8)) + ("model-multimer/manifest.json",),
-        {"seed": 0, "recycles": 3, "max-msa": 512, "max-extra": 1024}, provider="Google DeepMind",
-    ),
+    "af2": _af2(multimer=False),
+    "af2m": _af2(multimer=True),
     "esmfold2": _esmfold2(),
     "esmfold2.1": _esmfold2(revised=True),
     "esmfold2-fast": _esmfold2(fast=True),
@@ -287,7 +309,7 @@ def selected_models(models):
 
 # Paths relative to --result-dir and filenames shared by writers and readers
 RESULT_DIRS = {"msa": "msa", "trim": "trim", "infer": "infer", "score": "score"}
-BENCH_DEFAULT_MODEL = "af2"
+BENCH_DEFAULT_MODEL = "af2m"
 BENCH_BATCH_SIZE = 16
 SEED_BATCH_SIZE = 8
 SCORE_WORKERS = 4

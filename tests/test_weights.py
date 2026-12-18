@@ -25,13 +25,13 @@ def fake_backend(home, monkeypatch, *, fail=False):
     binary = home / "bin"
     binary.mkdir()
     fetch = binary / "cf-fetch"
+    bundles = {spec.checkpoint: spec.weight_files for spec in config.MODELS.values() if spec.binary == "cf-af2"}
     fetch.write_text(f"""#!{sys.executable}
 import sys
 from pathlib import Path
 assert sys.argv[1].startswith('--weights-dir=')
-assert sys.argv[2] == 'model_1_multimer_v3'
 root = Path(sys.argv[1].split('=',1)[1])
-for name in {config.MODELS['af2'].weight_files!r}:
+for name in {bundles!r}[sys.argv[2]]:
     path = root / name
     path.parent.mkdir(exist_ok=True)
     if not path.exists():
@@ -51,12 +51,15 @@ def test_default_paths_cli_and_saved_override(home, monkeypatch):
     custom = home / "custom weights"
     legacy = home / ".cache/localfold/model-multimer"
     legacy.mkdir(parents=True)
-    for name in config.MODELS["af2"].weight_files:
+    for name in config.MODELS["af2m"].weight_files:
         (legacy / Path(name).name).write_bytes(b"old")
-    assert models.main(["install", "--model", "af2", "--weights-dir", str(custom)]) == 0
+    assert models.main(["install", "--model", "af2", "af2m", "--weights-dir", str(custom)]) == 0
     assert config.weights_dir() == custom
     assert config.sf2_cache(SimpleNamespace()) == custom
     assert (custom / "model-multimer/weights-00.int5.bin").read_bytes() == b"old"
+    assert (custom / "model/weights-00.int5.bin").read_bytes() == b"installed"
+    assert (custom / "model/weights-08.f32.bin").read_bytes() == b"installed"
+    assert set(config.MODELS["af2"].weight_files).isdisjoint(config.MODELS["af2m"].weight_files)
     args = SimpleNamespace(weights_dir=None, cuda_dir=binary)
     assert infer_cuda.resolve_backend("af2", args, {}).weights == custom
     monkeypatch.setenv(config.WEIGHTS_ENV, str(home / "environment"))

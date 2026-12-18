@@ -177,6 +177,9 @@ def score_sample(path, pae_cutoff, dist_cutoff, details_dir, scorer_digest):
             manifest = path / config.PREDICTION_FILENAME
             if files["json"].name == config.CONFIDENCE_SUMMARY_FILENAME and manifest.is_file():
                 prediction = read_json(manifest)
+                if not isinstance(prediction, dict):
+                    raise ValueError(f"Invalid prediction record: {manifest}")
+                config.validate_model_checkpoint(prediction.get("model"), prediction.get("checkpoint"))
                 if "artifacts" in prediction:
                     digests = artifact_digests(path)
                     if digests != prediction["artifacts"]:

@@ -331,6 +331,9 @@ def reuse_prediction(target: Path, prediction_info: dict, resume: bool, sequence
         if not isinstance(previous, dict) or "parameters" not in previous:
             raise FileExistsError(f"Legacy prediction has no recorded parameters: {target}. "
                                   "Use --seed N for a separate prediction or choose a new --result-dir.")
+        if previous.get("checkpoint") != prediction_info.get("checkpoint"):
+            raise FileExistsError(f"{target} contains {previous.get('checkpoint')}, "
+                                  f"requested {prediction_info.get('checkpoint')}. Use a new --result-dir.")
         expected = previous.pop("artifacts", None)
         weights = previous.pop("weights", None)
         requested = recorded_execution(prediction_info, previous).copy()

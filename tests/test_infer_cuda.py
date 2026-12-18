@@ -136,7 +136,7 @@ with (cache / "runs").open("a") as handle:
     assert environment.main([*args, "--live-msa"]) == 0
     assert msa_server.submitted == ["G"]
     assert (weights / "runs").read_text().splitlines() == ["fold", "fold"]
-    assert len(list(results.glob("*/infer/af2/fold.cif"))) == 2
+    assert len(list(results.glob("*/infer/af2m/fold.cif"))) == 2
     assert len(list(results.glob("*/score/scores.csv"))) == 2
 
     make_runner(runner, 'import sys\nsys.exit(0 if "--help" in sys.argv else 9)\n')
@@ -172,7 +172,8 @@ def test_cuda_models_share_an_ipsae_compatible_output(tmp_path):
         "protenix-mini": ("cf-af3", "protenix_mini"),
         "opendde-v2": ("cf-af3", "opendde_v2"),
         "mol-1": ("cf-af3", "mol1"),
-        "af2": ("cf-af2", "model_1_multimer_v3"),
+        "af2": ("cf-af2", "model_1_ptm"),
+        "af2m": ("cf-af2", "model_1_multimer_v3"),
         "esmfold2": ("cf-ef2", "ef2"),
         "esmfold2.1": ("cf-ef2", "ef2.1"),
         "esmfold2-fast": ("cf-ef2", "ef2-fast"),

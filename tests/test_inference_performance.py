@@ -96,8 +96,9 @@ def test_all_models_native_calls_and_cached_seed_subsets(tmp_path):
     run = run_cli(tmp_path, *args, "--seed", "11", "22", "33")
     assert not run.returncode, run.stdout + run.stderr
     records = calls(tmp_path)
-    assert len(records) == 16
+    assert len(records) == 19
     for seed in ("11", "22", "33"):
+        assert records.count(["cf-af2", [seed]]) == 2
         # Protenix ranks five samples per seed. Keep each winner separate.
         assert records.count(["cf-af3", [seed]]) == 2
     assert records.count(["cf-af3", ["11,22,33"]]) == 3

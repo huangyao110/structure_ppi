@@ -10,11 +10,12 @@ from statistics import median
 if __package__:
     from .pair_inputs import chain_index, fasta_lookup, screen_pair_name, table_rows
     from .utils import read_json, sha256_str, write_json
-    from . import cli_options as cli
+    from . import cli_options as cli, config
 else:
     from pair_inputs import chain_index, fasta_lookup, screen_pair_name, table_rows
     from utils import read_json, sha256_str, write_json
     import cli_options as cli
+    import config
 
 
 def read_table(path):
@@ -79,7 +80,8 @@ def prediction_results(root, expected):
             raise ValueError(f"Incomplete, duplicate or invalid {model} result for {name}")
         scores[model][name].append(float(row["ipsae"]))
         jobs[name].add(key)
-        metadata = read_json(root / Path(row["structure"]).parent / "prediction.json")
+        metadata = read_json(root / Path(row["structure"]).parent / config.PREDICTION_FILENAME)
+        config.validate_model_checkpoint(model, metadata["checkpoint"])
         provenance[name, key] = {field: metadata[field] for field in (
             "inputs", "parameters", "alignments", "checkpoint", "binary", "binary_mtime_ns", "weights")}
         if "backend" in metadata:
@@ -96,6 +98,7 @@ def evaluate(root, *, labels=None, baseline=None, k=None, fasta=None):
     metrics = read_json(root / "screen_metrics.json")
     if not metrics["screen_complete"]:
         raise ValueError("Cannot evaluate an incomplete ranking")
+    config.validate_model_checkpoint(metrics.get("model"), metrics.get("checkpoint"))
     ranked = [r for r in read_table(root / "screen.tsv") if r["canonical_pair"] == r["pair"]]
     names = [row["pair"] for row in ranked]
     candidates = set(names)

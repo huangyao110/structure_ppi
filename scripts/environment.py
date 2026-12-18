@@ -948,7 +948,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = cli.command_parser(command, description)
     parser.add_argument("--env-dir", type=Path, metavar="DIR", help="指定受管环境目录")
     parser.add_argument("--cuda-dir", help=argparse.SUPPRESS)
-    model_default = "预装模型" if action == "create" else "已配置的模型，未配置时使用 af2"
+    model_default = "预装模型" if action == "create" else f"已配置的模型，未配置时使用 {config.DOCTOR_DEFAULT_MODEL}"
     cli.add_models(parser, default=model_default)
     parser.add_argument("--simplefold2-python", help=argparse.SUPPRESS)
     parser.add_argument("--backend", choices=("cuda", "python"), help=argparse.SUPPRESS)

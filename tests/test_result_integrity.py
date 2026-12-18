@@ -73,6 +73,36 @@ def test_corruption_retry_and_historical_score_isolation(tmp_path):
     assert read_table(root / "tasks.tsv")[0]["inference"] == "computed"
 
 
+def test_mislabelled_multimer_is_neither_reused_nor_scored_as_monomer(tmp_path):
+    args = (*pair_args(tmp_path), "--model", "af2m")
+    make_runner(tmp_path / "cf-af2", FAKE_CUDA)
+    assert run_cli(tmp_path, *args).returncode == 0
+    root = tmp_path / "out/infer"
+    (root / "af2m").rename(root / "af2")
+    manifest = root / "af2/prediction.json"
+    record = json.loads(manifest.read_text())
+    assert record["checkpoint"] == "model_1_multimer_v3"
+    record["model"] = "af2"
+    manifest.write_text(json.dumps(record))
+    for command in ((*args[:-1], "af2"), ("score", "-i", str(root), "-o", "rescored.csv")):
+        result = run_cli(tmp_path, *command)
+        assert result.returncode == 1
+        assert "model_1_multimer_v3" in result.stdout + result.stderr
+        assert "model_1_ptm" in result.stdout + result.stderr
+        assert json.loads(manifest.read_text()) == record
+
+
+def test_screen_rejects_mislabelled_multimer_before_evaluation(tmp_path):
+    from scripts.screen_evaluation import evaluate
+
+    (tmp_path / "pair_plan.json").write_text("{}")
+    (tmp_path / "screen_metrics.json").write_text(json.dumps({
+        "screen_complete": True, "model": "af2", "checkpoint": "model_1_multimer_v3",
+    }))
+    with pytest.raises(ValueError, match="model_1_multimer_v3.*model_1_ptm"):
+        evaluate(tmp_path)
+
+
 def test_upgrade_legacy_cache_and_detect_stale_weights_and_reports(tmp_path):
     from scripts import config
 
