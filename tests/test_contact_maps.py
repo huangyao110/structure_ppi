@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from scripts import config, environment, prediction_io, screen
-from test_infer_cuda import make_runner, read_table, run_cli
+from test_infer_cuda import make_runner, read_table, run_cli, setup_disopred
 
 
 # The wheel dispatches the featuriser by argv[0]. No real weights or CUDA are needed.
@@ -284,6 +284,33 @@ def test_bench_concat_scores_each_map_and_keeps_input_order(tmp_path, contact_ba
                       "-o", "scores.tsv", *contact_backend)
     assert changed.returncode == 1 and "settings changed" in changed.stderr
     assert read_table(tmp_path / "scores.tsv") == summary
+
+
+def test_bench_concat_crop_uses_one_calculation_per_chain(tmp_path, contact_backend, monkeypatch):
+    tools = setup_disopred(tmp_path, monkeypatch)
+    program = tools / "bin/diso_neighb"
+    program.write_text(program.read_text() + f"""
+with open({str(tmp_path / "crop_calls")!r}, 'a') as handle:
+    print('called', file=handle)
+""")
+    a, b, c = (letter * 7 + "G" + letter * 7 for letter in "ACD")
+    for chain in (a, b, c):
+        source = tmp_path / "cache" / chain[0] / "0.a3m"
+        source.parent.mkdir(parents=True)
+        source.write_text(f">query\n{chain}\n>hit\n{chain.replace('G', chain[0])}\n")
+    (tmp_path / "pairs.tsv").write_text(f"{a} {b} 1\n{c} {a} 0\n{b} {a} 1\n")
+    make_runner(tmp_path / "cf-fetch", FETCH.replace(
+        'assert all(Path(p).is_file() for p in flags["--a3m"].split(","))',
+        'assert all(Path(p).read_text().splitlines()[1] == "G" for p in flags["--a3m"].split(","))'))
+    args = ("bench", "pairs", "--mode", "concat", "--model", "ptxm", "-i", "pairs.tsv", "-o", "out",
+            "--crop", "--msa", "--msa-dir", "cache", "--msa-offline", "--msa-cpu", "2", *contact_backend)
+    for _ in range(2):
+        run = run_cli(tmp_path, *args)
+        assert run.returncode == 0, run.stderr + run.stdout
+        assert (tmp_path / "crop_calls").read_text().splitlines() == ["called"] * 3
+        assert [call[2] for call in calls(tmp_path)] == ["G:G"] * 3
+        assert [row["protein1"] for row in read_table(tmp_path / "out/bench.tsv")] == [a, c, b]
+    assert {row["inference"] for row in read_table(tmp_path / "out/bench_tasks.tsv")} == {"reused"}
 
 
 def test_bench_concat_median_of_seed_maxima_and_invalid_map(tmp_path, contact_backend):

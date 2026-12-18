@@ -3,6 +3,7 @@
 import json
 import logging
 import math
+from functools import partial
 from pathlib import Path
 from statistics import median
 
@@ -11,7 +12,7 @@ if __package__:
     from .bench_batch import benchmark_directory, run_predictions
     from .calc_ipsae import SCORE_COLUMNS, ipsae_path, score_sample
     from .case_pipeline import prepare_msa, run_cases
-    from .pair_batch import Pair, crop_pair, export_pair, record_plan
+    from .pair_batch import Pair, crop_pairs, record_plan
     from .run_report import write_table
     from .pair_inputs import COLUMNS, chain_index, screen_pair_name, sequence_pairs
     from .utils import file_sha256
@@ -24,7 +25,7 @@ else:
     from bench_batch import benchmark_directory, run_predictions
     from calc_ipsae import SCORE_COLUMNS, ipsae_path, score_sample
     from case_pipeline import prepare_msa, run_cases
-    from pair_batch import Pair, crop_pair, export_pair, record_plan
+    from pair_batch import Pair, crop_pairs, record_plan
     from run_report import write_table
     from pair_inputs import COLUMNS, chain_index, screen_pair_name, sequence_pairs
     from utils import file_sha256
@@ -46,7 +47,7 @@ def add_arguments(parser):
     group.add_argument("--fasta", "--fasta-dir", type=Path, help="用 FASTA 文件或目录将前两列的蛋白 ID 映射到序列")
     group.add_argument("--reuse-from", type=Path, metavar="DIR", action="append", default=[],
                        help="复用其他 bench pairs 的匹配预测。concat 也可复用 screen --contacts。可重复指定")
-    cli.add_crop_options(group)
+    cli.add_crop_options(group, batch=True)
 
 
 def read_pairs(path, fasta=None):
@@ -197,15 +198,7 @@ def execute(root, output, records, pairs, jobs, models, args, sources):
     scorer_digest = None if args.contacts else file_sha256(ipsae_path)
     prepare = prepare_msa if not args.no_msa or args.trim_disorder else None
 
-    def crop(path, alignments):
-        ref = refs[path]
-        try:
-            export_pair(root, ref.case_dir, zip(Pair.chains, ref.sequences))
-            crop_pair(root, ref)
-        except ERRORS as exc:
-            fail(tasks[path], "trim", exc)
-            return False
-        return True
+    crop = partial(crop_pairs, root, refs, tasks, fail, args.msa_cpu, export=True) if args.trim_disorder else None
 
     def score(path, cancelled):
         for row in tasks[path]:
@@ -219,7 +212,7 @@ def execute(root, output, records, pairs, jobs, models, args, sources):
     interrupted = False
     try:
         run_cases(root, refs, tasks, jobs, args, score, fail, prepare=prepare,
-                  predict_cases=run_predictions, transform=crop if args.trim_disorder else None)
+                  predict_cases=run_predictions, transform=crop)
     except (KeyboardInterrupt, *ERRORS) as exc:
         interrupted = isinstance(exc, KeyboardInterrupt)
         logging.error("%s", str(exc) or "Interrupted")

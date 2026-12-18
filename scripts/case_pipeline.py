@@ -7,7 +7,7 @@ import math
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from queue import Empty, Queue
@@ -71,10 +71,10 @@ def prepare_msa(root, refs, args, on_ready):
     return reason
 
 
-def prepare_cases(root, refs, rows, args, fail, prepare, transform, alignments, on_ready):
-    """Publish each case once, after all required alignments and any trimming."""
+def prepare_cases(root, refs, rows, args, fail, prepare, alignments, publish):
+    """Report new individual inputs as well as cases whose inputs are all present."""
     if prepare is None:
-        on_ready(list(refs))
+        publish(list(refs), [])
         return
     missing = {path: set(ref.sequences) for path, ref in refs.items()}
     waiting = defaultdict(list)
@@ -83,20 +83,20 @@ def prepare_cases(root, refs, rows, args, fail, prepare, transform, alignments, 
             waiting[seq].append(path)
 
     def accept(paths):
-        ready = []
+        ready, arrived = [], []
         for filename in paths:
             path = Path(filename)
             seq = (a3m_query(path) or "").upper()
             if seq not in waiting:
                 continue
             alignments[seq] = path
+            arrived.append(seq)
             for ref_path in waiting.pop(seq):
                 missing[ref_path].remove(seq)
                 if not missing[ref_path]:
-                    if transform is None or transform(ref_path, alignments):
-                        ready.append(ref_path)
-        if ready:
-            on_ready(ready)
+                    ready.append(ref_path)
+        if arrived:
+            publish(ready, arrived)
 
     reason = prepare(root, refs, args, accept)
     if waiting:
@@ -217,7 +217,7 @@ def run_cases(root, refs, rows, jobs, args, score_case, fail, *, prepare, predic
         counts = Counter(job.model for job in jobs)
         plan = [profile_signature(model, args, runners, count) for model, count in counts.items()]
 
-    def enqueue(ready):
+    def enqueue(ready, _arrived=None):
         if ready:
             if history:
                 for path in ready:
@@ -308,7 +308,10 @@ def run_cases(root, refs, rows, jobs, args, score_case, fail, *, prepare, predic
         dispatcher = coordinator.submit(schedule.dispatch, queue, cancelled, caches, predict)
         try:
             try:
-                prepare_cases(root, refs, rows, args, fail, prepare, transform, alignments, enqueue)
+                # Drain asynchronous preparation before sending the final queue event.
+                stage = transform(alignments, enqueue, cancelled) if transform else nullcontext(enqueue)
+                with stage as publish:
+                    prepare_cases(root, refs, rows, args, fail, prepare, alignments, publish)
             finally:
                 queue.put(("end", None))
             dispatcher.result()

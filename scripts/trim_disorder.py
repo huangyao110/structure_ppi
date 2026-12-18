@@ -7,15 +7,21 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from string import ascii_lowercase
 from tempfile import TemporaryDirectory
+from threading import Lock
 
 if __package__:
     from . import cli_options as cli, config, crop_tools, environment
     from .infer_cuda import find_alignments, read_chain
-    from .utils import fasta_entries, file_sha256
+    from .utils import fasta_entries, file_sha256, sha256_str
     from .workflow import add_output_arguments, pair_identity, register_pair, run_individual_stage
 else:
     import cli_options as cli
@@ -23,7 +29,7 @@ else:
     import crop_tools
     import environment
     from infer_cuda import find_alignments, read_chain
-    from utils import fasta_entries, file_sha256
+    from utils import fasta_entries, file_sha256, sha256_str
     from workflow import add_output_arguments, pair_identity, register_pair, run_individual_stage
 
 
@@ -73,31 +79,30 @@ def prepare_checkpoint(path: Path, sequence: str) -> None:
 
 
 def predict(sequence: str, alignment: Path, directory: Path, tools: crop_tools.CropTools) -> int:
-    with TemporaryDirectory(dir=directory) as tmp:
+    with TemporaryDirectory(dir=directory) as tmp, (directory / "tools.log").open("w") as log:
         work = Path(tmp)
+        run = partial(subprocess.run, cwd=work, check=True, stderr=log)
         count = write_profile_alignment(alignment, sequence, work / "aligned.fa")
         (work / "master.fa").write_text(f">master\n{sequence}\n", encoding="ascii")
-        subprocess.run([tools.psiblast, "-in_msa", "aligned.fa", "-subject", "master.fa", "-num_iterations", "1",
-                        "-out_pssm", "profile.chk", "-out", "search.txt"], cwd=work, check=True,
-                       env={**os.environ, "BLAST_USAGE_REPORT": "false"})
+        run([tools.psiblast, "-in_msa", "aligned.fa", "-subject", "master.fa", "-num_iterations", "1",
+             "-out_pssm", "profile.chk", "-out", "search.txt"], env={**os.environ, "BLAST_USAGE_REPORT": "false"})
         prepare_checkpoint(work / "profile.chk", sequence)
         data = tools.home / "data"
         bins = tools.home / "bin"
         env = {**os.environ, "DSO_LIB_PATH": str(tools.library) + os.sep}
         with (work / "profile.mtx").open("w") as mtx:
-            subprocess.run([bins / "chkparse", "profile.chk"], cwd=work, stdout=mtx, check=True)
+            run([bins / "chkparse", "profile.chk"], stdout=mtx)
         with (work / "profile.mtx").open() as mtx:
             if mtx.readline().strip() != str(len(sequence)) or mtx.readline().strip() != sequence:
                 raise ValueError("chkparse produced a matrix with an unexpected length or sequence")
-        subprocess.run([bins / "disopred2", "chain", "profile.mtx", str(data) + os.sep, str(config.DISOPRED_FPR)],
-                       cwd=work, check=True)
+        run([bins / "disopred2", "chain", "profile.mtx", str(data) + os.sep, str(config.DISOPRED_FPR)], stdout=log)
         for filename, command in (
             (work / "nn", [bins / "diso_neu_net", data / "weights.dat.nmr_nonpdb", "profile.mtx"]),
             (work / "neighbours", [bins / "diso_neighb", "profile.mtx", data / "dso.lst"]),
             (directory / "disorder.diso", [bins / "combine", data / "weights_comb.dat", "chain.diso", "nn", "neighbours"]),
         ):
             with filename.open("w") as out:
-                subprocess.run(command, cwd=work, stdout=out, env=env, check=True)
+                run(command, stdout=out, env=env)
     return count
 
 
@@ -124,74 +129,207 @@ def crop_alignment(source: Path, dest: Path, sequence: str, start: int, end: int
         for header, row, aligned in alignment_rows(source, sequence):
             if not aligned[start - 1:end].strip("-"):
                 continue
-            columns = [m.start() for m in re.finditer(r"[A-Z-]", row)]
-            left = 0 if start == 1 else columns[start - 1]
-            right = len(row) if end == len(sequence) else columns[end - 1] + 1
+            if len(row) == len(aligned):
+                left, right = start - 1, end
+            elif start == 1 and end == len(sequence):
+                left, right = 0, len(row)
+            else:
+                columns = [m.start() for m in re.finditer(r"[A-Z-]", row)]
+                left = 0 if start == 1 else columns[start - 1]
+                right = len(row) if end == len(sequence) else columns[end - 1] + 1
             out.write(f">{header}\n{row[left:right]}\n")
 
 
-def trim_pair(chains: tuple[str, str], alignments: list[Path], output: Path) -> None:
-    # Fail before fetching tools when the input cannot produce a profile.
-    for role, chain, source in zip(ROLES, chains, alignments):
-        # DISOPRED2 uses two seven-position terminal windows. The combiner reads four-digit positions.
-        if not 14 <= len(chain) <= 9999:
-            raise ValueError(f"{role}: DISOPRED3 requires 14–9999 input residues in this adapter, got {len(chain)}")
-        if not any(row != chain and row.strip("-") for _, _, row in alignment_rows(source, chain)):
-            raise ValueError(f"{role}: {source} needs a homologous row distinct from the query to build a profile")
-    tools = crop_tools.resolve(environment.environment_dir(), prepare=True)
-    fingerprint = tools.validate()
-    source_digests = {role: file_sha256(path) for role, path in zip(ROLES, alignments)}
-    request = {
-        "method": "DISOPRED3-from-A3M", "policy": "continuous-termini-v1", "disopred2_fpr": config.DISOPRED_FPR,
-        "max_profile_rows": config.DISOPRED_PROFILE_ROWS,
-        "inputs": pair_identity(chains), "source_a3m": source_digests,
+def tool_signature(tools):
+    return {
         "installation": str(tools.home), "library": str(tools.library),
-        "library_fingerprint": fingerprint,
+        "library_fingerprint": tools.validate(),
         "programs": {str(path): path.stat().st_mtime_ns for path in tools.programs},
         "data": {name: file_sha256(tools.home / "data" / name) for name in crop_tools.DATA_FILES},
     }
+
+
+def check_source(role, chain, source):
+    # DISOPRED2 uses two seven-position terminal windows. The combiner reads four-digit positions.
+    if not 14 <= len(chain) <= 9999:
+        raise ValueError(f"{role}: DISOPRED3 requires 14–9999 input residues in this adapter, got {len(chain)}")
+    if not any(row != chain and row.strip("-") for _, _, row in alignment_rows(source, chain)):
+        raise ValueError(f"{role}: {source} needs a homologous row distinct from the query to build a profile")
+
+
+@dataclass(frozen=True)
+class ChainCrop:
+    directory: Path
+    start: int
+    end: int
+    rows: int
+    digests: dict[str, str]
+    elapsed: float | None = None
+
+    def write(self, directory, role, chain):
+        directory.mkdir()
+        for name in ("disorder.diso", config.A3M_FILENAME):
+            shutil.copyfile(self.directory / name, directory / name)
+            if file_sha256(directory / name) != self.digests[name]:
+                raise ValueError(f"Changed trim output: {self.directory / name}")
+        # FASTA headers are role-specific, including for identical chains in both positions.
+        fasta = directory / "trimmed.fa"
+        fasta.write_text(f">{role}\n{chain[self.start - 1:self.end]}\n", encoding="ascii")
+        files = {name: file_sha256(fasta) if name == fasta.name else self.digests[name] for name in ARTIFACTS}
+        return {"start": self.start, "end": self.end, "original_length": len(chain),
+                "profile_rows": self.rows, "files": files}
+
+
+def crop_chain(chain, alignment, digest, directory, tools):
+    started = time.monotonic()
+    directory.mkdir()
+    try:
+        rows = predict(chain, alignment, directory, tools)
+    except subprocess.CalledProcessError as exc:
+        log = directory / "tools.log"
+        detail = log.read_text(errors="replace").strip() if log.exists() else ""
+        raise ValueError(f"{exc} {detail}".strip()) from exc
+    start, end = retained_range(directory / "disorder.diso", chain)
+    crop_alignment(alignment, directory / config.A3M_FILENAME, chain, start, end)
+    if file_sha256(alignment) != digest:
+        raise ValueError(f"MSA changed during trimming: {alignment}. Retry the stage.")
+    digests = {name: file_sha256(directory / name) for name in ("disorder.diso", config.A3M_FILENAME)}
+    return ChainCrop(directory, start, end, rows, digests, time.monotonic() - started)
+
+
+def verified_crops(output, chains, request):
+    """Validate the entire pair before offering either chain to another case."""
+    manifest = json.loads((output / config.TRIM_MANIFEST).read_text())
+    if manifest.get("request") != request:
+        raise ValueError(f"Trim inputs or installation changed in {output}. Use a new result directory.")
+    crops = []
+    for role, chain in zip(ROLES, chains, strict=True):
+        directory = output / role
+        region = manifest["chains"][role]
+        for name in ARTIFACTS:
+            if file_sha256(directory / name) != region["files"][name]:
+                raise ValueError(f"Changed trim output: {directory / name}")
+        start, end = retained_range(directory / "disorder.diso", chain)
+        if (region["start"], region["end"], region["original_length"]) != (start, end, len(chain)):
+            raise ValueError(f"Changed original residue range for {role} in {output / config.TRIM_MANIFEST}")
+        crops.append(ChainCrop(directory, start, end, region["profile_rows"], region["files"]))
+    return crops
+
+
+class TrimSession:
+    """Share one tool snapshot and one in-flight calculation per input within a run."""
+
+    def __init__(self, directory, workers):
+        self.directory = directory
+        self.workers = workers
+        self.lock = Lock()
+        self.signature = None
+        self.chains = {}
+        self.sources = {}
+        self.computed = 0
+
+    def source_digest(self, role, chain, source):
+        # The per-run index only saves repeated reads. Recheck file changes and
+        # keep the actual content hash as the cache identity and manifest value.
+        stat = source.stat()
+        stamp = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        with self.lock:
+            cached = self.sources.get((chain, source))
+        if cached and cached[0] == stamp:
+            return cached[1]
+        check_source(role, chain, source)
+        digest = file_sha256(source)
+        with self.lock:
+            self.sources[chain, source] = stamp, digest
+        return digest
+
+    def prepare_tools(self):
+        with self.lock:
+            if self.signature is None:
+                self.tools = crop_tools.resolve(environment.environment_dir(), prepare=True)
+                self.signature = tool_signature(self.tools)
+
+    def prefetch(self, chain, source):
+        digest = self.source_digest("chain", chain, source)
+        self.prepare_tools()
+        return self.submit((sha256_str(chain), digest), chain, source)
+
+    def request(self, chains, alignments):
+        # Invalid input must fail before any tool downloads.
+        sources = {role: self.source_digest(role, chain, source)
+                   for role, chain, source in zip(ROLES, chains, alignments, strict=True)}
+        self.prepare_tools()
+        return {
+            "method": "DISOPRED3-from-A3M", "policy": "continuous-termini-v1", "disopred2_fpr": config.DISOPRED_FPR,
+            "max_profile_rows": config.DISOPRED_PROFILE_ROWS, "inputs": pair_identity(chains),
+            "source_a3m": sources,
+            **self.signature,
+        }
+
+    def remember(self, keys, crops):
+        with self.lock:
+            for key, result in zip(keys, crops, strict=True):
+                if key not in self.chains:
+                    future = Future()
+                    future.set_result(result)
+                    self.chains[key] = future
+
+    def submit(self, key, chain, source):
+        with self.lock:
+            if key not in self.chains:
+                directory = self.directory / str(len(self.chains))
+                self.chains[key] = self.workers.submit(crop_chain, chain, source, key[1], directory, self.tools)
+                self.computed += 1
+            return self.chains[key]
+
+
+@contextmanager
+def trim_session(root, workers):
+    with TemporaryDirectory(prefix=".trim-chains-", dir=root) as tmp:
+        pool = ThreadPoolExecutor(workers, thread_name_prefix="trim-chain")
+        try:
+            yield TrimSession(Path(tmp), pool)
+        finally:
+            pool.shutdown(cancel_futures=True)
+
+
+def trim_pair(chains: tuple[str, str], alignments: list[Path], output: Path, *, session=None, emit=print) -> None:
+    if session is None:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with trim_session(output.parent, 2) as local:
+            return trim_pair(chains, alignments, output, session=local, emit=emit)
+
+    request = session.request(chains, alignments)
+    keys = [(request["inputs"][role], request["source_a3m"][role]) for role in ROLES]
     if output.exists():
-        manifest = json.loads((output / config.TRIM_MANIFEST).read_text())
-        if manifest.get("request") != request:
-            raise ValueError(f"Trim inputs or installation changed in {output}. Use a new result directory.")
-        for role, chain in zip(ROLES, chains):
-            region = manifest["chains"][role]
-            for name in ARTIFACTS:
-                if file_sha256(output / role / name) != region["files"][name]:
-                    raise ValueError(f"Changed trim output: {output / role / name}")
-            start, end = retained_range(output / role / "disorder.diso", chain)
-            if (region["start"], region["end"], region["original_length"]) != (start, end, len(chain)):
-                raise ValueError(f"Changed original residue range for {role} in {output / config.TRIM_MANIFEST}")
-        print(f"Reused DISOPRED3 results: {output}", flush=True)
+        session.remember(keys, verified_crops(output, chains, request))
+        emit(f"Reused DISOPRED3 results: {output}")
         return
 
+    pending = [session.submit(key, chain, path) for key, chain, path in zip(keys, chains, alignments, strict=True)]
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".trim-", dir=output.parent) as tmp:
         staged = Path(tmp) / "trim"
         staged.mkdir()
         regions = {}
-        for role, chain, alignment in zip(ROLES, chains, alignments):
-            directory = staged / role
-            directory.mkdir()
+        for role, chain, alignment, future in zip(ROLES, chains, alignments, pending, strict=True):
             try:
-                if role == "target" and (chain, alignment) == (chains[0], alignments[0]):
-                    shutil.copyfile(staged / "query/disorder.diso", directory / "disorder.diso")
-                    rows = regions["query"]["profile_rows"]
-                else:
-                    rows = predict(chain, alignment, directory, tools)
-                start, end = retained_range(directory / "disorder.diso", chain)
-                (directory / "trimmed.fa").write_text(f">{role}\n{chain[start - 1:end]}\n", encoding="ascii")
-                crop_alignment(alignment, directory / config.A3M_FILENAME, chain, start, end)
-                if file_sha256(alignment) != source_digests[role]:
+                result = future.result()
+                log = result.directory / "tools.log"
+                if log.is_file():
+                    for line in log.read_text(errors="replace").splitlines():
+                        emit(line)
+                regions[role] = result.write(staged / role, role, chain)
+                if file_sha256(alignment) != request["source_a3m"][role]:
                     raise ValueError(f"MSA changed during trimming: {alignment}. Retry the stage.")
-            except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            except (OSError, ValueError) as exc:
                 raise ValueError(f"{role}: {exc}") from exc
-            regions[role] = {"start": start, "end": end, "original_length": len(chain), "profile_rows": rows,
-                             "files": {name: file_sha256(directory / name) for name in ARTIFACTS}}
-            print(f"{role}: {rows} MSA rows, retained original residues {start}–{end} of {len(chain)}", flush=True)
+            timing = "verified previous result" if result.elapsed is None else f"chain calculation {result.elapsed:.2f} s"
+            emit(f"{role}: {result.rows} MSA rows, retained original residues {result.start}–{result.end} "
+                 f"of {len(chain)} ({timing})")
         (staged / config.TRIM_MANIFEST).write_text(json.dumps({"request": request, "chains": regions}, indent=2) + "\n")
         staged.rename(output)
-    print(f"Wrote trimmed chains and alignments to {output}", flush=True)
+    emit(f"Wrote trimmed chains and alignments to {output}")
 
 
 def main(argv=None) -> int:

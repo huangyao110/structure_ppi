@@ -727,7 +727,7 @@ def main(argv=None) -> int:
         parser.exit(1, f"infer: {exc}\n")
 
 
-def trimmed_inputs(root, pair):
+def trimmed_inputs(root, pair, *, emit=print):
     crop = root / config.RESULT_DIRS["trim"]
     manifest_path = crop / config.TRIM_MANIFEST
     manifest = json.loads(manifest_path.read_text())
@@ -740,7 +740,7 @@ def trimmed_inputs(root, pair):
     }
     chains = (read_chain(crop / "query/trimmed.fa"), read_chain(crop / "target/trimmed.fa"))
     alignments = [crop / role / config.A3M_FILENAME for role in pair]
-    print(f"Trimmed inputs (1-based original residue ranges): {trim_record['original_residues']}", flush=True)
+    emit(f"Trimmed inputs (1-based original residue ranges): {trim_record['original_residues']}")
     return chains, alignments, trim_record
 
 

@@ -243,13 +243,14 @@ def add_msa_options(parser, *, cached_only=False):
     )
 
 
-def add_crop_options(parser):
+def add_crop_options(parser, *, batch=False):
+    concurrency = "，批量裁剪并发链数由 --msa-cpu 控制" if batch else ""
     parser.add_argument(
         "--crop",
         "--trim-disorder",
         dest="trim_disorder",
         action="store_true",
-        help="根据 MSA 裁剪无序末端，首次使用时自动准备 DISOPRED3 和 PSI-BLAST",
+        help="根据 MSA 裁剪无序末端，首次使用时自动准备 DISOPRED3 和 PSI-BLAST" + concurrency,
     )
 
 

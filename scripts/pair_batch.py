@@ -1,26 +1,33 @@
 """Unique ordered pairs, resumable batch execution and per-pair run reports."""
 
 import json
+import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from itertools import product
 from pathlib import Path
+from queue import Queue
 
 if __package__:
     from . import cli_options as cli, config
-    from .bench_batch import run_predictions
+    from .bench_batch import case_length, run_predictions
     from .case_pipeline import prepare_msa, run_cases
     from .infer_cuda import trimmed_inputs
     from .run_report import FIELDS, RunReport, write_table
+    from .trim_disorder import trim_pair, trim_session
     from .utils import sha256_str, write_json
     from .workflow import managed_path, pair_identity, register_inputs, result_directory, run_logged_stage
 else:
     import cli_options as cli
     import config
-    from bench_batch import run_predictions
+    from bench_batch import case_length, run_predictions
     from case_pipeline import prepare_msa, run_cases
     from infer_cuda import trimmed_inputs
     from run_report import FIELDS, RunReport, write_table
+    from trim_disorder import trim_pair, trim_session
     from utils import sha256_str, write_json
     from workflow import managed_path, pair_identity, register_inputs, result_directory, run_logged_stage
 
@@ -85,17 +92,111 @@ def export_pair(root, folder, pair):
     return directory
 
 
-def crop_pair(root, ref):
-    case = root / ref.case_dir
+def crop_pair(root, ref, alignments, session):
+    case = managed_path(root, ref.case_dir)
     options = ["-q", str(case / "query.fa"), "-t", str(case / "target.fa"),
                "--msa-dir", str(root / config.RESULT_DIRS["msa"])]
+
+    def run(emit):
+        try:
+            register_inputs(case, ref.inputs)
+            sources = [alignments[seq] for seq in ref.sequences]
+            trim_pair(ref.sequences, sources, managed_path(case, config.RESULT_DIRS["trim"]), session=session, emit=emit)
+            ref.sequences, ref.a3ms, ref.trim = trimmed_inputs(case, ref.inputs, emit=emit)
+        except (KeyError, TypeError, RuntimeError) as exc:
+            raise ValueError(str(exc)) from exc
+        return 0
+
     with result_directory(case):
-        code, reason = run_logged_stage("trim", case, options, batch=True)
+        code, reason = run_logged_stage("trim", case, options, batch=True, operation=run)
         if code == 130:
             raise KeyboardInterrupt
         if code:
             raise ValueError(reason)
-        ref.sequences, ref.a3ms, ref.trim = trimmed_inputs(case, ref.inputs)
+
+
+@contextmanager
+def crop_pairs(root, refs, rows, fail, workers, alignments, enqueue, cancelled, *, export=False):
+    """Crop distinct inputs on arrival, then publish pairs as their dependencies finish."""
+    count = len({seq for ref in refs.values() for seq in ref.sequences})
+    logging.info("Crop: %d distinct chains, %d pairs, up to %d concurrent chains", count, len(refs), workers)
+    existing = {path for path, ref in refs.items() if (root / ref.case_dir / config.RESULT_DIRS["trim"]).exists()}
+    cached = {seq for path in existing for seq in refs[path].sequences}
+    dependencies = {}
+    finished = Queue()
+    submitted = 0
+
+    def crop(path):
+        if cancelled.is_set():
+            return
+        ref = refs[path]
+        try:
+            if export:
+                export_pair(root, ref.case_dir, zip(Pair.chains, ref.sequences))
+            crop_pair(root, ref, alignments, session)
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+            fail(rows[path], "trim", exc)
+            return
+        if not cancelled.is_set():
+            enqueue([path])
+
+    def start(path):
+        task = pool.submit(crop, path)
+        task.add_done_callback(finished.put)
+        return task
+
+    def after_inputs(path, waiting):
+        # A long shared chain must not occupy every pair worker while it runs.
+        if cancelled.is_set():
+            finished.put(None)
+        elif waiting:
+            waiting.pop().add_done_callback(lambda _: after_inputs(path, waiting))
+        else:
+            start(path)
+
+    def submit(ready, arrived):
+        nonlocal submitted
+        for seq in sorted(arrived, key=len):
+            if cancelled.is_set():
+                return
+            if seq not in cached:
+                try:
+                    dependencies[seq] = session.prefetch(seq, alignments[seq])
+                except (OSError, ValueError, RuntimeError):
+                    # The pair stage reports invalid inputs with roles and a per-case log.
+                    continue
+        fresh = []
+        for path in ready:
+            if cancelled.is_set():
+                return
+            if path in existing:
+                sequences = refs[path].sequences
+                check = start(path)
+                submitted += 1
+                for seq in sequences:
+                    dependencies.setdefault(seq, check)
+            else:
+                fresh.append(path)
+        for path in sorted(fresh, key=lambda p: case_length(refs[p])):
+            waiting = {dependencies[s] for s in refs[path].sequences if s in dependencies}
+            after_inputs(path, waiting)
+            submitted += 1
+
+    with trim_session(root, workers) as session:
+        pool = ThreadPoolExecutor(workers, thread_name_prefix="trim-pair")
+        try:
+            yield submit
+            for _ in range(submitted):
+                task = finished.get()
+                if task is not None:
+                    task.result()
+            logging.info("Crop: %d chain calculations submitted, %d distinct chains reused from verified pairs",
+                         session.computed, len(session.chains) - session.computed)
+        except BaseException:
+            cancelled.set()
+            raise
+        finally:
+            pool.shutdown(cancel_futures=True)
 
 
 def run_pairs(root, pairs, jobs, args, *, selected=False, prepared_alignments=None):
@@ -120,14 +221,6 @@ def run_pairs(root, pairs, jobs, args, *, selected=False, prepared_alignments=No
     def fail(entries, stage, reason):
         for row in entries:
             row.update(status="failed", stage=stage, reason=str(reason))
-
-    def crop(path, alignments):
-        try:
-            crop_pair(root, refs[path])
-        except (OSError, ValueError, RuntimeError) as exc:
-            fail(rows[path], "trim", exc)
-            return False
-        return True
 
     def update(path):
         report = reports[path]
@@ -164,8 +257,9 @@ def run_pairs(root, pairs, jobs, args, *, selected=False, prepared_alignments=No
     try:
         needs_msa = trim or (prepared_alignments is None and not getattr(args, "no_msa", False))
         prepare = prepare_msa if needs_msa else None
+        crop = partial(crop_pairs, root, refs, rows, fail, args.msa_cpu) if trim else None
         run_cases(root, refs, rows, jobs, args, score, fail, prepare=prepare,
-                  predict_cases=run_predictions, transform=crop if trim else None,
+                  predict_cases=run_predictions, transform=crop,
                   label="Refine" if selected else "Inference")
     finally:
         for path, report in reports.items():

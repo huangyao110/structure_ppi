@@ -161,7 +161,8 @@ def execute_stage(stage, options, receive, *, on_msa, scoring, requested):
 
 def run_logged_stage(stage: str, root: Path, args: list[str], *, log_root: Path | None = None,
                      skip_reason: str | None = None, report: RunReport | None = None,
-                     scoring=None, on_msa=None, current_jobs=False, progress=None, batch=False) -> tuple[int, str]:
+                     scoring=None, on_msa=None, current_jobs=False, progress=None, batch=False,
+                     operation=None) -> tuple[int, str]:
     log_path = managed_path(log_root or root, config.STAGE_LOG_PATTERN.format(stage=stage))
     console(f"[{stage}] Logging to {log_path}", detail=batch)
     with log_path.open("a", encoding="utf-8", buffering=1) as log:
@@ -208,7 +209,10 @@ def run_logged_stage(stage: str, root: Path, args: list[str], *, log_root: Path 
                 if stage == "score" and scoring:
                     print(f"Submitted during inference: {len(scoring.pending)}. Elapsed time covers finalization.", file=log)
                 requested = report.rows if report and (scoring or current_jobs) else None
-                returncode = execute_stage(stage, options, receive, on_msa=on_msa, scoring=scoring, requested=requested)
+                if operation is None:
+                    returncode = execute_stage(stage, options, receive, on_msa=on_msa, scoring=scoring, requested=requested)
+                else:
+                    returncode = operation(receive)
                 code = returncode if returncode >= 0 else 128 - returncode
                 if stage == "score" and report and code == 0 and scored_rows is None:
                     reason = "score: Missing completion record from the scoring process"
@@ -288,7 +292,7 @@ def main(argv=None) -> int:
     cli.add_seeds(parser)
     parser.add_argument("--dry-run", action="store_true", help="只统计序列、配对和预测任务数")
     cli.add_msa_options(parser)
-    cli.add_crop_options(parser.add_argument_group("末端裁剪"))
+    cli.add_crop_options(parser.add_argument_group("末端裁剪"), batch=True)
     cli.add_execution(parser)
     cli.add_scoring(parser)
     args = cli.parse_prediction_args(parser, argv)
