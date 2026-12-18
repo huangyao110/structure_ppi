@@ -241,6 +241,7 @@ def test_failed_run_leaves_no_result_and_can_be_retried(tmp_path):
 @contextmanager
 def serve_msa():
     state = SimpleNamespace(submitted=[], requests=[], replacements={}, fail=False, auth=None, barrier=None, pending=False,
+                            authorizations=[],
                             submission_error=None, stall=False, direct_requests=[], direct_response=None)
 
     class Handler(BaseHTTPRequestHandler):
@@ -250,12 +251,15 @@ def serve_msa():
                 return
             body = self.rfile.read(int(self.headers["Content-Length"])).decode()
             if self.path == "/api/msa/a3m":
+                query = json.loads(body)
                 state.direct_requests.append((self.headers.get("Content-Type"), self.headers.get("Authorization"),
-                                              json.loads(body)))
+                                              query))
                 if state.fail:
                     self.send_error(503)
                     return
-                self.reply(state.direct_response)
+                if self.synchronized():
+                    response = state.direct_response
+                    self.reply(response if response is not None else f">101\n{query['sequence']}\n".encode())
                 return
             form = parse_qs(body)
             if self.path != "/api/ticket/msa" or form.get("mode") != ["env"] or "q" not in form:
@@ -269,12 +273,8 @@ def serve_msa():
             if state.fail:
                 self.send_error(503)
                 return
-            if state.barrier is not None:
-                try:
-                    state.barrier.wait()
-                except BrokenBarrierError:
-                    self.send_error(503)
-                    return
+            if not self.synchronized():
+                return
             status = "PENDING" if state.pending or state.stall else "COMPLETE"
             self.reply(json.dumps({"id": sequence, "status": status}).encode())
 
@@ -297,7 +297,17 @@ def serve_msa():
                 output.addfile(file, BytesIO(alignment))
             self.reply(archive.getvalue())
 
+        def synchronized(self):
+            try:
+                if state.barrier is not None:
+                    state.barrier.wait()
+                return True
+            except BrokenBarrierError:
+                self.send_error(503)
+                return False
+
         def authorized(self):
+            state.authorizations.append(self.headers.get("Authorization"))
             if state.auth is None or self.headers.get("Authorization") == state.auth:
                 return True
             self.send_error(401)

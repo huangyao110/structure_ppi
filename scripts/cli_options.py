@@ -27,7 +27,8 @@ EXAMPLES = {
                     "-i ids.tsv --fasta proteins.fa --model af2 af2m -o results/pairs"),
     "bench structure": ("-i refs/ -o results/bench", "-i complex.cif --chains A B --model boltz-2 -o results/ab"),
     "bench screen": ("-i results/screen --labels labels.tsv", "-i results/screen --baseline results/direct -o metrics.json"),
-    "msa": ("-i query.fa target.fa -o alignments", "-i proteins.fa --msa-dir alignments --msa-offline -o local"),
+    "msa": ("-i query.fa target.fa -o alignments", "-i proteins.fa --msa-server local colabfold -o shared",
+            "-i proteins.fa --msa-dir alignments --msa-offline -o local"),
     "trim": ("-q query.fa -t target.fa --msa-dir alignments -o trimmed",),
     "infer": ("-q query.fa -t target.fa --model af2m --msa-dir alignments -o predictions",
               "-q query.fa -t target.fa --model ef2-fast -o predictions-fast"),
@@ -215,6 +216,28 @@ def _add_compatibility_options(parser):
     option("--chunk-size", type=positive_int)
 
 
+def add_msa_search_options(group, *, standalone=False):
+    group.add_argument("--msa-dir", type=Path, metavar="DIR", help="优先复用本地 A3M，默认向比对服务请求缺失项")
+    group.add_argument("--msa-offline", action="store_true", help="只使用本地比对，不向服务器提交序列")
+    group.add_argument("--msa-server", metavar="SERVER", nargs="+", action="extend",
+                       help="可选 local、colabfold 或服务 URL。local colabfold 并发分配不同序列，部分序列会发往公网。"
+                            "省略时优先读取 MMSEQS_SERVICE_HOST_URL 和 msa.toml")
+    group.add_argument(
+        *(("-n", "--cpu") if standalone else ("--msa-cpu",)),
+        type=positive_int,
+        default=config.MSA_WORKERS,
+        metavar="N",
+        help="比对总并发上限，默认 %(default)s，公共 ColabFold 最多占用 1 个名额",
+    )
+    group.add_argument(
+        "--timeout" if standalone else "--msa-timeout",
+        type=positive_int,
+        default=config.MSA_TIMEOUT,
+        metavar="SEC",
+        help="每条序列在每个服务上的超时秒数，默认 %(default)s",
+    )
+
+
 def add_msa_options(parser, *, cached_only=False):
     group = parser.add_argument_group("序列比对")
     mode = group.add_mutually_exclusive_group()
@@ -223,24 +246,8 @@ def add_msa_options(parser, *, cached_only=False):
     mode.add_argument("--no-msa", action="store_true", help="仅用序列推理。ESMFold2 Fast 系列自动使用此模式")
     if cached_only:
         group.add_argument("--msa-dir", "-a3m", type=Path, metavar="DIR", help="读取已有 A3M，infer 不发起搜索")
-        return
-    group.add_argument("--msa-dir", type=Path, metavar="DIR", help="优先复用本地 A3M，默认向比对服务请求缺失项")
-    group.add_argument("--msa-offline", action="store_true", help="只使用本地比对，不向服务器提交序列")
-    group.add_argument("--msa-server", metavar="URL", help="仅使用指定的 ColabFold 兼容服务")
-    group.add_argument(
-        "--msa-cpu",
-        type=positive_int,
-        default=config.MSA_WORKERS,
-        metavar="N",
-        help="并发比对任务数，默认 %(default)s",
-    )
-    group.add_argument(
-        "--msa-timeout",
-        type=positive_int,
-        default=config.MSA_TIMEOUT,
-        metavar="SEC",
-        help="每条序列在每个服务上的超时秒数，默认 %(default)s",
-    )
+    else:
+        add_msa_search_options(group)
 
 
 def add_crop_options(parser, *, batch=False):
@@ -258,7 +265,8 @@ def msa_stage_options(args):
     """Forward the same search and cache policy for one pair or a ready queue."""
     options = ["--cpu", str(args.msa_cpu), "--timeout", str(args.msa_timeout)]
     if args.msa_server:
-        options.extend(["--msa-server", args.msa_server])
+        servers = [args.msa_server] if isinstance(args.msa_server, str) else args.msa_server
+        options.extend(["--msa-server", *servers])
     if getattr(args, "msa_offline", False):
         options.append("--msa-offline")
     if args.msa_dir:

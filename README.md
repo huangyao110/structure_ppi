@@ -521,19 +521,33 @@ url = "http://192.168.1.10:8000"
 # interface = "eth0"
 ```
 
-本机配置使用可信内网的 HTTP 地址，需填写私有 IPv4 地址。客户端只把缓存中缺少的序列发给该服务，直接读取并校验 A3M。请求不使用 HTTP 代理，不跟随重定向。连接、超时或校验失败时会报错，不会自动切换到公共服务。指定网卡只影响发往该服务的连接。
+本机配置使用可信内网的 HTTP 地址，需填写私有 IPv4 地址。客户端直接读取并校验 A3M。内网请求不使用 HTTP 代理，不跟随重定向。指定网卡只影响发往该服务的连接。单独使用内网服务时，只把缓存中缺少的序列发给它，失败后不会自动切换到公共服务。
 
-服务选择顺序为 `--msa-server`、环境变量 `MMSEQS_SERVICE_HOST_URL`、本机配置。显式选择其他地址时，使用该地址的 ColabFold 兼容接口。使用 `--msa-offline` 时只读缓存。
+服务选择顺序为 `--msa-server`、环境变量 `MMSEQS_SERVICE_HOST_URL`、本机配置。`--msa-server local` 指定上述内网配置，`--msa-server colabfold` 只使用公共 ColabFold。显式选择其他 URL 时，使用该地址的 ColabFold 兼容接口。`--msa-offline` 始终只读缓存。
 
 三项都未配置时，程序依次使用 ColabFold（`https://api.colabfold.com`）和 DeepFold plmMSA（`https://plmmsa.deepfold.org/v2/colabfold/plmmsa`）。只有在首个服务失败时才把受影响的序列提交给备用服务。两个公共服务均使用匿名请求。[ColabFold](https://github.com/sokrypton/ColabFold#faq) · [DeepFold plmMSA](https://github.com/DeepFoldProtein/plmMSA#drop-in-msa-server-for-folding-engines)
 
 | 需求 | `msa` | `run`、`bench`、`screen` |
 | --- | --- | --- |
 | 只向指定服务发送序列 | `--msa-server URL` | `--msa-server URL` |
+| 同时使用内网和公共 ColabFold | `--msa-server local colabfold` | `--msa-server local colabfold` |
 | 设置每条序列在每个服务的超时（默认 3600 秒） | `--timeout` | `--msa-timeout` |
-| 设置服务允许的并发数（配置默认 4） | `-n` 或 `--cpu` | `--msa-cpu` |
+| 设置总并发上限（默认 4） | `-n` 或 `--cpu` | `--msa-cpu` |
 
-使用公共 ColabFold 时，客户端按服务要求串行提交。同一公网 IP 下也请依次运行各批任务。
+#### 内网和 ColabFold 并发
+
+**启用后，部分未缓存序列会发往公共 ColabFold。** 请确认整批序列都允许外发。仅可在内网处理的数据请用 `--msa-server local`。内网配置缺失或无效时，双服务模式会在提交前报错。
+
+```bash
+structppi msa -i proteins.fa --msa-server local colabfold -o alignments
+structppi bench pairs -i pairs.tsv --msa-server local colabfold -o results/pairs
+```
+
+程序先去重、读取缓存，再把缺失的序列放入一个队列。第一条由内网处理，第二条可交给 ColabFold。两端按空闲情况继续取任务，每条序列同时只在一端运行。默认总并发为 4，通常是内网 3 条、ColabFold 1 条。只有一个并发名额或只缺一条时，优先使用内网。自建 ColabFold 兼容服务也可用 `--msa-server URL colabfold`。
+
+公共端超时、请求失败或返回无效 A3M 时，当前序列转回内网重试一次，本批后续请求都走内网。内网失败项会报错，不会转发到公网。双服务模式不会自动启用 DeepFold 备用服务。两端数据库版本可能不同。需要复现实验时请保留生成的 A3M，并用 `--msa-dir` 和 `--msa-offline` 复用。可在 `msa.log` 查看各序列的来源。
+
+公共 ColabFold [要求从同一 IP 串行提交](https://github.com/sokrypton/ColabFold#faq)。共享同一用户缓存目录的进程会自动协调，公共名额被占用时双服务模式继续在内网取任务。不同用户或主机共用同一个公网 IP 时仍需自行协调。大批量任务建议使用[本地服务](https://github.com/sokrypton/ColabFold/wiki#local-msa-generation)。
 
 <details>
 <summary>连接需要 HTTP Basic 认证的自建 MSA 服务</summary>

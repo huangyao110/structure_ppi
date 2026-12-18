@@ -1,4 +1,5 @@
 import argparse
+import fcntl
 import json
 import logging
 import os
@@ -6,16 +7,16 @@ import shutil
 import subprocess
 import sys
 import time
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from urllib.parse import urlsplit
+from typing import IO
 
 if __package__:
     from . import cli_options as cli, config
     from .msa_cache import a3m_query, find_cached_alignments, update_msa_index
-    from .msa_client import server_urls
+    from .msa_client import ServerPlan, ServerSelection, is_colabfold, server_plan
     from .utils import build_hash_output_dir, md5_str, protein_records, read_input_sequences, setup_logging
     from .run_report import EVENT_PREFIX
     from .workflow import add_output_arguments, managed_path, register_pair, result_directory, run_individual_stage
@@ -23,7 +24,7 @@ else:
     import cli_options as cli
     import config
     from msa_cache import a3m_query, find_cached_alignments, update_msa_index
-    from msa_client import server_urls
+    from msa_client import ServerPlan, ServerSelection, is_colabfold, server_plan
     from utils import build_hash_output_dir, md5_str, protein_records, read_input_sequences, setup_logging
     from run_report import EVENT_PREFIX
     from workflow import add_output_arguments, managed_path, register_pair, result_directory, run_individual_stage
@@ -46,88 +47,148 @@ def publish_alignment(job: MsaJob) -> Path:
     return alignment.replace(job.destination / config.A3M_FILENAME)
 
 
+def colabfold_slot(*, wait: bool) -> IO | None:
+    """Serialize public tickets across workflows using the same user cache."""
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or "~/.cache").expanduser() / "structppi"
+    cache.mkdir(parents=True, exist_ok=True)
+    slot = (cache / "colabfold.lock").open("a")
+    try:
+        fcntl.flock(slot, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        slot.close()
+        return None
+    except BaseException:
+        slot.close()
+        raise
+    return slot
+
+
+@dataclass
+class MsaRequest:
+    job: MsaJob
+    server: str
+    process: subprocess.Popen
+    log: Path
+    started: float
+    slot: IO | None = None
+
+    def close(self):
+        if self.process.poll() is None:
+            self.process.kill()
+        self.process.wait()
+        if self.slot is not None:
+            self.slot.close()
+
+    def finish(self, code, timeout, combined_log, emit):
+        self.close()
+        if combined_log:
+            for line in self.log.read_text(encoding="utf-8", errors="replace").splitlines():
+                emit(line)
+        if code is None:
+            return f"timeout after {timeout}s"
+        if code:
+            detail = "" if combined_log else self.log.read_text(encoding="utf-8", errors="replace")[-300:]
+            return f"exit code {code} {detail}".rstrip()
+        try:
+            publish_alignment(self.job)
+        except (OSError, ValueError) as exc:
+            return str(exc)
+        return None
+
+
+def start_msa_request(job, server, timeout, combined_log, retry, slot):
+    job.destination.mkdir(parents=True, exist_ok=True)
+    log_path = (job.staged.parent if combined_log else job.destination) / config.STAGE_LOG_PATTERN.format(stage="msa")
+    client = Path(__file__).resolve().with_name("msa_client.py")
+    command = [sys.executable, str(client), str(job.fasta), str(job.staged / config.MSA_SERVER_A3M_FILENAME), str(timeout)]
+    env = {**os.environ, config.MSA_SERVER_ENV: server}
+    if slot is not None:
+        env.pop(config.MSA_USERNAME_ENV, None)
+        env.pop(config.MSA_PASSWORD_ENV, None)
+    with log_path.open("a" if retry and not combined_log else "w", encoding="utf-8") as log:
+        if not combined_log:
+            print(f"MSA server: {server}", file=log, flush=True)
+        process = subprocess.Popen(command, cwd=job.staged, env=env, stdout=log, stderr=subprocess.STDOUT)
+    return MsaRequest(job, server, process, log_path, time.monotonic(), slot)
+
+
+def select_service(plan: ServerPlan, retry, active):
+    """Prefer the primary for the first job. A busy public slot never blocks local work."""
+    server = retry or plan.primary
+    if is_colabfold(server):
+        return server, colabfold_slot(wait=True)
+    if not retry and plan.parallel and active and not any(request.slot for request in active):
+        if slot := colabfold_slot(wait=False):
+            return plan.parallel, slot
+    return server, None
+
+
 def run_msa_subprocess_pool(
-    tasks: list[MsaJob], max_workers: int, timeout: int, msa_server: str | None, combined_log: bool,
+    tasks: list[MsaJob], max_workers: int, timeout: int, msa_server: ServerSelection, combined_log: bool,
     on_ready=None, emit=logging.info,
 ) -> dict[str, Path]:
-    servers = server_urls(msa_server)
-    if any(urlsplit(server).hostname == urlsplit(config.COLABFOLD_MSA_URL).hostname for server in servers):
+    plan = server_plan(msa_server)
+    if is_colabfold(plan.primary) or (plan.fallback and is_colabfold(plan.fallback)):
+        # A sequential fallback must never wait on a ticket owned by this pool.
         max_workers = 1
-    pending = deque((job, 0) for job in tasks)
-    completed = {}
-    active = {}
-    emit(f"MSA backend: direct HTTP, {max_workers} concurrent jobs, services: {' -> '.join(servers)}")
-    client = Path(__file__).resolve().with_name("msa_client.py")
-    log_name = config.STAGE_LOG_PATTERN.format(stage="msa")
+    services = plan.primary
+    if plan.parallel:
+        services += f" + {plan.parallel} (serial)"
+    elif plan.fallback:
+        services += f" -> {plan.fallback}"
+    emit(f"MSA backend: direct HTTP, {max_workers} concurrent jobs, services: {services}")
+    pending = deque((job, None) for job in tasks)
+    completed, counts = {}, Counter()
+    active = []
     try:
         while pending or active:
             while pending and len(active) < max_workers:
-                job, attempt = pending.popleft()
-                server = servers[attempt]
-                job.destination.mkdir(parents=True, exist_ok=True)
-                # Each HTTP worker owns a file. Forward its messages only on
-                # completion, without redirecting other threads' stdout.
-                log_path = (job.staged.parent if combined_log else job.destination) / log_name
-                log = log_path.open("a" if attempt and not combined_log else "w", encoding="utf-8")
+                job, retry = pending.popleft()
+                server, slot = select_service(plan, retry, active)
                 try:
-                    if not combined_log:
-                        print(f"MSA server: {server}", file=log, flush=True)
-                    output = job.staged / config.MSA_SERVER_A3M_FILENAME
-                    command = [sys.executable, str(client), str(job.fasta), str(output), str(timeout)]
-                    process = subprocess.Popen(
-                        command, cwd=job.staged, env={**os.environ, config.MSA_SERVER_ENV: server},
-                        stdout=log, stderr=subprocess.STDOUT,
-                    )
+                    request = start_msa_request(job, server, timeout, combined_log, retry, slot)
                 except OSError as exc:
-                    log.close()
+                    if slot is not None:
+                        slot.close()
                     emit(f"msa: {job.destination.name}: {exc}")
                     continue
-                active[process] = job, attempt, log, time.monotonic()
-                emit(f"[RUN] {job.destination.name} at {server} -> PID {process.pid}")
+                active.append(request)
+                emit(f"[RUN] {job.destination.name} at {server} -> PID {request.process.pid}")
 
-            for process, (job, attempt, log, started) in list(active.items()):
-                returncode = process.poll()
-                if returncode is None and time.monotonic() - started <= timeout:
+            for request in active.copy():
+                code = request.process.poll()
+                if code is None and time.monotonic() - request.started <= timeout:
                     continue
-                if returncode is None:
-                    process.kill()
-                    process.wait()
-                log.close()
-                if combined_log:
-                    for line in Path(log.name).read_text(encoding="utf-8", errors="replace").splitlines():
-                        emit(line)
-                del active[process]
-
-                server = servers[attempt]
-                if returncode is None:
-                    reason = f"timeout after {timeout}s"
-                elif returncode != 0:
-                    detail = ""
-                    if not combined_log:
-                        detail = (job.destination / log_name).read_text(encoding="utf-8", errors="replace")[-300:]
-                    reason = f"exit code {returncode} {detail}".rstrip()
-                else:
-                    try:
-                        completed[job.sequence] = publish_alignment(job)
-                        if on_ready:
-                            on_ready([completed[job.sequence]])
-                        emit(f"[DONE] {completed[job.sequence]} from {server}")
-                        continue
-                    except (OSError, ValueError) as exc:
-                        reason = str(exc)
+                reason = request.finish(code, timeout, combined_log, emit)
+                active.remove(request)
+                job, server = request.job, request.server
+                if reason is None:
+                    path = job.destination / config.A3M_FILENAME
+                    completed[job.sequence] = path
+                    counts[server] += 1
+                    if on_ready:
+                        on_ready([path])
+                    emit(f"[DONE] {path} from {server}")
+                    continue
                 message = f"msa: {job.destination.name} failed at {server} ({reason})"
-                if attempt + 1 < len(servers):
-                    message += f", retrying with {servers[attempt + 1]}"
-                    pending.appendleft((job, attempt + 1))
+                if server == plan.parallel:
+                    # Never turn a private failure into a public submission.
+                    retry = plan.primary
+                    plan = ServerPlan(plan.primary)
+                    message += ", disabling parallel ColabFold for this batch"
+                else:
+                    retry = plan.fallback if server == plan.primary else None
+                if retry:
+                    pending.appendleft((job, retry))
+                    message += f", retrying with {retry}"
                 emit(message)
-            if active:
+            if active and (not pending or len(active) == max_workers):
                 time.sleep(0.1)
     finally:
-        for process, (_, _, log, _) in active.items():
-            if process.poll() is None:
-                process.kill()
-            process.wait()
-            log.close()
+        for request in active:
+            request.close()
+    if counts:
+        emit("MSA completed by service: " + ", ".join(f"{url}={n}" for url, n in counts.items()))
     return completed
 
 
@@ -157,7 +218,7 @@ def import_alignments(source, output, sequences, split_depth, emit=logging.info)
 def ensure_alignments(
     records: list[tuple[str, str]], output: Path, n_cpu: int = 1,
     timeout: int = config.MSA_TIMEOUT, split_depth: int = config.MSA_HASH_DEPTH, *,
-    msa_server: str | None = None, combined_log: bool = False, strict: bool = True,
+    msa_server: ServerSelection = None, combined_log: bool = False, strict: bool = True,
     msa_dir: Path | None = None, on_ready=None, offline=False, emit=logging.info,
 ) -> dict[str, Path]:
     headers_by_sequence = {}
@@ -204,7 +265,7 @@ def ensure_alignments(
 
 def run_msa_parallel(
     fasta_files: list[Path], save_dir: Path, n_cpu: int = 1, timeout: int = config.MSA_TIMEOUT,
-    split_depth: int = config.MSA_HASH_DEPTH, *, msa_server: str | None = None,
+    split_depth: int = config.MSA_HASH_DEPTH, *, msa_server: ServerSelection = None,
     combined_log: bool = False,
     strict: bool = False, msa_dir: Path | None = None, on_ready=None, offline=False, emit=logging.info,
 ) -> list[Path]:
@@ -274,16 +335,9 @@ def main(argv=None, *, emit=None, on_ready=None):
     inputs.add_argument('-q', '--query', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('-t', '--target', type=Path, help=argparse.SUPPRESS)
     add_output_arguments(parser, '直接写入 MSA 的目录')
-    parser.add_argument('-n', '--cpu', type=int, default=config.MSA_WORKERS,
-                       help='并发任务数 (默认: %(default)s)')
-    parser.add_argument('--timeout', type=int, default=config.MSA_TIMEOUT,
-                       help='每条序列在每个服务上的超时秒数 (默认: %(default)s)')
+    cli.add_msa_search_options(parser, standalone=True)
     parser.add_argument('--depth', type=int, default=config.MSA_HASH_DEPTH,
                        help='统一 hash 分片深度 (默认: %(default)s)')
-    parser.add_argument('--msa-server', metavar='URL',
-                        help='仅使用指定服务。省略时优先读取 MMSEQS_SERVICE_HOST_URL 和本机的 structppi/msa.toml 配置')
-    parser.add_argument("--msa-offline", action="store_true", help="只使用本地比对，不向服务器提交序列")
-    parser.add_argument('--msa-dir', type=Path, help='从共享目录导入已校验的 MSA，只补齐缺失项')
     parser.add_argument('--report-events', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--combined-log', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--strict', action='store_true', help=argparse.SUPPRESS)
@@ -292,8 +346,6 @@ def main(argv=None, *, emit=None, on_ready=None):
     args = parser.parse_args(argv)
     if (args.query is None) != (args.target is None):
         parser.error("-q and -t must be used together")
-    if args.cpu < 1 or args.timeout < 1:
-        parser.error("--cpu and --timeout must be positive")
     if args.result_dir is not None:
         return run_individual_stage("msa", sys.argv[1:] if argv is None else argv)
 

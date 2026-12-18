@@ -10,6 +10,7 @@ import socket
 import tarfile
 import time
 import tomllib
+from collections.abc import Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException
@@ -68,7 +69,7 @@ def local_server(override: str | None = None) -> LocalServer | None:
         raise ValueError(f"{path}: missing local MSA server url")
     url = url.rstrip("/")
     selected = override or os.environ.get(config.MSA_SERVER_ENV)
-    if selected and selected.rstrip("/") != url:
+    if selected and selected != "local" and selected.rstrip("/") != url:
         return None
     parsed = urlsplit(url)
     if (parsed.scheme != "http" or not parsed.hostname or parsed.username is not None or parsed.query
@@ -80,12 +81,17 @@ def local_server(override: str | None = None) -> LocalServer | None:
     return LocalServer(url, interface)
 
 
+def is_colabfold(url: str) -> bool:
+    host = urlsplit(url).hostname
+    return host is not None and host.rstrip(".") == urlsplit(config.COLABFOLD_MSA_URL).hostname
+
+
 def server_settings(url: str | None = None) -> tuple[str, str | None]:
     url = (url or os.environ.get(config.MSA_SERVER_ENV) or config.MSA_SERVER_URL).rstrip("/")
     parsed = urlsplit(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None or parsed.query or parsed.fragment:
         raise ValueError("MSA server must be an HTTP(S) base URL without credentials, a query or a fragment")
-    if parsed.hostname in (urlsplit(config.COLABFOLD_MSA_URL).hostname, urlsplit(config.DEEPFOLD_MSA_URL).hostname):
+    if is_colabfold(url) or parsed.hostname.rstrip(".") == urlsplit(config.DEEPFOLD_MSA_URL).hostname:
         if parsed.scheme != "https":
             raise ValueError("Public MSA servers require HTTPS")
         return url, None
@@ -102,11 +108,42 @@ def server_settings(url: str | None = None) -> tuple[str, str | None]:
 
 
 def server_urls(override: str | None = None) -> tuple[str, ...]:
+    """Resolve one selection to its primary URL and any sequential fallback."""
+    if override is not None and not override.strip():
+        raise ValueError("--msa-server requires a service name or URL")
+    if override == "colabfold":
+        return (config.COLABFOLD_MSA_URL,)
     if local := local_server(override):
         return (local.url,)
+    if override == "local":
+        raise ValueError("--msa-server local requires a local MSA server url in structppi/msa.toml")
     override = override or os.environ.get(config.MSA_SERVER_ENV)
     urls = (override,) if override else (config.MSA_SERVER_URL, config.MSA_FALLBACK_URL)
     return tuple(dict.fromkeys(server_settings(url)[0] for url in urls if url))
+
+
+ServerSelection = str | Sequence[str] | None
+
+
+@dataclass(frozen=True)
+class ServerPlan:
+    primary: str
+    fallback: str | None = None
+    parallel: str | None = None
+
+
+def server_plan(selection: ServerSelection) -> ServerPlan:
+    """Parallel dispatch is opt-in. The default public pair is a failover chain."""
+    if selection is None or isinstance(selection, str):
+        return ServerPlan(*server_urls(selection))
+    urls = tuple(dict.fromkeys(server_urls(name)[0] for name in selection))
+    if len(urls) == 1:
+        return ServerPlan(urls[0])
+    public = [url for url in urls if is_colabfold(url)]
+    if len(urls) != 2 or len(public) != 1:
+        raise ValueError("--msa-server accepts one service, or local (or one URL) together with colabfold")
+    primary, = (url for url in urls if url != public[0])
+    return ServerPlan(primary, parallel=public[0])
 
 
 def request(url: str, authorization: str | None, timeout: float, form: dict | None = None):
