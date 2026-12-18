@@ -39,7 +39,9 @@ def add_output_arguments(parser: argparse.ArgumentParser, output_help: str) -> N
 def trim_options(args: argparse.Namespace, *, use_local_msa=False) -> list[str] | None:
     if not args.trim_disorder:
         return None
-    options = ["-q", str(args.query.expanduser().resolve()), "-t", str(args.target.expanduser().resolve())]
+    options = ["-i", str(args.input.expanduser().resolve())]
+    if getattr(args, "crop_workers", None):
+        options.extend(["--msa-cpu", str(args.crop_workers)])
     if not use_local_msa and getattr(args, "msa_dir", None):
         options.extend(["--msa-dir", str(args.msa_dir)])
     return options
@@ -278,14 +280,14 @@ def main(argv=None) -> int:
     if __package__:
         from .calc_ipsae import ScorePool
         from .infer_cuda import inference_devices
-        from .utils import protein_records
+        from .pair_inputs import prediction_columns, prediction_rows
     else:
         from calc_ipsae import ScorePool
         from infer_cuda import inference_devices
-        from utils import protein_records
+        from pair_inputs import prediction_columns, prediction_rows
 
     parser = cli.command_parser("run", "预测单对或批量复合物并计算界面评分",
-                                usage="%(prog)s -q FASTA -t FASTA --model MODEL [MODEL ...] (-o DIR | --dry-run) [选项]")
+                                usage="%(prog)s -i PAIRS.tsv --model MODEL [MODEL ...] (-o DIR | --dry-run) [选项]")
     cli.add_pair_inputs(parser)
     cli.add_result_dir(parser, required=False)
     cli.add_models(parser, required=True)
@@ -300,15 +302,14 @@ def main(argv=None) -> int:
         parser.error("--result-dir is required to run the workflow")
 
     try:
-        query, target = (args.query.expanduser().resolve(), args.target.expanduser().resolve())
-        queries, targets = protein_records(query), protein_records(target)
+        queries, targets, labels = prediction_columns(prediction_rows(args.input))
         jobs = list(predictions(args.model, args.seed))
         args.device_groups = inference_devices(args, {job.model for job in jobs})
-        pairs = len(queries) * len(targets)
+        pairs = len(queries)
         unique = len({seq for _, seq in queries + targets})
         model_count = len({job.model for job in jobs})
-        distinct = len({s for _, s in queries}) * len({s for _, s in targets})
-        print(f"Plan: {len(queries)} query records x {len(targets)} target records = {pairs} pairs, "
+        distinct = len({(q[1], t[1]) for q, t in zip(queries, targets, strict=True)})
+        print(f"Plan: {pairs} pairs, "
               f"{unique} unique sequences, {model_count} model(s), {len(jobs) // model_count} seed(s) per model, "
               f"{distinct * len(jobs)} predictions. Unique ordered pairs: {distinct}.", flush=True)
         if args.dry_run:
@@ -319,27 +320,29 @@ def main(argv=None) -> int:
             else:
                 from pair_batch import pair_plan, run_pairs, record_plan
             with result_directory(args.result_dir) as root:
-                settings = {"mode": "run", "trim": args.trim_disorder}
+                settings = {"mode": "run", "pairing": "rows", "trim": args.trim_disorder}
                 if args.sf_steps is not None:
                     settings["sf_steps"] = args.sf_steps
                 if args.no_msa:
                     settings["msa"] = False
                 record_plan(root, queries, targets, settings)
-                candidates, _ = pair_plan(root, queries, targets)
+                candidates, _ = pair_plan(root, queries, targets, labels)
                 return run_pairs(root, candidates, jobs, args)
         with result_directory(args.result_dir) as root:
             if (root / "pair_plan.json").exists():
                 raise ValueError("Batch result directory cannot be used for a single-pair run")
             register_pair(root, (queries[0][1], targets[0][1]))
             report = RunReport.start(root, queries[0][0], targets[0][0], args.trim_disorder, jobs)
-            inputs = ["--query", str(query), "--target", str(target)]
-            msa = [*inputs, *cli.msa_stage_options(args)]
+            inputs = ["-i", str(args.input.expanduser().resolve())]
+            msa = ["-i", str(root / "batch_sequences.fa"), *cli.msa_stage_options(args)]
             infer = [*inputs, "--report-partial", *cli.inference_options(args)]
             trim = trim_options(args, use_local_msa=True)
             score = cli.score_stage_options(args)
 
             msa_code = 0
             if not args.no_msa or trim is not None:
+                fasta = managed_path(root, "batch_sequences.fa")
+                fasta.write_text(f">query\n{queries[0][1]}\n>target\n{targets[0][1]}\n", encoding="ascii")
                 msa_code = run_stage("msa", root, msa, report=report)
             if msa_code:
                 reason = f"The msa step exited with code {msa_code}."

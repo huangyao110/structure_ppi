@@ -3,7 +3,6 @@ import fcntl
 import json
 import logging
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -15,7 +14,8 @@ from typing import IO
 
 if __package__:
     from . import cli_options as cli, config
-    from .msa_cache import a3m_query, find_cached_alignments, update_msa_index
+    from .pair_inputs import prediction_rows
+    from .msa_cache import a3m_query, copy_alignment, find_cached_alignments, merge_msa_directories, update_msa_index
     from .msa_client import ServerPlan, ServerSelection, is_colabfold, server_plan
     from .utils import build_hash_output_dir, md5_str, protein_records, read_input_sequences, setup_logging
     from .run_report import EVENT_PREFIX
@@ -23,7 +23,8 @@ if __package__:
 else:
     import cli_options as cli
     import config
-    from msa_cache import a3m_query, find_cached_alignments, update_msa_index
+    from pair_inputs import prediction_rows
+    from msa_cache import a3m_query, copy_alignment, find_cached_alignments, merge_msa_directories, update_msa_index
     from msa_client import ServerPlan, ServerSelection, is_colabfold, server_plan
     from utils import build_hash_output_dir, md5_str, protein_records, read_input_sequences, setup_logging
     from run_report import EVENT_PREFIX
@@ -207,9 +208,7 @@ def import_alignments(source, output, sequences, split_depth, emit=logging.info)
             dest = managed_path(output, folder / config.A3M_FILENAME)
             dest.parent.mkdir(parents=True, exist_ok=True)
             staged = Path(temp) / dest.name
-            shutil.copyfile(path, staged)
-            if (a3m_query(staged) or "").upper() != seq.upper():
-                raise ValueError(f"Shared MSA changed during import: {path}")
+            copy_alignment(path, staged, seq)
             imported[seq] = staged.replace(dest)
     emit(f"Imported {len(imported)} alignments from {source}")
     return imported
@@ -274,7 +273,11 @@ def run_msa_parallel(
         if not path.exists():
             emit(f"文件不存在: {path}")
             continue
-        headers, sequences = read_input_sequences(path)
+        if path.suffix.lower() in (".tsv", ".txt"):
+            sequences = dict.fromkeys(seq for _, pair in prediction_rows(path) for seq in pair)
+            headers = [md5_str(seq) for seq in sequences]
+        else:
+            headers, sequences = read_input_sequences(path)
         if len(headers) != len(sequences):
             raise ValueError(f"Invalid FASTA records in {path}")
         sources.extend((path, header, sequence.upper()) for header, sequence in zip(headers, sequences))
@@ -327,11 +330,49 @@ def report_alignments(paths):
     print(EVENT_PREFIX + json.dumps({"alignments": [str(path) for path in paths]}), flush=True)
 
 
+def add_main(argv, emit=None):
+    # Also accept the shorthand "msa add msa-dir a, b, msa-out c".
+    if argv[:1] == ["msa-dir"]:
+        argv = [f"--{arg}" if arg in ("msa-dir", "msa-out") else arg for arg in argv]
+    parser = cli.command_parser("msa add", "离线合并 MSA 目录，按首条序列去重，重复时保留先读到的完整比对")
+    parser.add_argument("-i", "--msa-dir", nargs="+", action="extend", required=True, metavar="DIR",
+                        help="输入目录，可用空格或逗号分隔，也可重复指定")
+    parser.add_argument("-o", "--msa-out", "--output", type=Path, required=True, metavar="DIR",
+                        help="新建或空的输出目录，可直接作为 --msa-dir 复用")
+    parser.add_argument("--depth", type=int, default=config.MSA_HASH_DEPTH,
+                        help="输出目录的 hash 分片深度，0 表示不分片（默认 %(default)s）")
+    args = parser.parse_args(argv)
+    if args.depth < 0:
+        parser.error("--depth must be nonnegative")
+    try:
+        sources = []
+        for value in args.msa_dir:
+            # An existing path may itself contain a comma.
+            if "," in value and not Path(value).expanduser().is_dir():
+                sources.extend(Path(part.strip()) for part in value.split(",") if part.strip())
+            elif value:
+                sources.append(Path(value))
+        if not sources:
+            parser.error("--msa-dir requires at least one directory")
+        merge_msa_directories(sources, args.msa_out, args.depth, emit=emit or print)
+    except (OSError, RuntimeError, ValueError) as exc:
+        message = f"msa add: {exc}"
+        if emit is None:
+            print(message, file=sys.stderr)
+        else:
+            emit(message)
+        return 1
+    return 0
+
+
 def main(argv=None, *, emit=None, on_ready=None):
-    parser = cli.command_parser("msa", "按唯一蛋白质序列生成或复用 A3M")
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["add"]:
+        return add_main(argv[1:], emit)
+    parser = cli.command_parser("msa", "按唯一蛋白质序列生成或复用 A3M。用 msa add 离线合并已有比对目录。")
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument('-i', '--input', type=Path, nargs='+', action='extend', metavar='PATH',
-                        help='一个或多个 FASTA、CSV 或目录，例如 -i query.fa target.fa')
+                        help='配对 TSV、单链 FASTA、CSV 或目录，例如 -i query.fa target.fa')
     inputs.add_argument('-q', '--query', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('-t', '--target', type=Path, help=argparse.SUPPRESS)
     add_output_arguments(parser, '直接写入 MSA 的目录')
@@ -347,7 +388,7 @@ def main(argv=None, *, emit=None, on_ready=None):
     if (args.query is None) != (args.target is None):
         parser.error("-q and -t must be used together")
     if args.result_dir is not None:
-        return run_individual_stage("msa", sys.argv[1:] if argv is None else argv)
+        return run_individual_stage("msa", argv)
 
     if emit is None:
         setup_logging()

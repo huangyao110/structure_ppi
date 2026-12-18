@@ -54,10 +54,17 @@ ESMFold2 的推理程序随包安装。首次使用 SimpleFold2、DockQ 评分�
 
 ### 预测一对蛋白质链
 
-将两条链分别保存为 `query.fa` 和 `target.fa`，每份 FASTA 各一条序列。序列使用标准氨基酸字母，未知残基写作 `X`，有比对间隙时先去掉间隙。在 FASTA 所在目录运行 AlphaFold-Multimer v3（`af2m`），结果会写入 `results/pair-ab/`。
+**配对预测统一使用 `-i pairs.tsv -o 结果目录`。** `run`、`infer`、`screen`、`bench pairs` 和 `trim` 都逐行读取同一份表。前两列直接填氨基酸序列，可加第三列 `label`（0 或 1）。表头可省略。每行只处理指定的配对。旧的预测参数 `-q`、`-t` 和 `--fasta` 已移除。`bench structure` 仍读取参考结构。
+
+将下列内容保存为 `pairs.tsv`，列之间用制表符分隔。序列使用标准氨基酸字母，未知残基写作 `X`，去掉比对间隙。
+
+```tsv
+protein1	protein2
+AEKLAEELAKKLAE	GSVTQANLSTGQVA
+```
 
 ```bash
-structppi run -q query.fa -t target.fa --model af2m -o results/pair-ab
+structppi run -i pairs.tsv --model af2m -o results/pair-ab
 ```
 
 除 `screen --contacts` 和 `bench pairs --mode concat` 默认只用序列外，支持多序列比对（MSA）的模型默认使用 MSA。`esmfold2-fast` 和 `esmfold2.1-fast` 只使用序列，单独运行时跳过比对。`run`、`bench pairs`、`bench structure` 和 `screen` 会把缓存中缺少的序列提交给配置的 [MSA 服务](#msa-服务与认证)。**未配置服务时会使用公共服务。** 仅使用本地比对请加 `--msa-offline`，只用序列推理请加 `--no-msa`。独立的 `infer` 只读取已有比对。
@@ -66,20 +73,20 @@ structppi run -q query.fa -t target.fa --model af2m -o results/pair-ab
 
 ### 先预览任务数量
 
-`run --dry-run` 读取 FASTA，按记录数计算 query × target 组合数，按序列内容统计唯一链数，再计算所选模型和种子的预测次数。预览只读取输入文件，可以省略结果目录。
+`run --dry-run` 按表中行数、去重后的有序配对数、所选模型和种子统计任务量。预览只读取输入文件，可以省略结果目录。
 
 ```bash
-structppi run -q queries.fa -t targets.fa --model af2m boltz-2 --seed 1 2 3 --dry-run
+structppi run -i pairs.tsv --model af2m boltz-2 --seed 1 2 3 --dry-run
 ```
 
-若 2 条 query 和 3 条 target 各自没有重复序列，预览会显示 6 个候选、36 次预测。实际执行时使用同一份计划。单对输入保留原有目录结构，任一侧有多条记录时自动启用批处理。
+若表中有 6 个不同的有序配对，上面的两个模型和三个种子共需要 36 次预测。单行输入保留单对目录结构，多行自动启用批处理。
 
 ```bash
-structppi run -q queries.fa -t targets.fa --model af2m boltz-2 \
+structppi run -i pairs.tsv --model af2m boltz-2 \
   --seed 1 2 3 --devices 0,1 --result-dir results/direct
 ```
 
-批量 `run` 和 `screen` 根据有序的 query、target 序列去重。相同内容的不同 ID 共享第一次出现的 `canonical_pair`，A+B 与 B+A 仍是独立输入。每条原始记录的组合都可在 `pairs.tsv` 找到，序号按输入顺序生成。`pair_plan.json` 保存输入顺序和摘要。输入变更请换目录。
+批量 `run`、`infer` 和 `screen` 只运行表中列出的有序配对。重复配对复用第一次出现的 `canonical_pair`，A+B 与 B+A 独立处理。结果目录下的 `pairs.tsv` 按行记录配对编号、原序列、标签和对应的 `canonical_pair`。`pair_plan.json` 保存输入顺序和摘要。更换输入或从旧的 FASTA 全组合任务迁移时请使用新目录。
 
 | 批处理输出 | 用途 |
 | --- | --- |
@@ -98,18 +105,19 @@ structppi run -q queries.fa -t targets.fa --model af2m boltz-2 \
 | --- | --- |
 | 列出模型、别名和权重目录 | `structppi models` |
 | 安装指定模型的权重 | `structppi models install --model af2m boltz-2` |
-| 预测复合物并评分 | `structppi run -q query.fa -t target.fa --model af2m -o results/pair` |
-| [只提取链间接触图](#链间接触图) | `structppi screen --contacts -q query.fa -t targets.fa -o results/contacts` |
-| 按 ipTM 初筛 | `structppi screen -q query.fa -t targets.fa -o results/screen` |
+| 预测复合物并评分 | `structppi run -i pairs.tsv --model af2m -o results/pair` |
+| [只提取链间接触图](#链间接触图) | `structppi screen --contacts -i pairs.tsv -o results/contacts` |
+| 按 ipTM 初筛 | `structppi screen -i pairs.tsv -o results/screen` |
 | [带标签的蛋白对评分](#带标签的蛋白对) | `structppi bench pairs -i pairs.tsv -o scores.tsv` |
 | [按最大链间接触概率评分](#按最大链间接触概率评分) | `structppi bench pairs -i pairs.tsv --mode concat -o contacts.tsv` |
 | [用参考结构评估 DockQ](#dockq-基准比较) | `structppi bench structure -i refs/ -o results/bench` |
 | [离线评估初筛](#离线评估初筛) | `structppi bench screen -i results/screen --labels labels.tsv` |
-| 准备或复用比对 | `structppi msa -i query.fa target.fa -o alignments` |
-| 按已有比对裁剪末端 | `structppi trim -q query.fa -t target.fa --msa-dir alignments -o trimmed` |
-| 只做结构预测 | `structppi infer -q query.fa -t target.fa --model af2m --msa-dir alignments -o predictions` |
+| 准备或复用比对 | `structppi msa -i pairs.tsv -o alignments` |
+| 合并已有比对目录 | `structppi msa add --msa-dir msa1 msa2 --msa-out merged` |
+| 批量裁剪并导出配对表和 MSA | `structppi trim -i pairs.tsv --msa-dir alignments -o trimmed` |
+| 只做结构预测 | `structppi infer -i pairs.tsv --model af2m --msa-dir alignments -o predictions` |
 | 对已有结果评分 | `structppi score --result-dir results/pair` |
-| 导出 ProteinX 输入 | `structppi export -q query.fa -t targets.fa --msa-dir alignments -o inputs.json` |
+| 导出 ProteinX 输入 | `structppi export -i pairs.tsv --msa-dir alignments -o inputs.json` |
 | 检查本机环境 | `structppi doctor --quick` |
 | 创建受管环境 | `structppi doctor create --model af2m` |
 | 更新已安装的包 | `structppi update` |
@@ -141,10 +149,10 @@ python -m pip install --upgrade "git+https://github.com/huangyao110/structure_pp
 
 ```bash
 # 单独预测，默认 3B
-structppi run -q query.fa -t target.fa --model simplefold2 -o results/sf2
+structppi run -i pairs.tsv --model simplefold2 -o results/sf2
 
 # 用较小的主干做初筛
-structppi screen -q query.fa -t targets.fa --sf-version 155m --top-k 10 -o results/screen-155m
+structppi screen -i pairs.tsv --sf-version 155m --top-k 10 -o results/screen-155m
 
 # 在同一份带标签数据上比较两个模型
 structppi bench pairs -i pairs.tsv --model af2m simplefold2 --sf-version 850m -o results/bench-850m
@@ -169,13 +177,13 @@ structppi bench pairs -i pairs.tsv --model simplefold2 --sf-steps 50 -o results/
 
 ```bash
 # 两个模型各输出一张图
-structppi screen --contacts -q queries.fa -t targets.fa -o results/contacts
+structppi screen --contacts -i pairs.tsv -o results/contacts
 
 # 只用 ESMFold2.1-Fast
-structppi screen --contacts --model ef2.1-fast -q queries.fa -t targets.fa -o results/fast
+structppi screen --contacts --model ef2.1-fast -i pairs.tsv -o results/fast
 
 # 只用 Protenix Mini，并且只读本地比对
-structppi screen --contacts --model ptxm -q queries.fa -t targets.fa \
+structppi screen --contacts --model ptxm -i pairs.tsv \
   --msa-dir alignments --msa-offline -o results/mini
 ```
 
@@ -201,19 +209,19 @@ print(row["model"], contacts.shape, contacts[0, 0])  # 两条链各自第 1 个�
 
 ## 初筛与复筛
 
-不加 `--contacts` 时，`screen` 对两个 FASTA 的记录做笛卡尔积，用一个模型的 ipTM 排名。为减少初筛耗时，默认选择 SimpleFold2，每个候选只保留结构和排名所需的置信度结果，省去完整 PAE 的导出。用 `--model` 可以选择下表中的任意模型。需要为全部候选计算界面分数时，直接用 `run`。
+不加 `--contacts` 时，`screen` 按表中指定的配对计算，用一个模型的 ipTM 排名。为减少初筛耗时，默认选择 SimpleFold2，每个候选只保留结构和排名所需的置信度结果，省去完整 PAE 的导出。用 `--model` 可以选择下表中的任意模型。需要为全部候选计算界面分数时，直接用 `run`。
 
 ```bash
 # 默认用 SimpleFold2 初筛，取前 10 对交给 AF2M
-structppi screen -q queries.fa -t targets.fa -o results/screen \
+structppi screen -i pairs.tsv -o results/screen \
   --top-k 10 --refine-model af2m
 
 # 用 Fast 初筛，只有入围的配对才为 ESMFold2.1 复筛准备 MSA
-structppi screen -q queries.fa -t targets.fa -o results/ef21-screen \
+structppi screen -i pairs.tsv -o results/ef21-screen \
   --model esmfold2.1-fast --top-k 10 --refine-model esmfold2.1
 
 # 用 Boltz-2 初筛，再用 SimpleFold2 复筛，两个阶段都只用序列
-structppi screen -q queries.fa -t targets.fa -o results/reverse \
+structppi screen -i pairs.tsv -o results/reverse \
   --model boltz-2 --top-k 10 --refine-model simplefold2 --refine-seed 11 22 --no-msa
 ```
 
@@ -227,14 +235,14 @@ structppi screen -q queries.fa -t targets.fa -o results/reverse \
 
 ### 离线评估初筛
 
-`bench screen` 只读取已有结果，无需启动模型。可以用全量预测作对照，或提供独立标注，也可同时提供两者。对照目录应由同一批多记录 FASTA 的 `run` 生成，覆盖所有独立候选。比较成本前，请确保两个目录使用同样的下游模型和种子。
+`bench screen` 只读取已有结果，无需启动模型。可以用全量预测作对照，或提供独立标注，也可同时提供两者。对照目录应由同一份配对表的批量 `run` 生成，覆盖所有独立候选。比较成本前，请确保两个目录使用同样的下游模型和种子。
 
 ```bash
 structppi bench screen -i results/screen --baseline results/direct -o evaluation.json
 structppi bench screen -i results/screen --labels pairs.tsv --top-k 5
 ```
 
-- `--labels` 可直接复用 [`bench pairs` 的三列输入](#带标签的蛋白对)。前两列可以是初筛 FASTA 里的 ID 或原始序列。若使用其他 ID，加 `--fasta proteins.fa` 映射到序列。输入顺序可以变化，仍按有方向的序列对匹配。相同配对的别名和重复行只计一次，标签冲突会报错。
+- `--labels` 可直接复用 [`bench pairs` 的三列输入](#带标签的蛋白对)。前两列使用初筛表中的序列。评估旧结果时还可通过 `--fasta proteins.fa` 映射标注表里的 ID。输入顺序可以变化，仍按有方向的序列对匹配。相同配对的别名和重复行只计一次，标签冲突会报错。
 - 同时兼容带表头的两列 TSV（`pair`、`label`），每个 `canonical_pair` 恰好一行。两种格式都要求阳性为 1，阴性为 0，覆盖所有候选，包括落选者。无阳性时召回率为 `null`。报告给出入围阳性数、漏选数、Recall@K 和 Precision@K。
 - `top_k_overlap` 为各模型按种子间 ipSAE 中位数排序后，与初筛前 K 名的重合比例。同分按 pair ID 排序。旧字段 `af_top_k_overlap` 保留相同的值。只有独立的实验标注才能支持对真实相互作用召回率的判断。
 - 两边都完成计算，且模型参数、种子、入围项的 MSA 与后端记录匹配时，报告可给出墙钟加速比和节省的 GPU 小时。任何一侧复用了预测或离线指定的 K 与实际复筛数量不同，就不计算加速比。请使用相同硬件和缓存条件，区分冷启动与稳态。`allocated_gpu_hours` 按各阶段的设备预算乘以墙钟时间估算，包含等待时间。
@@ -245,14 +253,14 @@ structppi bench screen -i results/screen --labels pairs.tsv --top-k 5
 
 ```bash
 # 两张卡分担模型和种子，已有的单卡结果可继续复用
-structppi run -q query.fa -t target.fa -o results/pair \
+structppi run -i pairs.tsv -o results/pair \
   --model af2m boltz-2 --seed 11 22 33 44 --devices 0,1
 
 # 四张卡分担参考复合物，MSA 就绪后即可开始推理
 structppi bench structure -i references/ -o results/bench --model esmfold2 --devices 0,1,2,3
 
 # 每卡一个 SimpleFold2 副本，按 ipTM 排序后用两个模型复筛前 20 对
-structppi screen -q queries.fa -t targets.fa -o results/screen4 \
+structppi screen -i pairs.tsv -o results/screen4 \
   --devices 0,1,2,3 --top-k 20 --refine-model af2m boltz-2
 ```
 
@@ -319,7 +327,7 @@ structppi bench pairs -i pairs.tsv --model ptx ptxm -o results/protenix
 
 ```bash
 # 仅用序列预测，自动跳过 MSA 搜索
-structppi run -q query.fa -t target.fa --model esmfold2.1-fast -o results/ef21-fast
+structppi run -i pairs.tsv --model esmfold2.1-fast -o results/ef21-fast
 
 # 比较四个版本，两个标准版共享比对
 structppi bench pairs -i pairs.tsv --model esmfold2 esmfold2.1 esmfold2-fast esmfold2.1-fast -o results/ef2
@@ -340,7 +348,7 @@ Fast 模型不接收 A3M。单独选择 Fast 并显式要求 `--msa` 时会报�
 要比较 AF2M 和 Boltz-2 在不同种子下的结果，可以让两个模型分别使用种子 11、22 和 33。这样共用同一份 MSA，为同一对链生成 **6 份预测**。
 
 ```bash
-structppi run -q query.fa -t target.fa \
+structppi run -i pairs.tsv \
   --model af2m boltz-2 --seed 11 22 33 \
   -o results/replicates
 ```
@@ -425,26 +433,37 @@ results/pair-ab/
 需要单独准备 MSA、更换模型或重算评分时，可以分别运行三个阶段。以下三条命令与快速开始中的 `run` 使用相同的输入和目录。
 
 ```bash
-structppi msa -i query.fa target.fa --result-dir results/pair-ab
-structppi infer -q query.fa -t target.fa --model af2m --result-dir results/pair-ab
+structppi msa -i pairs.tsv --result-dir results/pair-ab
+structppi infer -i pairs.tsv --model af2m --result-dir results/pair-ab
 structppi score --result-dir results/pair-ab
 ```
 
-**准备多条序列的 MSA。** `msa -i` 接受一个或多个 FASTA、CSV 或目录。目录仅读取一级目录下的 `.fa`、`.faa`、`.fasta` 和 `.csv`，CSV 的序列列名为 `sequence` 或 `seq`。程序按序列内容去重，同一条序列只需生成一份比对。`infer` 的 `-q`、`-t` 各读取一条链。多个候选可以用批量 `run`。
+**准备多条序列的 MSA。** `msa -i` 可直接读取配对 TSV，也可读取单链 FASTA、CSV 或目录。目录仅读取一级目录下的 `.fa`、`.faa`、`.fasta` 和 `.csv`，CSV 的序列列名为 `sequence` 或 `seq`。程序按序列内容去重，同一条序列只需生成一份比对。多行输入时，`infer` 输出 `pair_tasks.tsv` 和 `pairs/<pair>/infer/`，只做结构预测。
 
 **跨结果目录复用 MSA。** 假设 `inputs/` 中包含 `query.fa` 和 `target.fa`，可以先为整个目录准备比对，再为其中一对链运行推理。
 
 ```bash
 structppi msa -i inputs/ --result-dir results/shared
-structppi run -q inputs/query.fa -t inputs/target.fa --model af2m \
+structppi run -i pairs.tsv --model af2m \
   --msa-dir results/shared/msa --result-dir results/new-pair
 ```
 
 `msa`、`run`、`bench pairs`、`bench structure` 和 `screen` 优先使用结果目录的比对，再从 `--msa-dir` 指定的共享目录复制缺项。程序会校验 `0.a3m` 的首条序列，索引缺失或过期时仍可按内容查找。各模型和种子共享同一份比对。新生成的比对只写入本次输出目录，共享目录保持只读。启用裁剪时，裁剪和推理使用同一份本地比对。
 
+**合并已有 MSA 目录。** 用 `msa add` 将多次运行的比对复制到一个独立的共享目录。合并过程完全离线，源目录保持不变。
+
+```bash
+structppi msa add --msa-dir results/a/msa results/b/msa --msa-out results/merged-msa
+structppi run -i pairs.tsv --msa-dir results/merged-msa --msa-offline -o results/new
+```
+
+`--msa-dir` 可用空格或逗号分隔，也可重复指定，例如 `--msa-dir msa1,msa2 --msa-dir msa3`。`--msa-out`（简写 `-o`）须指向与输入相互独立的新目录或空目录。默认按序列 MD5 分两层存放，`--depth 0` 可关闭分片。
+
+程序递归查找 `0.a3m`，忽略临时工作目录，按首条序列去重（忽略大小写），并重建 `hash_dir_map.tsv`。同一序列保留输入顺序中最先遇到的完整比对，目录内按路径排序，不拼接同源序列。首条序列缺失或无效的文件会列出并跳过。所有输入均无有效比对时，命令报错退出。
+
 **只使用本地比对时请加 `--msa-offline`。** 单独指定 `--msa-dir` 仍允许向 MSA 服务请求缺少的比对。`--msa-offline` 下缺少比对会报告失败，不会自动改成单序列推理。该选项仅限制 MSA 请求，首次运行时模型和依赖仍可能需要下载。
 
-独立的 `infer` 不发起 MSA 搜索。启用 MSA 的模型要求两条链都有匹配的 A3M，Fast 模型可直接读取序列。使用 `--result-dir DIR` 或 `-o DIR` 时，默认从 `DIR/msa` 读取比对。如果 `-o` 指向名为 `infer` 的子目录，则读取与它同级的 `msa` 目录。可用 `--msa-dir` 指定其他缓存。只用序列时可运行 `structppi infer -q query.fa -t target.fa --model af2m --no-msa -o results/sequence-only/infer`。
+独立的 `infer` 不发起 MSA 搜索。启用 MSA 的模型要求两条链都有匹配的 A3M，Fast 模型可直接读取序列。使用 `--result-dir DIR` 或 `-o DIR` 时，默认从 `DIR/msa` 读取比对。如果 `-o` 指向名为 `infer` 的子目录，则读取与它同级的 `msa` 目录。可用 `--msa-dir` 指定其他缓存。只用序列时可运行 `structppi infer -i pairs.tsv --model af2m --no-msa -o results/sequence-only/infer`。
 
 **调整评分阈值。** 在已有结果目录运行 `structppi score --result-dir results/pair-ab --pae-cutoff 8 --dist-cutoff 10` 即可重新打分。两项阈值的默认值均为 10 Å。`scores.csv` 汇总本次评分，详细报告按阈值分别保存。已有 Boltz 或兼容布局的预测可用 `structppi ipsae -i /path/to/predictions -o results/scores.csv` 评分。
 
@@ -455,9 +474,9 @@ structppi run -q inputs/query.fa -t inputs/target.fa --model af2m \
 `export` 只读取已有 A3M 并写出外部模型的输入。可以使用两个 FASTA 的全组合，也可以提供两列配对表或带 0/1 标签的三列表。使用 ID 时加 `--fasta` 指定 FASTA 文件或目录，直接输入序列时可省略。标签不会写入模型输入。
 
 ```bash
-structppi export -q queries.fa -t targets.fa --msa-dir results/shared/msa \
+structppi export -i pairs.tsv --msa-dir results/shared/msa \
   --format proteinx -o inputs.json
-structppi export --pairs pairs.tsv --fasta proteins.fa --msa-dir results/shared/msa \
+structppi export -i pairs.tsv --msa-dir results/shared/msa \
   --format boltz -o boltz_inputs/
 ```
 
@@ -465,10 +484,10 @@ structppi export --pairs pairs.tsv --fasta proteins.fa --msa-dir results/shared/
 
 ### 可选的无序末端裁剪
 
-默认使用两条全长序列运行 `msa → infer → score`。要研究去掉预测无序末端后的复合物，在 `run` 或 `infer --result-dir` 中加入 `--crop`（兼容 `--trim-disorder`）。首次使用 `--crop` 或 `trim` 时，StructPPI 自动准备缺少的 DISOPRED3、参考库 `dso_lib` 和 PSI-BLAST，后续直接复用。
+默认使用两条全长序列运行 `msa → infer → score`。要研究去掉预测无序末端后的复合物，在 `run`、`bench pairs` 或 `infer` 中加入 `--crop`（兼容 `--trim-disorder`）。首次使用 `--crop` 或 `trim` 时，StructPPI 自动准备缺少的 DISOPRED3、参考库 `dso_lib` 和 PSI-BLAST，后续直接复用。
 
 ```bash
-structppi run -q query.fa -t target.fa --model af2m \
+structppi run -i pairs.tsv --model af2m \
   --crop -o results/pair-ab-trimmed
 ```
 
@@ -476,9 +495,11 @@ structppi run -q query.fa -t target.fa --model af2m \
 
 裁剪使用 DISOPRED3 逐残基给出的无序标记 `*`，从 N 端和 C 端移除连续的无序区。这里预测的是固有无序。内部无序区保留，以维持链的连续性。无序区也可能参与结合，可以把全长预测和裁剪预测放在两个结果目录中比较。缓存只有查询序列、整条链都被判为无序或预测器失败时，这次裁剪会报错并停止后续推理。
 
-批量 `run` 和 `bench pairs` 按单链裁剪，再按配对推理。每条链的 A3M 就绪后即可排队。序列和 A3M 内容都相同的链只计算一次，即使它在不同配对中分别作为查询链和目标链。续跑时会先校验已有配对的输入、工具和输出文件，校验通过的链也能供其他配对复用。每个配对仍保留独立的裁剪文件。
+批量 `run`、`infer` 和 `bench pairs` 按单链裁剪，再按配对推理。每条链的 A3M 就绪后即可排队。序列和 A3M 内容都相同的链只计算一次，即使它在不同配对中分别作为查询链和目标链。续跑时会先校验已有配对的输入、工具和输出文件，校验通过的链也能供其他配对复用。每个配对仍保留独立的裁剪文件。
 
-批量裁剪默认最多同时处理 4 条链，沿用 `--msa-cpu` 设置并发上限。每个配对的两条链准备好后即可进入推理队列，队列按已就绪配对的裁剪后总长度从短到长派发。单独执行 `trim` 时，两条不同的链可以并行裁剪。
+批量裁剪按当前进程可用的 CPU 和容器配额自动并发，默认最多 16 条链。显式指定 `--msa-cpu N` 可覆盖。MSA 搜索默认并发仍为 4，公共 ColabFold 最多使用一个名额。两条链都就绪的配对即可进入推理队列。
+
+每条链完成后，程序立即将无序预测和裁剪后的 A3M 压缩保存到 `$XDG_CACHE_HOME/structppi/crop`（默认 `~/.cache/structppi/crop`）。不同模型、输出目录及 `trim` 共用此缓存。缓存按原序列、全长 A3M 内容、裁剪参数和工具版本区分。命中前校验文件，损坏时重新计算。可用 `STRUCTPPI_CROP_CACHE` 指定目录，设为 `off` 可关闭跨任务缓存。缓存含序列信息，可在任务结束后清理。
 
 例如，输入为 A–B、A–C 和 B–C 时，只需裁剪 A、B、C 各一次。若 A 和 C 先完成，A–C 可以先推理。启用 MSA 的模型接收两条裁剪后的序列及对应的 A3M。单序列模式只接收裁剪后的序列。
 
@@ -489,14 +510,19 @@ structppi run -q query.fa -t target.fa --model af2m \
 | `trim/trim.json` | 原始序列与 A3M 的摘要，各链的原始长度及从 1 开始、两端均包含的 `start`、`end`。裁剪后第 `i` 个残基对应原序列第 `start + i - 1` 个。 |
 | `infer/<模型目录>/prediction.json` | `trim.original_residues` 记录这份结构对应的原始区间。评分针对实际送入推理的残基。 |
 
-已有 MSA 时，可以先单独检查两条链的裁剪结果。下例复用全长预测的缓存。随后运行 `infer` 时传入相同参数和 `--crop`，即可使用已校验的裁剪结果。
+### 先裁剪一遍，供多个模型使用
+
+一次性运行可以直接给 `run` 或 `bench pairs` 加 `--crop`。要在不同模型间共享输入表，用已有全长比对单独执行一次 `trim`。输出目录需要是新目录或空目录。后续运行直接读取裁剪后的表，省略 `--crop`。
 
 ```bash
-structppi trim -q query.fa -t target.fa --msa-dir results/pair-ab/msa \
-  --result-dir results/pair-ab-trimmed
-structppi infer -q query.fa -t target.fa --model af2m --crop \
-  --msa-dir results/pair-ab/msa --result-dir results/pair-ab-trimmed
+structppi trim -i pairs.tsv --msa-dir msa_db -o cropped
+structppi bench pairs -i cropped/pairs.tsv --model esmfold2.1 --no-msa -o results/ef2
+structppi run -i cropped/pairs.tsv --model af2m --msa-dir cropped/msa_db --msa-offline -o results/af2
 ```
+
+- `pairs.tsv` 保留裁剪成功的配对、原行序、重复行和可选标签。坐标从裁剪后的第一位开始。
+- `msa_db/` 按裁剪后序列建立索引。多个原序列裁成相同序列却有不同 A3M 时，按输入顺序保留第一份，并在 `mapping.tsv` 的 `msa_conflict` 列标明受影响的链。
+- `mapping.tsv` 记录每一行的原序列、标签、输入和输出行号、两条链在原序列上的闭区间、状态及失败原因。行号从 1 开始，不计表头。部分失败时保留成功结果，进程返回 1，失败行没有输出行号。
 
 <details>
 <summary>检查裁剪组件、提前下载和复用已有安装</summary>
@@ -567,7 +593,7 @@ structppi msa -i query.fa target.fa --msa-server https://msa.example.org/api/msa
 
 ## 带标签的蛋白对
 
-`bench pairs` 读取 TSV、CSV 或 TXT，逐行对指定的两条链预测和评分。可以直接使用序列，也可以用蛋白 ID 配合 `--fasta`。表格模式无需参考结构和 DockQ。输入恰好三列，表头可省略，标签只能是 `0` 或 `1`。支持制表符、逗号或空格分隔。
+`bench pairs` 读取与 `run` 相同的两列或三列配对表。前两列直接使用序列，第三列标签可省略，提供时只能是 `0` 或 `1`。支持 TSV、CSV 或按空格分隔的 TXT，表头可省略。
 
 ```tsv
 protein1	protein2	label
@@ -590,8 +616,8 @@ structppi bench pairs -i pairs.tsv -o results/scores.tsv --model af2m boltz-2
 structppi bench pairs -i new_pairs.tsv -o results/new --model af2m boltz-2 \
   --reuse-from results/scores.work
 
-# 使用 ID、共享比对、末端裁剪和多卡推理
-structppi bench pairs -i labelled.csv --fasta proteins.fa -o results/labelled \
+# 共享比对、末端裁剪和多卡推理
+structppi bench pairs -i pairs.tsv -o results/labelled \
   --model simplefold2 boltz-2 af2m --seed 11 22 33 \
   --msa-dir results/shared/msa --msa-offline --crop \
   --devices 0,1
@@ -599,7 +625,6 @@ structppi bench pairs -i labelled.csv --fasta proteins.fa -o results/labelled \
 
 | 选项 | 行为 |
 | --- | --- |
-| `--fasta proteins.fa` | 按 FASTA 标题的第一个字段匹配两列 ID。也接受目录中的 `.fa`、`.faa` 和 `.fasta` 文件，单记录文件还可按文件名去掉后缀匹配。找不到 ID 或同名 ID 对应不同序列时会在推理前报错。 |
 | `--mode` | `struct`（默认）预测结构并计算界面指标。`concat` 直接从链间接触图提取最大概率，不生成结构。 |
 | `--model` | `struct` 默认用 `af2m`，`concat` 默认用 `ptxm` 和 `ef2.1-fast`。可指定一个或多个模型，`all` 表示当前模式支持的全部模型。 |
 | `--reuse-from DIR` | 从另一次 `bench pairs` 的结果目录、`.work` 目录或对应的 TSV 只读复用预测。`concat` 也接受 `screen --contacts` 的结果目录或 `screen.tsv`。可重复指定，按命令行顺序选取第一个通过校验的结果。默认只检查当前输出目录。 |
@@ -616,13 +641,13 @@ structppi bench pairs -i labelled.csv --fasta proteins.fa -o results/labelled \
 structppi bench pairs -i pairs.tsv --mode concat -o contacts.tsv
 
 # 只用一个模型，并优先从之前的接触图筛选结果中读取匹配的矩阵
-structppi bench pairs -i ids.tsv --fasta proteins.fa --mode concat --model ptxm \
+structppi bench pairs -i pairs.tsv --mode concat --model ptxm \
   --reuse-from results/contacts -o results/labelled-contacts
 ```
 
 每个模型、每个种子的 `score` 等于 `contacts.npy` 中的最大值，即所有跨链残基对中最高的预测接触概率。矩阵只含链间区块，行对应表格第一条链，列对应第二条链。两个模型沿用 [`screen --contacts` 的接触定义](#链间接触图)。这个值描述最可能接触的一对残基，不能直接当作两条蛋白的互作概率。
 
-主表默认输出 `protein1`、`protein2`、`label`、`protenix-mini_score` 和 `esmfold2.1-fast_score`。多个种子先分别取各自矩阵的最大值，再按模型取中位数。两个模型的分数分开保存。`bench_tasks.tsv` 的 `score` 和 `prediction` 分别记录单个种子的原始分数和矩阵路径。
+主表默认输出 `protein1`、`protein2`、可选的 `label`、`protenix-mini_score` 和 `esmfold2.1-fast_score`。多个种子先分别取各自矩阵的最大值，再按模型取中位数。两个模型的分数分开保存。`bench_tasks.tsv` 的 `score` 和 `prediction` 分别记录单个种子的原始分数和矩阵路径。
 
 ### 表格输出
 
@@ -630,7 +655,7 @@ structppi bench pairs -i ids.tsv --fasta proteins.fa --mode concat --model ptxm 
 
 使用 `--reuse-from` 时，程序先检查当前目录，再按有方向的序列对查找旧预测。行序和标签可以变化。程序会核对模型、后端、权重记录、种子、推理参数、比对和裁剪信息，校验结构与置信度文件或链间接触矩阵，向新目录写入独立副本，并按当前模式评分。缺失、损坏或不匹配的预测会重新计算。`bench_tasks.tsv` 中的 `inference` 列将复用项标为 `reused`，`infer*.log` 记录具体来源。请为副本预留磁盘空间。
 
-- 主表前三列为 `protein1`、`protein2`、`label`，后续列按 `模型名_指标名` 命名，例如 `af2m_iptm`、`boltz-2_ipsae`、`simplefold2_lis`。`struct` 下每个模型提供 `iptm`、`ptm`、`mean_plddt` 和[七项界面分数](#界面评分) `ipsae`、`pdockq`、`pdockq2`、`lis`、`clis`、`ilis`、`reactifptm`。
+- 主表保留 `protein1`、`protein2` 和输入中可选的 `label`，后续列按 `模型名_指标名` 命名，例如 `af2m_ccc`、`boltz-2_ipsae`、`simplefold2_lis`。`struct` 下每个模型提供 `iptm`、`ptm`、`mean_plddt` 和[八项界面分数](#界面评分) `ipsae`、`pdockq`、`pdockq2`、`lis`、`clis`、`ilis`、`reactifptm`、`ccc`。
 - `struct` 下，使用 `cf-af3` 的模型和 SimpleFold2 还提供 `ranking_score`、`has_clash` 和 `fraction_disordered`。SimpleFold2 额外提供 `gpde`、`complex_iplddt` 和 `complex_ipde`，并保留逐残基 PAE 文件用于界面评分。
 - `bench_rows.tsv` 将输入数据行号（从 1 起，不含表头和空行）映射到唯一配对。`bench_tasks.tsv` 按配对、模型和种子列出分数、状态、预测路径、日志和失败原因。
 - 缺失的指标留空。某模型任一种子失败时，该行该模型的汇总列全部留空，其他行和模型正常写入，命令返回 1。后续计算分类指标时请先检查缺失值及有效样本数。跨模型比较时建议使用各模型都成功的公共样本。
@@ -680,9 +705,18 @@ structppi bench structure -i 4INS.pdb --model boltz-2 -o results/bench-4ins
 | `lis`、`clis` | LIS 汇总 PAE ≤ 12 Å 的跨链残基对。cLIS 进一步要求 Cβ 距离 ≤ 8 Å，甘氨酸使用 Cα。 |
 | `ilis` | 分别对两个链方向的 LIS 和 cLIS 取平均，再计算二者的几何平均。 |
 | `reactifptm` | 对 Cβ 距离 < 8 Å 的跨链接触计算基于 PAE 的 TM 分数，取两个方向的最大值。 |
+| `ccc` | 高置信度接触数（confident contacts count）。统计满足原子接触条件且定向 PAE < 4 Å 的跨链蛋白质残基对，每对只计一次。 |
 | `ipsae_error` | 评分失败的原因。 |
 
 CSV 还保留后端提供的原始置信度摘要。对旧的多链输入，CSV 汇总首个链对，逐链对报告保留全部链对。[ipSAE](https://github.com/DunbrackLab/IPSAE) · [pDockQ2](https://doi.org/10.1093/bioinformatics/btad424) · [AFM-LIS](https://github.com/flyark/AFM-LIS) · [ReactifpTM](https://doi.org/10.1093/bioinformatics/btag862)
+
+### CCC 高置信度接触数
+
+对已有预测运行 `structppi score --result-dir results/pair-ab`，即可在 `score/scores.csv` 查看 `ccc`，无需重新推理。`bench pairs --mode struct` 的主表按模型汇总各个种子的中位数，单个种子的整数计数保存在 `bench_tasks.tsv`。仅有接触概率矩阵的 `concat` 模式无法计算 CCC。
+
+[Lambourne 等人（2026）](https://www.nature.com/articles/s41467-026-70942-x)采用 Interactome3D 的接触定义。两条蛋白链上任意一对碳原子距离 ≤ 5.0 Å、氮和氧距离 ≤ 5.5 Å（包含 ≤ 3.5 Å 的氢键），或两个半胱氨酸的硫原子距离 ≤ 2.56 Å，即视为残基对接触。只使用结构中实际提供的原子，缺少侧链时可能低估接触数。
+
+论文结果部分写作 PAE ≤ 4 Å。这里与方法部分和[作者分析代码](https://github.com/CCSB-DFCI/ai-interactome-experimental-assessment/blob/main/notebooks/alphafold_multimer_utils.py)一致，严格取 PAE < 4 Å。明细的 `asym` 行分别显示两个方向，`max` 行和 CSV 的 CCC 取报告中 `Chn1` 到 `Chn2` 的方向（通常为 A 到 B）。`--pae-cutoff` 和 `--dist-cutoff` 不改变 CCC。作者在 YeRI 的 AlphaFold2 预测中以 **CCC ≥ 5** 筛选高置信度结构，其他模型和数据集需单独验证该阈值。
 
 ## 常见问题
 

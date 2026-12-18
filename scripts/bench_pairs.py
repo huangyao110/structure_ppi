@@ -1,4 +1,4 @@
-"""Score only the ordered pairs listed in a labelled table, without using labels for inference."""
+"""Score only the ordered pairs listed in a pair table, without using labels for inference."""
 
 import json
 import logging
@@ -14,7 +14,7 @@ if __package__:
     from .case_pipeline import prepare_msa, run_cases
     from .pair_batch import Pair, crop_pairs, record_plan
     from .run_report import write_table
-    from .pair_inputs import COLUMNS, chain_index, screen_pair_name, sequence_pairs
+    from .pair_inputs import COLUMNS, chain_index, row_pair_index, screen_pair_name, prediction_rows
     from .utils import file_sha256
     from .workflow import managed_path, pair_identity
 else:
@@ -27,7 +27,7 @@ else:
     from case_pipeline import prepare_msa, run_cases
     from pair_batch import Pair, crop_pairs, record_plan
     from run_report import write_table
-    from pair_inputs import COLUMNS, chain_index, screen_pair_name, sequence_pairs
+    from pair_inputs import COLUMNS, chain_index, row_pair_index, screen_pair_name, prediction_rows
     from utils import file_sha256
     from workflow import managed_path, pair_identity
 
@@ -41,19 +41,18 @@ ERRORS = (OSError, ValueError, TypeError, KeyError, RuntimeError)
 
 
 def add_arguments(parser):
-    group = parser.add_argument_group("带标签的蛋白对表格")
+    group = parser.add_argument_group("蛋白对表格")
     group.add_argument("--mode", choices=("struct", "concat"), default="struct",
                        help="struct 预测结构并计算界面指标（默认）。concat 仅计算链间接触图，score 为最大残基接触概率")
-    group.add_argument("--fasta", "--fasta-dir", type=Path, help="用 FASTA 文件或目录将前两列的蛋白 ID 映射到序列")
     group.add_argument("--reuse-from", type=Path, metavar="DIR", action="append", default=[],
                        help="复用其他 bench pairs 的匹配预测。concat 也可复用 screen --contacts。可重复指定")
     cli.add_crop_options(group, batch=True)
 
 
-def read_pairs(path, fasta=None):
-    """Retain the original three fields and assign identities by ordered, normalized sequences."""
+def read_pairs(path):
+    """Retain the original fields and assign identities by ordered, normalized sequences."""
     unique, rows = {}, []
-    for fields, sequences in sequence_pairs(path, fasta):
+    for fields, sequences in prediction_rows(path):
         name = unique.setdefault(sequences, Path(f"pair_{len(unique) + 1:09d}"))
         rows.append((name, dict(zip(COLUMNS, fields))))
     return rows, {name: seqs for seqs, name in unique.items()}
@@ -113,7 +112,7 @@ def write_reports(root, output, records, tasks, models, *, contacts=False):
     write_table(managed_path(root, "bench_tasks.tsv"), task_fields,
                 (row for entries in tasks.values() for row in entries))
     columns = {model: ("score",) if contacts else COMMON + config.MODELS[model].score_fields for model in models}
-    fields = [*COLUMNS, *(f"{model}_{metric}" for model in models for metric in columns[model])]
+    fields = [*records[0][1], *(f"{model}_{metric}" for model in models for metric in columns[model])]
     results = {}
     for path, entries in tasks.items():
         results[path] = {}
@@ -130,6 +129,9 @@ def write_reports(root, output, records, tasks, models, *, contacts=False):
 
 def screen_lookup(source, plan):
     """Resolve only requested pairs without materialising the full screen product."""
+    if plan["settings"].get("pairing") == "rows":
+        index = {key: source / "contacts" / name for key, name in row_pair_index(plan).items()}
+        return index.get
     queries, targets = (chain_index(plan[role])[1] for role in ("queries", "targets"))
     count = len(plan["targets"])
 
@@ -198,7 +200,7 @@ def execute(root, output, records, pairs, jobs, models, args, sources):
     scorer_digest = None if args.contacts else file_sha256(ipsae_path)
     prepare = prepare_msa if not args.no_msa or args.trim_disorder else None
 
-    crop = partial(crop_pairs, root, refs, tasks, fail, args.msa_cpu, export=True) if args.trim_disorder else None
+    crop = partial(crop_pairs, root, refs, tasks, fail, args.crop_workers, export=True) if args.trim_disorder else None
 
     def score(path, cancelled):
         for row in tasks[path]:
@@ -232,7 +234,7 @@ def benchmark(args, parser, models, jobs):
     if args.chains or args.dockq_bin:
         parser.error("--chains and --dockq-bin require PDB/mmCIF references")
     source = args.input.expanduser().resolve()
-    records, pairs = read_pairs(source, args.fasta)
+    records, pairs = read_pairs(source)
     destination = args.result_dir.expanduser().absolute()
     if destination.suffix.lower() == ".tsv" and not destination.is_dir():
         output = destination
@@ -241,7 +243,7 @@ def benchmark(args, parser, models, jobs):
         directory = destination
         output = directory / config.BENCH_RESULTS_FILENAME
     protected = {output.resolve(), *(directory.resolve() / name for name in ("bench_tasks.tsv", "bench_rows.tsv"))}
-    if source in protected or output.is_symlink() or (args.fasta and args.fasta.expanduser().resolve() in protected):
+    if source in protected or output.is_symlink():
         parser.error("Use a separate output TSV, distinct from the input")
     sources = [reuse_lookup(path, directory, contacts=args.contacts) for path in args.reuse_from]
     with benchmark_directory(directory) as root:

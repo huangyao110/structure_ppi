@@ -16,24 +16,25 @@ else:
 
 # Keep examples beside the parser contract. These are also parsed in the CLI tests.
 EXAMPLES = {
-    "run": ("-q query.fa -t target.fa --model af2m -o results/pair",
-            "-q query.fa -t targets.fa --model af2m boltz-2 --dry-run"),
-    "screen": ("-q query.fa -t targets.fa -o results/screen",
-               "-q query.fa -t targets.fa --top-k 10 --refine-model af2m -o results/refine",
-               "--contacts -q query.fa -t targets.fa -o results/contacts"),
+    "run": ("-i pairs.tsv --model af2m -o results/pair",
+            "-i pairs.tsv --model af2m boltz-2 --dry-run"),
+    "screen": ("-i pairs.tsv -o results/screen",
+               "-i pairs.tsv --top-k 10 --refine-model af2m -o results/refine",
+               "--contacts -i pairs.tsv -o results/contacts"),
     "bench": ("pairs -i pairs.tsv -o scores.tsv", "structure -i refs/ -o results/bench",
               "screen -i results/screen --labels labels.tsv"),
-    "bench pairs": ("-i pairs.tsv -o scores.tsv", "-i pairs.tsv --mode concat -o contacts.tsv",
-                    "-i ids.tsv --fasta proteins.fa --model af2 af2m -o results/pairs"),
+    "bench pairs": ("-i pairs.tsv -o scores.tsv", "-i pairs.tsv --mode concat -o contacts.tsv"),
     "bench structure": ("-i refs/ -o results/bench", "-i complex.cif --chains A B --model boltz-2 -o results/ab"),
     "bench screen": ("-i results/screen --labels labels.tsv", "-i results/screen --baseline results/direct -o metrics.json"),
-    "msa": ("-i query.fa target.fa -o alignments", "-i proteins.fa --msa-server local colabfold -o shared",
-            "-i proteins.fa --msa-dir alignments --msa-offline -o local"),
-    "trim": ("-q query.fa -t target.fa --msa-dir alignments -o trimmed",),
-    "infer": ("-q query.fa -t target.fa --model af2m --msa-dir alignments -o predictions",
-              "-q query.fa -t target.fa --model ef2-fast -o predictions-fast"),
+    "msa": ("-i pairs.tsv -o alignments", "-i proteins.fa --msa-server local colabfold -o shared",
+            "-i proteins.fa --msa-dir alignments --msa-offline -o local",
+            "add --msa-dir msa1 msa2 --msa-out merged"),
+    "msa add": ("--msa-dir msa1 msa2 --msa-out merged", "--msa-dir msa1,msa2 --msa-dir msa3 -o merged"),
+    "trim": ("-i pairs.tsv --msa-dir alignments -o cropped",),
+    "infer": ("-i pairs.tsv --model af2m --msa-dir alignments -o predictions",
+              "-i pairs.tsv --model ef2-fast -o predictions-fast"),
     "score": ("--result-dir results/pair", "-i predictions -o scores.csv"),
-    "export": ("-q query.fa -t targets.fa --msa-dir alignments -o inputs.json",
+    "export": ("-i pairs.tsv --msa-dir alignments -o inputs.json",
                "--pairs pairs.tsv --msa-dir alignments --format boltz -o inputs/"),
     "models": ("", "install --model af2 af2m"),
     "models install": ("--model af2 af2m", "--model sf2 --sf-version 155m --weights-dir weights"),
@@ -92,10 +93,9 @@ def seed_value(value: str) -> int:
     return seed
 
 
-def add_pair_inputs(parser, *, single=False):
-    source = "单条蛋白质序列" if single else "一条或多条蛋白质序列"
-    parser.add_argument("-q", "--query", type=Path, required=True, metavar="FASTA", help=f"查询链，{source}")
-    parser.add_argument("-t", "--target", type=Path, required=True, metavar="FASTA", help=f"目标链，{source}")
+def add_pair_inputs(parser):
+    parser.add_argument("-i", "--input", "--pairs", type=Path, required=True, metavar="PAIRS.tsv",
+                        help="逐行读取配对表，前两列为蛋白质序列，第三列可选 0/1 标签")
 
 
 def add_result_dir(parser, *, required=True, help_text="结果目录，重复运行时复用已完成的预测"):
@@ -225,9 +225,9 @@ def add_msa_search_options(group, *, standalone=False):
     group.add_argument(
         *(("-n", "--cpu") if standalone else ("--msa-cpu",)),
         type=positive_int,
-        default=config.MSA_WORKERS,
+        default=config.MSA_WORKERS if standalone else None,
         metavar="N",
-        help="比对总并发上限，默认 %(default)s，公共 ColabFold 最多占用 1 个名额",
+        help=f"比对总并发上限，默认 {config.MSA_WORKERS}，公共 ColabFold 最多占用 1 个名额",
     )
     group.add_argument(
         "--timeout" if standalone else "--msa-timeout",
@@ -251,7 +251,7 @@ def add_msa_options(parser, *, cached_only=False):
 
 
 def add_crop_options(parser, *, batch=False):
-    concurrency = "，批量裁剪并发链数由 --msa-cpu 控制" if batch else ""
+    concurrency = "。批量裁剪按可用 CPU 自动并发，显式指定 --msa-cpu 可覆盖" if batch else ""
     parser.add_argument(
         "--crop",
         "--trim-disorder",
@@ -326,6 +326,11 @@ def configure_contacts(parser, args, option):
 
 
 def validate_prediction_args(parser, args):
+    if hasattr(args, "msa_cpu"):
+        # Only an explicit --msa-cpu overrides local crop parallelism. Keep
+        # the default for remote requests independent of the machine size.
+        args.crop_workers = args.msa_cpu
+        args.msa_cpu = args.msa_cpu or config.MSA_WORKERS
     models = [args.model] if isinstance(args.model, str) else (args.model or [])
     selected = config.selected_models([*models, *(getattr(args, "refine_model", None) or [])])
     # A crop can need a search even if all prediction checkpoints are sequence-only.

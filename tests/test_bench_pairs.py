@@ -52,7 +52,7 @@ for name, pair in queries.items():
 
 @pytest.mark.parametrize("text,error", [
     ("G,G,2", "label"), ("G,G,0.0", "label"), ("G,G,1,x", "protein1"),
-    ("G,,1", "protein1"), ("P42,G,1", "--fasta"), ("protein1,protein2,label\n", "No labelled"),
+    ("G,,1", "protein1"), ("P42,G,1", "ungapped protein"), ("protein1,protein2,label\n", "No input"),
 ])
 def test_invalid_inputs_fail_before_work(tmp_path, text, error):
     path = tmp_path / "test.CSV"
@@ -61,34 +61,22 @@ def test_invalid_inputs_fail_before_work(tmp_path, text, error):
         read_pairs(path)
 
 
-def test_fasta_lookup_order_and_strict_labels(tmp_path):
-    fasta = tmp_path / "seq"
-    fasta.mkdir()
-    (fasta / "x.fa").write_text(">one\ng\n")
-    (fasta / "y.faa").write_text(">two description\nAC\n")
+def test_table_order_and_strict_labels(tmp_path):
     path = tmp_path / "data.txt"
-    path.write_text("\ufeffProtein1  protein2 label\n\nx   y 1\ntwo one 0\none two 0\n")
-    rows, pairs = read_pairs(path, fasta)
+    path.write_text("\ufeffProtein1  protein2 label\n\ng   AC 1\nAC G 0\nG AC 0\n")
+    rows, pairs = read_pairs(path)
     assert list(pairs.values()) == [("G", "AC"), ("AC", "G")]
     assert rows[0][0] == rows[2][0] and rows[1][0] != rows[2][0]
     assert [r["label"] for _, r in rows] == ["1", "0", "0"]
-    path.write_text("missing two 1")
-    with pytest.raises(ValueError, match="missing FASTA ID"):
-        read_pairs(path, fasta)
-    path.write_text("x two 1")
-    (fasta / "z.fa").write_text(">x\nTC\n")
-    with pytest.raises(ValueError, match="Conflicting"):
-        read_pairs(path, fasta)
 
 
 def test_csv_all_models_single_sequence_and_resume(tmp_path):
-    (tmp_path / "cases.csv").write_text('protein1,protein2,label\n"a",b,1\nb,c,0\na,c,1\n')
-    (tmp_path / "seqs.fa").write_text(">a\nG\n>b\nG\n>c\nG\n")
+    (tmp_path / "cases.csv").write_text('protein1,protein2,label\n"g",G,1\nG,g,0\ng,g,1\n')
     for binary in ("cf-af2", "cf-ef2", "cf-af3"):
         make_runner(tmp_path / binary, FAKE_CUDA + '\nassert "--a3m" not in flags\n')
     apple_backend(tmp_path)
     args = ["bench", "--no-msa", "-i", "cases.csv", "-o", "scores.tsv", "--model", "all", "--seed", "4", "5", "4",
-            "--fasta", "seqs.fa", "--cuda-dir", ".", "--simplefold2-python", str(tmp_path / "apple")]
+            "--cuda-dir", ".", "--simplefold2-python", str(tmp_path / "apple")]
     run = run_cli(tmp_path, *args)
     root = tmp_path / "scores.work"
     assert run.returncode == 0, run.stderr + (root / "bench_tasks.tsv").read_text()
@@ -96,13 +84,14 @@ def test_csv_all_models_single_sequence_and_resume(tmp_path):
     table = read_table(tmp_path / "scores.tsv")
     assert list(table[0])[:3] == ["protein1", "protein2", "label"]
     assert [(r["protein1"], r["protein2"], r["label"]) for r in table] == [
-        ("a", "b", "1"), ("b", "c", "0"), ("a", "c", "1")]
+        ("g", "G", "1"), ("G", "g", "0"), ("g", "g", "1")]
     assert len({tuple(r.values())[3:] for r in table}) == 1
     assert float(table[0]["simplefold2_iptm"]) == pytest.approx(0.7)
     assert float(table[0]["simplefold2_mean_plddt"]) == 90
     assert float(table[0]["simplefold2_gpde"]) == 2.2
     assert float(table[0]["simplefold2_has_clash"]) == 0
     assert float(table[0]["simplefold2_ipsae"]) == float(table[0]["af2_ipsae"]) > 0
+    assert all(table[0][f"{model}_ccc"] == "1" for model in config.MODELS)
     assert table[0]["af2_ptm"] == ""
     assert "af2_ranking_score" not in table[0]
     assert all(float(table[0]["boltz-2_" + key]) >= 0 for key in COMMON[3:])
@@ -113,6 +102,7 @@ def test_csv_all_models_single_sequence_and_resume(tmp_path):
     assert all(r["inference"] == "reused" for r in read_table(root / "bench_tasks.tsv"))
     assert (tmp_path / "requests").read_text().strip() == "4,5 pair_000000001"
     assert float(read_table(tmp_path / "scores.tsv")[0]["simplefold2_ipsae"]) == 0
+    assert all(row["ccc"] == "1" for row in read_table(root / "bench_tasks.tsv"))
     assert all((root / r["log"]).is_file() for r in read_table(root / "bench_tasks.tsv"))
     (root / "pairs/pair_000000001/infer/simplefold2_seed-5/fold_confidences.json").write_bytes(b"corrupted")
     recovered = run_cli(tmp_path, *args)

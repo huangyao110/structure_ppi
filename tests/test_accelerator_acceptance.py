@@ -13,9 +13,8 @@ from test_infer_cuda import read_table, run_cli
 
 def inputs(root, *, with_msa=True):
     query, target = (config.DOCTOR_SAMPLE_CHAINS[role] for role in ("query", "target"))
-    (root / "q.fa").write_text(f">query\n{query}\n")
-    (root / "t.fa").write_text(f">short\n{target}\n>longer\n{target * 3}\n")
-    args = ["-q", "q.fa", "-t", "t.fa"]
+    (root / "input.tsv").write_text(f"{query}\t{target}\n{query}\t{target * 3}\n")
+    args = ["-i", "input.tsv"]
     if not with_msa:
         return args
     for i, seq in enumerate((query, target, target * 3)):
@@ -66,9 +65,9 @@ def sf_compare(reference, candidate):
 
 
 def labelled_run(root, devices, model, *options):
-    (root / "proteins.fa").write_text((root / "q.fa").read_text() + (root / "t.fa").read_text())
-    (root / "pairs.tsv").write_text("query\tshort\t1\nquery\tlonger\t0\nquery\tshort\t0\n")
-    run = run_cli(root, "bench", "-i", "pairs.tsv", "--fasta", "proteins.fa", "--model", model,
+    q, t = config.DOCTOR_SAMPLE_CHAINS.values()
+    (root / "pairs.tsv").write_text(f"{q}\t{t}\t1\n{q}\t{t * 3}\t0\n{q}\t{t}\t0\n")
+    run = run_cli(root, "bench", "-i", "pairs.tsv", "--model", model,
                   "--devices", devices, "--msa-dir", "cache", "--msa-offline", "-o", "labelled", *options)
     assert run.returncode == 0, run.stdout + run.stderr
     table = read_table(root / "labelled/bench.tsv")
@@ -144,7 +143,8 @@ def test_python_esmfold2_embedding_reuse_and_scores(tmp_path):
         (tmp_path / f"{name}.fa").write_text(f">{name}\n{seq}\n")
     opts = ["--model", "esmfold2", "--backend", "python", "--esm-python", os.environ["STRUCTPPI_TEST_ESM_PYTHON"],
             "--esm-cache-dir", "embeddings", "--no-msa"]
-    pair = ["-q", "query.fa", "-t", "target.fa"]
+    (tmp_path / "input.tsv").write_text("\t".join(config.DOCTOR_SAMPLE_CHAINS.values()) + "\n")
+    pair = ["-i", "input.tsv"]
     run = run_cli(tmp_path, "run", *pair, *opts, "--seed", "1", "2", "-o", "direct")
     assert run.returncode == 0, run.stdout + run.stderr
     cached, = (tmp_path / "embeddings").glob("*.pt")
@@ -177,10 +177,10 @@ def test_real_contact_maps_skip_structure_and_resume(tmp_path):
     measured_run(tmp_path, "screen", args, devices, "contacts")
     assert json.loads((out / "screen_metrics.json").read_bytes())["reused"] == len(rows)
 
-    (tmp_path / "all.fa").write_text((tmp_path / "q.fa").read_text() + (tmp_path / "t.fa").read_text())
-    (tmp_path / "pairs.tsv").write_text("query longer 1\nquery short 0\n")
+    q, t = config.DOCTOR_SAMPLE_CHAINS.values()
+    (tmp_path / "pairs.tsv").write_text(f"{q} {t * 3} 1\n{q} {t} 0\n")
     labelled = tmp_path / "labelled"
-    run = run_cli(tmp_path, "bench", "pairs", "--mode", "concat", "-i", "pairs.tsv", "--fasta", "all.fa",
+    run = run_cli(tmp_path, "bench", "pairs", "--mode", "concat", "-i", "pairs.tsv",
                   "--cuda-dir", os.environ["STRUCTPPI_TEST_CONTACT_CUDA_DIR"], "--reuse-from", str(out),
                   "-o", str(labelled))
     assert run.returncode == 0, run.stdout + run.stderr

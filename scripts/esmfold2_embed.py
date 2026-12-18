@@ -1,6 +1,6 @@
 """Stage 1 of ESMFold2: run the ESMC 6B PLM and cache per-complex embeddings.
 
-For every query×target pair this builds the model input, runs the language
+For each listed pair this builds the model input, runs the language
 model once to produce ``lm_hidden_states`` ``[1, L, 81, D]``, and writes a
 ``<name>.pt`` cache that :mod:`esmfold2_fold` consumes. The folding trunk stays on the CPU during embedding with the Biohub backend.
 """
@@ -38,8 +38,7 @@ logger = logging.getLogger(__name__)
 
 
 def run_embed(
-    query_file: Path,
-    target_file: Path,
+    pair_file: Path | None,
     output_dir: Path,
     model_path: str,
     esmc_path: str | None,
@@ -60,7 +59,7 @@ def run_embed(
     model = None
     total = done = 0
     if specs is None:
-        specs = iter_pairs(query_file, target_file, a3m_dir, use_msa)
+        specs = iter_pairs(pair_file, a3m_dir, use_msa)
     for spec in specs:
         total += 1
         cache_path = output_dir / f"{spec.name}{config.EMBED_CACHE_SUFFIX}"
@@ -145,8 +144,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="ESMFold2 stage 1: compute & cache ESMC embeddings per complex"
     )
-    parser.add_argument("-q", "--query", required=True, help="Query FASTA")
-    parser.add_argument("-t", "--target", required=True, help="Target FASTA")
+    parser.add_argument("-i", "--input", type=Path, required=True, help="Pair table (protein1, protein2, optional label)")
     parser.add_argument(
         "-o", "--output", required=True, help="Embedding cache output directory"
     )
@@ -163,7 +161,7 @@ def main() -> int:
         help="Dir containing ccd.pkl (default: the --model dir)",
     )
     parser.add_argument(
-        "-a3m", "--a3m-dir", default=None,
+        "-a3m", "--a3m-dir", "--msa-dir", default=None,
         help="Root of precomputed MSA dirs (0.a3m); used when --msa",
     )
     msa_group = parser.add_mutually_exclusive_group()
@@ -191,8 +189,7 @@ def main() -> int:
         format="%(asctime)s - %(levelname)s - %(message)s",
     )
     return run_embed(
-        query_file=Path(args.query),
-        target_file=Path(args.target),
+        pair_file=args.input,
         output_dir=Path(args.output),
         model_path=args.model,
         esmc_path=args.esmc,

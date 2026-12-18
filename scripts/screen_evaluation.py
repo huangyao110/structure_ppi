@@ -8,11 +8,11 @@ from pathlib import Path
 from statistics import median
 
 if __package__:
-    from .pair_inputs import chain_index, fasta_lookup, screen_pair_name, table_rows
+    from .pair_inputs import chain_index, fasta_lookup, row_pair_index, screen_pair_name, table_rows
     from .utils import read_json, sha256_str, write_json
     from . import cli_options as cli, config
 else:
-    from pair_inputs import chain_index, fasta_lookup, screen_pair_name, table_rows
+    from pair_inputs import chain_index, fasta_lookup, row_pair_index, screen_pair_name, table_rows
     from utils import read_json, sha256_str, write_json
     import cli_options as cli
     import config
@@ -30,6 +30,7 @@ def label_map(path, plan, fasta):
         if len(labels) != len(rows):
             raise ValueError("Expected one binary label per unique pair")
         return labels
+    by_row = row_pair_index(plan) if plan["settings"].get("pairing") == "rows" else None
     indices = [chain_index(plan[role]) for role in ("queries", "targets")]
     lookup = fasta_lookup(fasta, rows) if fasta else None
     labels = {}
@@ -51,8 +52,13 @@ def label_map(path, plan, fasta):
                 digest = next(iter(matches), None)
             if digest not in positions:
                 raise ValueError(f"{path}:{line}: protein {value!r} not found in the screen inputs")
-            ids.append(positions[digest])
-        name = screen_pair_name(*ids, len(plan["targets"]))
+            ids.append(digest if by_row is not None else positions[digest])
+        if by_row is None:
+            name = screen_pair_name(*ids, len(plan["targets"]))
+        else:
+            name = by_row.get(tuple(ids))
+            if name is None:
+                raise ValueError(f"{path}:{line}: pair not found in the screen inputs")
         label = int(fields[2])
         if labels.setdefault(name, label) != label:
             raise ValueError(f"{path}:{line}: conflicting labels for {name}")
@@ -115,6 +121,7 @@ def evaluate(root, *, labels=None, baseline=None, k=None, fasta=None):
     if baseline:
         direct_plan = read_json(baseline / "pair_plan.json")
         if (direct_plan["settings"]["mode"] != "run"
+                or plan["settings"].get("pairing") != direct_plan["settings"].get("pairing")
                 or any(plan[key] != direct_plan[key] for key in ("queries", "targets"))):
             raise ValueError("Direct baseline must use the same ordered input records")
         models, jobs = prediction_results(baseline, candidates)

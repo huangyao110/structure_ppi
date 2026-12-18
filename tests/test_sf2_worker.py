@@ -205,7 +205,7 @@ def test_steps_forwarded_and_incompatible_resume_preserves_scores(tmp_path):
         rejected = run_cli(tmp_path, *bench, *changed)
         assert rejected.returncode != 0 and "settings changed" in rejected.stderr
         assert (root / "bench.tsv").read_bytes() == original
-    single = run_cli(tmp_path, "run", "-q", "query.fa", "-t", "target.fa", "--no-msa", "-o", "single",
+    single = run_cli(tmp_path, "run", "-i", "input.tsv", "--no-msa", "-o", "single",
                      *opts, "--sf-steps", "64")
     assert single.returncode == 0, single.stderr
     assert "--sf-steps 64" in (tmp_path / "single/infer.log").read_text()

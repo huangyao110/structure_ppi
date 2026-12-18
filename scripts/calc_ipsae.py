@@ -31,6 +31,7 @@ SCORE_COLUMNS = {
     "cLIS": "clis",
     "iLIS": "ilis",
     "reactifpTM": "reactifptm",
+    "CCC": "ccc",
 }
 
 
@@ -79,7 +80,10 @@ def read_ipsae(file: Path):
         for line in stream:
             fields = line.split()
             if fields and fields[columns["Type"]] == "max":
-                return {label: float(fields[columns[key]]) for key, label in SCORE_COLUMNS.items()}
+                scores = {label: float(fields[columns[key]]) for key, label in SCORE_COLUMNS.items()}
+                if not math.isnan(scores["ccc"]):
+                    scores["ccc"] = int(fields[columns["CCC"]])
+                return scores
     raise ValueError(f"No chain-pair summary in {file}")
 
 
@@ -308,7 +312,7 @@ def main(argv=None, *, pool=None, emit=print, requested=None):
         else:
             emit(message)
 
-    parser = cli.command_parser("score", "汇总 ipSAE、pDockQ2、iLIS 和 reactifpTM 等界面评分",
+    parser = cli.command_parser("score", "汇总 ipSAE、pDockQ2、iLIS、reactifpTM 和 CCC 等界面评分",
                                 usage="%(prog)s (--result-dir DIR | -i INPUT -o OUTPUT) [选项]")
     parser.add_argument("-i", "--input",
                         help="推理输出根目录，每个子目录包含结构和置信度文件")

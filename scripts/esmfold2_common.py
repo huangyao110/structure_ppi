@@ -132,37 +132,21 @@ class ComplexSpec:
         return ((self.query_seq, self.query_msa), (self.target_seq, self.target_msa), *self.extra_chains)
 
 
-def iter_pairs(
-    query_file: Path,
-    target_file: Path,
-    a3m_dir: Optional[Path],
-    use_msa: bool,
-) -> Iterator[ComplexSpec]:
-    """Yield a :class:`ComplexSpec` for every query×target combination.
-
-    With ``use_msa`` the function attaches the precomputed ``0.a3m`` whenever a
-    matching sequence hash exists and silently falls back to single-sequence
-    when it does not (the user wants missing-MSA pairs folded, not skipped).
-    With ``use_msa=False`` no MSA is attached regardless of availability.
-    """
+def iter_pairs(pair_file: Path, a3m_dir: Optional[Path], use_msa: bool) -> Iterator[ComplexSpec]:
+    """Use the same ordered rows as the integrated predictor."""
     if __package__:
         from .msa_cache import find_cached_alignments
-        from .utils import protein_records, safe_id
+        from .pair_inputs import prediction_rows
     else:
         from msa_cache import find_cached_alignments
-        from utils import protein_records, safe_id
+        from pair_inputs import prediction_rows
 
-    queries = protein_records(Path(query_file))
-    targets = protein_records(Path(target_file))
+    rows = prediction_rows(Path(pair_file))
     if use_msa and a3m_dir is None:
-        raise ValueError("--msa requested but no --a3m-dir was provided")
-    paths = find_cached_alignments(Path(a3m_dir), (s for _, s in queries + targets)) if use_msa else {}
-    pair_count = 0
-    for query_id, q_seq in queries:
-        for target_id, t_seq in targets:
-            pair_count += 1
-            name = f"complex_{pair_count:04d}_{safe_id(query_id)}_{safe_id(target_id)}"
-            yield ComplexSpec(name, query_id, target_id, q_seq, t_seq, paths.get(q_seq), paths.get(t_seq))
+        raise ValueError("--msa requested but no --msa-dir was provided")
+    paths = find_cached_alignments(Path(a3m_dir), (s for _, pair in rows for s in pair)) if use_msa else {}
+    for i, (_, (q, t)) in enumerate(rows, 1):
+        yield ComplexSpec(f"pair_{i:09d}", "query", "target", q, t, paths.get(q), paths.get(t))
 
 
 def build_spi(spec: ComplexSpec, api: dict, max_msa_sequences: int = config.ESMFOLD2_MAX_MSA_SEQUENCES):

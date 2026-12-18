@@ -41,7 +41,7 @@ def test_single_pair_progress_stays_out_of_reports(tmp_path, monkeypatch, comman
     make_inputs(tmp_path)
     make_runner(tmp_path / "cf-af2", FAKE_CUDA)
     monkeypatch.setenv("STRUCTPPI_PROGRESS", "1")
-    args = [command, "-q", "query.fa", "-t", "target.fa", "--no-msa", "--model", "af2", "--cuda-dir", ".",
+    args = [command, "-i", "input.tsv", "--no-msa", "--model", "af2", "--cuda-dir", ".",
             "--seed", "3", "4", "3", output, "results"]
     result = run_cli(tmp_path, *args)
     assert result.returncode == 0, result.stdout + result.stderr

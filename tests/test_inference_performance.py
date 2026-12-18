@@ -83,7 +83,7 @@ def pair_args(tmp_path):
     path = tmp_path / "shared, msa/legacy/0.a3m"
     path.parent.mkdir(parents=True)
     path.write_text(">q\nG\n")
-    return ("run", "-q", "query.fa", "-t", "target.fa", "--result-dir", "out",
+    return ("run", "-i", "input.tsv", "--result-dir", "out",
             "--cuda-dir", ".", "--msa-dir", "shared, msa", "--msa-server", "http://127.0.0.1:1")
 
 
@@ -162,13 +162,13 @@ assert report.exists()
 
 def test_shared_cache_is_read_only_and_only_missing_chains_are_fetched(tmp_path):
     make_inputs(tmp_path)
-    (tmp_path / "target.fa").write_text(">t\nV\n")
+    (tmp_path / "input.tsv").write_text("G V\n")
     shared = tmp_path / "shared"
     shared.mkdir()
     (shared / "0.a3m").write_text(">q\nG\n")
     make_runner(tmp_path / "cf-af3", FAKE_CUDA.replace('GLY B', 'VAL B').replace('"G:G"', '"G:V"').replace('== "G"', 'in ("G", "V")'))
     with serve_msa() as server:
-        run = run_cli(tmp_path, "run", "-q", "query.fa", "-t", "target.fa", "--model", "boltz-2",
+        run = run_cli(tmp_path, "run", "-i", "input.tsv", "--model", "boltz-2",
                       "--cuda-dir", ".", "--msa-dir", "shared", "--msa-server", server.url, "-o", "out")
         assert not run.returncode, run.stdout + run.stderr
         assert server.submitted == ["V"]
@@ -392,7 +392,7 @@ def test_esm_stages_only_load_on_cache_miss(tmp_path, monkeypatch):
     monkeypatch.setattr(embed, "save_embed_cache", lambda path, **kwargs: path.write_bytes(b"embedding"))
     monkeypatch.setattr(fold, "load_embed_cache", lambda *args: dict(features={}, chain_infos=[], lm_hidden_states=1))
     make_inputs(tmp_path)
-    inputs = dict(query_file=tmp_path / "query.fa", target_file=tmp_path / "target.fa", output_dir=tmp_path / "embeds",
+    inputs = dict(pair_file=tmp_path / "input.tsv", output_dir=tmp_path / "embeds",
                   model_path="model", esmc_path="lm", ccd_cache=None, a3m_dir=None, use_msa=False, seed=None,
                   device="cpu", esmc_precision="bf16", max_msa_sequences=1, overwrite=False)
     options = dict(embed_dir=inputs["output_dir"], output_dir=tmp_path / "fold", model_path="model", ccd_cache=None,

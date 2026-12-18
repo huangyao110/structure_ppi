@@ -92,7 +92,9 @@ def test_chain_reuse_distinguishes_msa_content_and_preserves_roles(tmp_path, syn
     assert not list(tmp_path.glob(".trim-*"))
 
 
-def test_rejected_pair_cannot_seed_a_new_case(tmp_path, synthetic_crops):
+def test_rejected_pair_cannot_seed_a_new_case(tmp_path, synthetic_crops, monkeypatch):
+    # Isolate pair verification from the independent, valid cross-run cache.
+    monkeypatch.setenv("STRUCTPPI_CROP_CACHE", "off")
     from scripts.trim_disorder import trim_pair, trim_session
 
     paths, calls = synthetic_crops
@@ -232,3 +234,52 @@ def test_single_chain_can_finish_before_partner_msa(tmp_path, monkeypatch, synth
     case_pipeline.run_cases(tmp_path, refs, rows, [object()], SimpleNamespace(score_workers=1), None, None,
                             prepare=prepare, predict_cases=predict, transform=crop)
     assert calls == [a, b] and rows[key][0]["status"] == "ok"
+
+
+def test_standalone_chain_survives_session_without_partner(tmp_path, synthetic_crops, monkeypatch):
+    from scripts import config
+    from scripts.trim_disorder import trim_session
+
+    paths, calls = synthetic_crops
+    chain = next(iter(paths))
+    with trim_session(tmp_path, 1) as session:
+        session.prefetch(chain, paths[chain]).result()
+    assert not list(tmp_path.glob(".trim-chains-*"))
+    with trim_session(tmp_path, 1) as session:
+        assert session.prefetch(chain, paths[chain]).result().cached
+    monkeypatch.setattr(config, "DISOPRED_PROFILE_ROWS", 512)
+    with trim_session(tmp_path, 1) as session:
+        assert not session.prefetch(chain, paths[chain]).result().cached
+    assert calls == [chain, chain]
+
+
+def test_concurrent_sessions_compute_one_copy(tmp_path, synthetic_crops):
+    from scripts.trim_disorder import trim_session
+
+    paths, calls = synthetic_crops
+    chain = next(iter(paths))
+    with trim_session(tmp_path, 1) as first, trim_session(tmp_path, 1) as second:
+        jobs = [s.prefetch(chain, paths[chain]) for s in (first, second)]
+        results = [job.result(timeout=5) for job in jobs]
+        assert sum(r.cached for r in results) == 1
+        assert results[0].digests == results[1].digests
+        assert results[0].directory != results[1].directory
+    assert calls == [chain]
+
+
+def test_verified_legacy_pair_populates_cache_and_unwritable_cache_is_optional(tmp_path, synthetic_crops, monkeypatch):
+    from scripts.trim_disorder import trim_pair
+
+    paths, calls = synthetic_crops
+    a, b, *_ = paths
+    root = tmp_path / "old"
+    blocked = tmp_path / "file"
+    blocked.touch()
+    with monkeypatch.context() as old:
+        old.setenv("STRUCTPPI_CROP_CACHE", str(blocked))
+        trim_pair((a, b), [paths[a], paths[b]], root)
+    assert sorted(calls) == [a, b]
+    calls.clear()
+    trim_pair((a, b), [paths[a], paths[b]], root)
+    trim_pair((b, a), [paths[b], paths[a]], tmp_path / "new")
+    assert calls == []

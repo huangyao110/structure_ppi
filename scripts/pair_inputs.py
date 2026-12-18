@@ -84,6 +84,28 @@ def sequence_pairs(path, fasta=None, *, optional_label=False):
             except KeyError as exc:
                 raise ValueError(f"{path}:{number}: missing FASTA ID {exc}") from exc
         else:
-            sequences = tuple(protein_sequence(v, f"{path}:{number}: {column} (use --fasta for IDs)")
+            sequences = tuple(protein_sequence(v, f"{path}:{number}: {column}")
                               for column, v in zip(COLUMNS[:2], fields[:2]))
         yield fields, sequences
+
+
+def prediction_rows(path):
+    """One ordered pair per data row, with the optional label kept out of prediction identity."""
+    if path.suffix.lower() in (".fa", ".faa", ".fasta", ".fas"):
+        raise ValueError("FASTA is not a pair table. Use -i pairs.tsv (protein1, protein2, optional label)")
+    return list(sequence_pairs(path.expanduser(), optional_label=True))
+
+
+def prediction_columns(rows):
+    queries = [(fields[0], seqs[0]) for fields, seqs in rows]
+    targets = [(fields[1], seqs[1]) for fields, seqs in rows]
+    labels = [fields[2] if len(fields) == 3 else "" for fields, _ in rows]
+    return queries, targets, labels
+
+
+def row_pair_index(plan):
+    """Index the first occurrence of each pair in a row-based run or screen."""
+    index = {}
+    for i, ((_, q), (_, t)) in enumerate(zip(plan["queries"], plan["targets"], strict=True), 1):
+        index.setdefault((q, t), f"pair_{i:09d}")
+    return index

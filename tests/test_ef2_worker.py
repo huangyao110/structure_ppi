@@ -149,7 +149,7 @@ def test_variant_switches_resident_weights_and_preserves_seed_reuse(tmp_path):
 def test_fast_only_skips_msa_and_rejects_explicit_msa(tmp_path):
     install(tmp_path)
     make_inputs(tmp_path)
-    args = ("-q", "query.fa", "-t", "target.fa", "--model", "esmfold2.1-fast", "ef2-fast",
+    args = ("-i", "input.tsv", "--model", "esmfold2.1-fast", "ef2-fast",
             "--cuda-dir", ".", "--weights-dir", "weights")
     with serve_msa() as server:
         for cmd in ("run", "infer"):
@@ -165,10 +165,9 @@ def test_fast_only_skips_msa_and_rejects_explicit_msa(tmp_path):
 
 def test_fast_screen_requests_msa_only_for_shortlisted_sequences(tmp_path):
     install(tmp_path)
-    (tmp_path / "q.fa").write_text(">q\nG\n")
-    (tmp_path / "t.fa").write_text(">first\nG\n>second\nGG\n")
+    (tmp_path / "input.tsv").write_text("G G\nG GG\n")
     with serve_msa() as server:
-        args = ("screen", "-q", "q.fa", "-t", "t.fa", "-o", "out", "--top-k", "1",
+        args = ("screen", "-i", "input.tsv", "-o", "out", "--top-k", "1",
                 "--model", "esmfold2.1-fast", "--refine-model", "esmfold2.1", "ef2-fast",
                 "--cuda-dir", ".", "--weights-dir", "weights", "--msa-server", server.url)
         run = run_cli(tmp_path, *args)
@@ -299,7 +298,7 @@ def test_reuse_from_skips_bad_outputs_without_repairing_source(tmp_path):
 def test_single_pair_seeds_reuse_worker_even_with_seed_limit_one(tmp_path):
     install(tmp_path)
     make_inputs(tmp_path)
-    run = run_cli(tmp_path, "infer", "-q", "query.fa", "-t", "target.fa", "--no-msa", "--output", "folds",
+    run = run_cli(tmp_path, "infer", "-i", "input.tsv", "--no-msa", "--output", "folds",
                   "--model", "esmfold2", "--cuda-dir", ".", "--weights-dir", "weights",
                   "--seed", "17", "41", "--seed-batch-size", "1")
     assert not run.returncode, run.stdout + run.stderr

@@ -26,13 +26,12 @@ def script_cif():
 
 
 def setup_batch(root):
-    (root / "q.fa").write_text(">q\nG\n")
-    (root / "t.fa").write_text(">first\nA\n>duplicate\nA\n>other\nC\n")
+    (root / "input.tsv").write_text("G A\nG A\nG C\n")
     make_runner(root / "cf-af3", FAKE_CUDA.replace('== "G:G"', 'in ("G:A", "G:C")')
                 .replace('== "G"', 'in ("G", "A", "C")') + '''
 out.write_text(out.read_text().replace("GLY B", "ALA B" if flags["--sequence"] == "G:A" else "CYS B"))
 ''')
-    return ["-q", "q.fa", "-t", "t.fa", "--cuda-dir", ".", "-o", "out"]
+    return ["-i", "input.tsv", "--cuda-dir", ".", "-o", "out"]
 
 
 def test_multirecord_run_offline_and_recovery(tmp_path):
@@ -91,7 +90,7 @@ for name, pair in queries.items():
         run = run_cli(tmp_path, *args)
         assert run.returncode == 0, run.stdout + run.stderr
         rows = read_table(root / "screen.tsv")
-        assert [r["target"] for r in rows if r["selected"] == "1"] == ["first", "other"]
+        assert [r["target"] for r in rows if r["selected"] == "1"] == ["A", "C"]
         assert rows[-1]["canonical_pair"] == rows[0]["pair"] and rows[-1]["inference"] == "alias"
         assert sorted(server.submitted) == ["A", "C", "G"]
         assert all((root / "selected" / r["pair"] / "af/summary.tsv").exists() for r in rows[:2])

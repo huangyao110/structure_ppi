@@ -41,6 +41,8 @@ include = [
     "/scripts/environment.py",
     "/scripts/managed_tools.py",
     "/scripts/crop_tools.py",
+    "/scripts/crop_cache.py",
+    "/scripts/trim_table.py",
     "/scripts/sf2_native.py",
     "/scripts/sf2_batch.py",
     "/scripts/sf2_worker.py",

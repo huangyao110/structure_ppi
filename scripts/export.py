@@ -68,7 +68,7 @@ def main(argv=None):
     parser = cli.command_parser("export", "按指定配对或全组合导出 ProteinX 或 Boltz 输入")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("-q", "--query", type=Path, help="对 query 和 target FASTA 做全组合")
-    mode.add_argument("-p", "--pairs", type=Path, help="只导出表中配对，可用两列或附加 0/1 标签")
+    mode.add_argument("-i", "--input", "-p", "--pairs", dest="pairs", type=Path, help="只导出表中配对，可用两列或附加 0/1 标签")
     parser.add_argument("-t", "--target", type=Path)
     parser.add_argument("-f", "--fasta", "--fasta-dir", "--fasta_dir", type=Path, help="将配对表中的 ID 映射到序列")
     parser.add_argument("--msa-dir", "-a3m", "--a3m-dir", "--a3m_dir", type=Path, required=True)

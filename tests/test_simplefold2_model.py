@@ -20,7 +20,7 @@ def test_registry_aliases_and_dry_run(tmp_path):
     assert [j.model for j in predictions(["all"], None)] == list(config.MODELS)
     assert {"protenix-v2", "protenix-mini"} <= config.MODELS.keys()
     make_inputs(tmp_path)
-    preview = run_cli(tmp_path, "run", "-q", "query.fa", "-t", "target.fa", "--dry-run",
+    preview = run_cli(tmp_path, "run", "-i", "input.tsv", "--dry-run",
                       "--model", "all", "--seed", "10", "11", "--simplefold2-python", "missing")
     count = len(config.MODELS)
     assert preview.returncode == 0 and f"{count} model(s)" in preview.stdout and f"{2 * count} predictions" in preview.stdout
@@ -65,7 +65,7 @@ def test_infer_then_score_and_forwarding(tmp_path):
     checkpoint.mkdir()
     weights = checkpoint / "model.safetensors"
     weights.write_bytes(b"initial")
-    args = ["-q", "query.fa", "-t", "target.fa", "--model", "sf2", "--no-msa",
+    args = ["-i", "input.tsv", "--model", "sf2", "--no-msa",
             "--simplefold2-python", str(tmp_path / "apple"), "--sampler", "reference", "--offload-plm",
             "--sf-model", "custom", "--cache-dir", "my cache", "--result-dir", "out"]
     infer = run_cli(tmp_path, "infer", *args)
@@ -119,7 +119,7 @@ def test_af2_ranks_and_simplefold2_refines(tmp_path, model, checkpoint):
     make_inputs(tmp_path)
     make_runner(tmp_path / "cf-af2", FAKE_CUDA)
     apple_backend(tmp_path)
-    args = ["screen", "-q", "query.fa", "-t", "target.fa", "-o", "out", "--model", model, "--top-k", "1",
+    args = ["screen", "-i", "input.tsv", "-o", "out", "--model", model, "--top-k", "1",
             "--cuda-dir", ".", "--refine-model", "sf2", "--refine-seed", "4", "5", "--no-msa",
             "--simplefold2-python", str(tmp_path / "apple")]
     root = tmp_path / "out"
@@ -155,7 +155,7 @@ def test_simplefold2_can_be_the_direct_baseline_and_refiner(tmp_path):
 def test_simplefold2_failure_is_local_to_model(tmp_path):
     make_inputs(tmp_path)
     make_runner(tmp_path / "cf-af2", FAKE_CUDA)
-    run = run_cli(tmp_path, "run", "-q", "query.fa", "-t", "target.fa", "-o", "out", "--no-msa",
+    run = run_cli(tmp_path, "run", "-i", "input.tsv", "-o", "out", "--no-msa",
                   "--model", "simplefold2", "--model", "af2", "--simplefold2-python", "missing", "--cuda-dir", ".")
     assert run.returncode == 1
     failed, ok = read_table(tmp_path / "out/tasks.tsv")

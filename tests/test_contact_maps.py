@@ -87,9 +87,8 @@ def contact_backend(tmp_path):
 
 @pytest.fixture
 def contact_run(tmp_path, contact_backend):
-    (tmp_path / "q.fa").write_text(">query\nGA\n")
-    (tmp_path / "t.fa").write_text(">long\nAGG\n>short\nA\n>dup\nAGG\n")
-    return ("screen", "--contacts", "-q", "q.fa", "-t", "t.fa", "-o", "out", *contact_backend)
+    (tmp_path / "input.tsv").write_text("GA AGG\nGA A\nGA AGG\n")
+    return ("screen", "--contacts", "-i", "input.tsv", "-o", "out", *contact_backend)
 
 
 def calls(root):
@@ -102,7 +101,7 @@ def test_both_contact_models_order_axes_alias_reuse_and_repair(tmp_path, contact
     assert not run.returncode, run.stderr + run.stdout
     rows = read_table(out / "screen.tsv")
     assert len(rows) == 6 and "iptm" not in rows[0] and "structure" not in rows[0]
-    assert [r["target"] for r in rows] == ["long", "long", "short", "short", "dup", "dup"]
+    assert [r["target"] for r in rows] == ["AGG", "AGG", "A", "A", "AGG", "AGG"]
     assert [r["model"] for r in rows] == list(config.CONTACT_MODELS) * 3
     assert all(r["inference"] == "alias" for r in rows[-2:])
     assert [r["contact_map"] for r in rows[-2:]] == [r["contact_map"] for r in rows[:2]]
@@ -336,20 +335,19 @@ def test_bench_concat_median_of_seed_maxima_and_invalid_map(tmp_path, contact_ba
 
 
 def test_bench_concat_reuses_screen_and_labelled_sources_by_sequence(tmp_path, contact_run, contact_backend):
-    (tmp_path / "q.fa").write_text(">unused\nA\n>query\nGA\n>same\nGA\n")
+    (tmp_path / "input.tsv").write_text("A AGG\nGA A\nGA AGG\nGA AGG\n")
     assert run_cli(tmp_path, *contact_run).returncode == 0
     before = calls(tmp_path)
-    (tmp_path / "seq.fa").write_text(">q\nGA\n>x\nA\n>y\nAGG\n")
-    (tmp_path / "pairs.csv").write_text("q,x,1\nq,y,0\n")
+    (tmp_path / "pairs.csv").write_text("GA,A,1\nGA,AGG,0\n")
     args = ("bench", "pairs", "--mode", "concat", "--model", "ef2.1-fast", "-i", "pairs.csv",
-            "--fasta", "seq.fa", *contact_backend)
+            *contact_backend)
     run = run_cli(tmp_path, *args, "-o", "scores.tsv", "--reuse-from", "out/screen.tsv")
     assert run.returncode == 0, run.stderr + run.stdout
     rows = read_table(tmp_path / "scores.work/bench_tasks.tsv")
     assert all(r["inference"] == "reused" for r in rows)
     assert calls(tmp_path) == before
     assert [float(r["score"]) for r in rows] == pytest.approx([1 - 2 / 9, 1 - 2 / 25])
-    (tmp_path / "pairs.csv").write_text("q,y,0\nq,x,1\n")
+    (tmp_path / "pairs.csv").write_text("GA,AGG,0\nGA,A,1\n")
     again = run_cli(tmp_path, *args, "-o", "other", "--reuse-from", "scores.tsv")
     assert again.returncode == 0, again.stderr + again.stdout
     assert calls(tmp_path) == before

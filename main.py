@@ -18,8 +18,8 @@ SUBCOMMANDS = {
     "run": ("workflow", "从序列到结构预测和界面评分，支持单对和批量运行"),
     "screen": ("screen", "提取链间接触图，或按 ipTM 初筛并复筛"),
     "bench": ("bench", "pairs 表格评分、structure 结构基准、screen 离线筛选评估"),
-    "msa": ("msa", "生成、导入或复用序列比对"),
-    "trim": ("trim_disorder", "根据已有比对裁剪无序末端"),
+    "msa": ("msa", "生成或复用序列比对，msa add 可合并多个比对目录"),
+    "trim": ("trim_disorder", "按已有比对裁剪单对或整张配对表，批量导出 TSV 和 MSA 目录"),
     "infer": ("infer_cuda", "用指定模型进行结构预测"),
     "score": ("calc_ipsae", "对项目结果或外部预测目录计算界面评分"),
     "export": ("export", "按指定配对或全组合导出 ProteinX 或 Boltz 输入"),
@@ -38,7 +38,7 @@ ALIASES = {
     **{name: ("doctor", "create") for name in ("create", *config.CREATE_ALIASES)},
 }
 LEGACY_STAGES = {
-    "esmfold2-embed": ("esmfold2_embed", "-q query.fa -t target.fa -m weights/esmfold2 -o embeddings --no-msa"),
+    "esmfold2-embed": ("esmfold2_embed", "-i pairs.tsv -m weights/esmfold2 -o embeddings --no-msa"),
     "esmfold2-fold": ("esmfold2_fold", "-i embeddings -m weights/esmfold2 -o predictions"),
 }
 
@@ -72,7 +72,9 @@ def run_subcommand(sub_cmd: str, script_args: list[str]) -> int:
         return importlib.import_module(f"{tools}.rename_msa").main(script_args)
     # These commands only need the standard library and never activate the prediction runtime.
     help_requested = any(arg in ("-h", "--help") for arg in script_args)
-    offline = help_requested or sub_cmd in {"models", "export"} or (sub_cmd == "bench" and script_args[:1] == ["screen"])
+    offline = (help_requested or sub_cmd in {"models", "export"}
+               or (sub_cmd == "bench" and script_args[:1] == ["screen"])
+               or (sub_cmd == "msa" and script_args[:1] == ["add"]))
     try:
         if not offline:
             environment.apply_runtime(sub_cmd)

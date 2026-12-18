@@ -28,8 +28,9 @@ def test_directional_reduction_and_invalid_pae(tmp_path):
         (path / "fold_summary_confidences.json").write_text('{"iptm":0.3}')
     scores = calc_ipsae(root, tmp_path / "scores.csv")
     assert scores.loc["AB", "ipsae"] == scores.loc["BA", "ipsae"] == 0.5
+    assert scores.loc["AB", "ccc"] == scores.loc["BA", "ccc"] == 1
     for name in ("oversize", "missing", "misaligned"):
-        assert scores.loc[name, ["ipsae"]].isna().all()
+        assert scores.loc[name, ["ipsae", "ccc"]].isna().all()
         assert scores.loc[name, "ipsae_error"]
 
 
@@ -132,10 +133,9 @@ def test_upgrade_legacy_cache_and_detect_stale_weights_and_reports(tmp_path):
 
 
 def test_native_unknown_residue_preserves_token_mapping(tmp_path):
-    (tmp_path / "q.fa").write_text(">q\nX\n")
-    (tmp_path / "t.fa").write_text(">t\nG\n")
+    (tmp_path / "input.tsv").write_text("X G\n")
     code = FAKE_CUDA.replace('"G:G"', '"X:G"').replace('first_residue = "GLY"', 'first_residue = "UNK"')
     make_runner(tmp_path / "cf-af2", code.replace("N   GLY A", "CB  UNK A"))
-    result = run_cli(tmp_path, "infer", "--no-msa", "-q", "q.fa", "-t", "t.fa", "--model", "af2", "--cuda-dir", ".", "-o", "out")
+    result = run_cli(tmp_path, "infer", "--no-msa", "-i", "input.tsv", "--model", "af2", "--cuda-dir", ".", "-o", "out")
     assert result.returncode == 0, result.stderr
     assert calc_ipsae(tmp_path / "out", tmp_path / "scores.csv").loc["af2", "ipsae"] == 0.1

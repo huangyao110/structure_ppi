@@ -735,7 +735,9 @@ def run_doctor_sample(python: Path, models: tuple[str, ...], weights: Path | Non
             alignment_dir = root / config.RESULT_DIRS["msa"] / role
             alignment_dir.mkdir(parents=True)
             shutil.copyfile(fasta, alignment_dir / config.A3M_FILENAME)
-        command.extend([f"--{role}", fasta])
+    table = root / "pairs.tsv"
+    table.write_text("\t".join(config.DOCTOR_SAMPLE_CHAINS.values()) + "\n", encoding="ascii")
+    command.extend(["-i", table])
     env = dict(os.environ, STRUCTPPI_ENV_DIR=str(env_dir)) if env_dir else None
     if protenix is not None:
         env = dict(env or os.environ)

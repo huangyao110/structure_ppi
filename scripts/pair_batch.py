@@ -7,7 +7,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
-from itertools import product
 from pathlib import Path
 from queue import Queue
 
@@ -17,7 +16,7 @@ if __package__:
     from .case_pipeline import prepare_msa, run_cases
     from .infer_cuda import trimmed_inputs
     from .run_report import FIELDS, RunReport, write_table
-    from .trim_disorder import trim_pair, trim_session
+    from .trim_disorder import crop_workers, trim_pair, trim_session
     from .utils import sha256_str, write_json
     from .workflow import managed_path, pair_identity, register_inputs, result_directory, run_logged_stage
 else:
@@ -27,7 +26,7 @@ else:
     from case_pipeline import prepare_msa, run_cases
     from infer_cuda import trimmed_inputs
     from run_report import FIELDS, RunReport, write_table
-    from trim_disorder import trim_pair, trim_session
+    from trim_disorder import crop_workers, trim_pair, trim_session
     from utils import sha256_str, write_json
     from workflow import managed_path, pair_identity, register_inputs, result_directory, run_logged_stage
 
@@ -54,9 +53,9 @@ def record_plan(root, queries, targets, settings, *, compatible=None, check_only
             write_json(path, plan)
 
 
-def pair_plan(root, queries, targets):
+def pair_plan(root, queries, targets, labels):
     unique, by_sequence, aliases = {}, {}, {}
-    for i, pair in enumerate(product(queries, targets), 1):
+    for i, pair in enumerate(zip(queries, targets, strict=True), 1):
         name = f"pair_{i:09d}"
         key = tuple(s for _, s in pair)
         canonical = by_sequence.setdefault(key, name)
@@ -66,9 +65,9 @@ def pair_plan(root, queries, targets):
             aliases[name] = (canonical, pair)
 
     def records():
-        for i, ((q, qs), (t, ts)) in enumerate(product(queries, targets), 1):
-            yield dict(pair=f"pair_{i:09d}", canonical_pair=by_sequence[qs, ts], query=q, target=t)
-    write_table(managed_path(root, "pairs.tsv"), ("pair", "canonical_pair", "query", "target"), records())
+        for i, ((q, qs), (t, ts)) in enumerate(zip(queries, targets, strict=True), 1):
+            yield dict(pair=f"pair_{i:09d}", canonical_pair=by_sequence[qs, ts], query=q, target=t, label=labels[i - 1])
+    write_table(managed_path(root, "pairs.tsv"), ("pair", "canonical_pair", "query", "target", "label"), records())
     return unique, aliases
 
 
@@ -94,8 +93,7 @@ def export_pair(root, folder, pair):
 
 def crop_pair(root, ref, alignments, session):
     case = managed_path(root, ref.case_dir)
-    options = ["-q", str(case / "query.fa"), "-t", str(case / "target.fa"),
-               "--msa-dir", str(root / config.RESULT_DIRS["msa"])]
+    options = ["--msa-dir", str(root / config.RESULT_DIRS["msa"])]
 
     def run(emit):
         try:
@@ -119,6 +117,7 @@ def crop_pair(root, ref, alignments, session):
 def crop_pairs(root, refs, rows, fail, workers, alignments, enqueue, cancelled, *, export=False):
     """Crop distinct inputs on arrival, then publish pairs as their dependencies finish."""
     count = len({seq for ref in refs.values() for seq in ref.sequences})
+    workers = crop_workers(workers, count)
     logging.info("Crop: %d distinct chains, %d pairs, up to %d concurrent chains", count, len(refs), workers)
     existing = {path for path, ref in refs.items() if (root / ref.case_dir / config.RESULT_DIRS["trim"]).exists()}
     cached = {seq for path in existing for seq in refs[path].sequences}
@@ -190,8 +189,8 @@ def crop_pairs(root, refs, rows, fail, workers, alignments, enqueue, cancelled, 
                 task = finished.get()
                 if task is not None:
                     task.result()
-            logging.info("Crop: %d chain calculations submitted, %d distinct chains reused from verified pairs",
-                         session.computed, len(session.chains) - session.computed)
+            logging.info("Crop: %d chain calculations, %d persistent cache hits, %d chains from verified pairs",
+                         session.computed, session.hits, len(session.chains) - session.computed - session.hits)
         except BaseException:
             cancelled.set()
             raise
@@ -257,7 +256,7 @@ def run_pairs(root, pairs, jobs, args, *, selected=False, prepared_alignments=No
     try:
         needs_msa = trim or (prepared_alignments is None and not getattr(args, "no_msa", False))
         prepare = prepare_msa if needs_msa else None
-        crop = partial(crop_pairs, root, refs, rows, fail, args.msa_cpu) if trim else None
+        crop = partial(crop_pairs, root, refs, rows, fail, args.crop_workers) if trim else None
         run_cases(root, refs, rows, jobs, args, score, fail, prepare=prepare,
                   predict_cases=run_predictions, transform=crop,
                   label="Refine" if selected else "Inference")
@@ -283,3 +282,47 @@ def run_pairs(root, pairs, jobs, args, *, selected=False, prepared_alignments=No
             computed_ok_per_gpu_hour=3600 * fresh / (elapsed * devices) if elapsed else None))
     print(f"Completed {completed}/{total} predictions with scores. Report: {table}", flush=True)
     return int(completed != total)
+
+
+def infer_table(root, table, jobs, args):
+    """Predict listed pairs with local alignments only, without running the scorer."""
+    if __package__:
+        from .msa_cache import find_cached_alignments
+        from .pair_inputs import prediction_columns
+    else:
+        from msa_cache import find_cached_alignments
+        from pair_inputs import prediction_columns
+
+    queries, targets, labels = prediction_columns(table)
+    settings = dict(mode="infer", pairing="rows", msa=not args.no_msa, trim=args.trim_disorder)
+    record_plan(root, queries, targets, settings)
+    pairs, _ = pair_plan(root, queries, targets, labels)
+    refs, tasks = {}, {}
+    for name, pair in pairs.items():
+        path = Path(name)
+        chains = tuple(seq for _, seq in pair)
+        refs[path] = Pair(chains, Path("pairs") / path, pair_identity(chains))
+        tasks[path] = [dict(pair=name, model=job.model, seed=job.seed, status="pending", stage="msa")
+                       for job in jobs]
+
+    def prepare(root, refs, args, accept):
+        source = (args.msa_dir or root / config.RESULT_DIRS["msa"]).expanduser()
+        accept(find_cached_alignments(source, (s for ref in refs.values() for s in ref.sequences)).values())
+        return f"Missing local alignment in {source}"
+
+    def fail(entries, stage, reason):
+        for row in entries:
+            row.update(status="failed", stage=stage, reason=str(reason))
+
+    crop = partial(crop_pairs, root, refs, tasks, fail, args.crop_workers, export=True) if args.trim_disorder else None
+    args.score_workers = 1
+    try:
+        run_cases(root, refs, tasks, jobs, args, None, fail, predict_cases=run_predictions,
+                  prepare=prepare if crop or not args.no_msa else None, transform=crop)
+    finally:
+        fields = ("pair", "model", "seed", "status", "stage", "inference", "prediction", "reason")
+        rows = [{k: row.get(k, "") for k in fields} for entries in tasks.values() for row in entries]
+        write_table(managed_path(root, "pair_tasks.tsv"), fields, rows)
+    completed = sum(row["status"] == "predicted" for row in rows)
+    print(f"Completed {completed}/{len(rows)} predictions. Report: {root / 'pair_tasks.tsv'}")
+    return int(completed != len(rows))

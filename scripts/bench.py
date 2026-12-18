@@ -282,16 +282,16 @@ def main(argv=None):
             import screen_evaluation
         return screen_evaluation.main(argv)
     descriptions = {
-        "pairs": "按结构或链间接触概率对带标签的蛋白对评分，按原行序写入 TSV",
+        "pairs": "按结构或链间接触概率对配对表中的蛋白对评分，按原行序写入 TSV",
         "structure": "对 PDB/mmCIF 参考结构计算 DockQ",
-        None: "可选模式有 pairs（带标签表格）、structure（DockQ）、screen（离线筛选评估）。"
+        None: "可选模式有 pairs（配对表格）、structure（DockQ）、screen（离线筛选评估）。"
               "省略模式时根据输入文件自动选择 pairs 或 structure。",
     }
     parser = cli.command_parser(f"bench {mode}" if mode else "bench", descriptions[mode],
                                 usage="%(prog)s -i INPUT -o OUTPUT [选项]")
     parser.add_argument("-i", "--input", type=Path, required=True,
-                        help={"pairs": "三列表格 TSV/CSV/TXT", "structure": "参考 PDB/mmCIF 文件或目录",
-                              None: "三列表格或参考结构"}[mode])
+                        help={"pairs": "配对表，前两列为序列，第三列可选 0/1 标签", "structure": "参考 PDB/mmCIF 文件或目录",
+                              None: "配对表或参考结构"}[mode])
     cli.add_result_dir(parser, help_text="结果目录" if mode == "structure" else "结果目录或输出 .tsv 文件")
     if mode != "pairs":
         parser.add_argument("--chains", nargs="+", metavar="ID", help="可选。仅评估指定的蛋白链，默认读取各文件的全部蛋白链")
@@ -307,7 +307,7 @@ def main(argv=None):
         parser.add_argument("--dockq-bin", type=Path, help="DockQ 2 可执行文件路径，可来自独立环境")
     if mode != "structure":
         bench_pairs.add_arguments(parser)
-    parser.set_defaults(chains=None, dockq_bin=None, fasta=None, trim_disorder=False, contacts=False)
+    parser.set_defaults(chains=None, dockq_bin=None, trim_disorder=False, contacts=False)
     args = parser.parse_args(argv)
     if getattr(args, "mode", None) == "concat":
         cli.configure_contacts(parser, args, "--mode concat")
@@ -328,9 +328,9 @@ def main(argv=None):
         if mode == "pairs" or (mode is None and table):
             return bench_pairs.benchmark(args, parser, models, jobs)
         if args.contacts:
-            parser.error("--mode concat requires a labelled table. Use bench pairs.")
-        if args.fasta or args.trim_disorder or getattr(args, "reuse_from", None):
-            parser.error("FASTA IDs, --crop and --reuse-from require a labelled table")
+            parser.error("--mode concat requires a pair table. Use bench pairs.")
+        if args.trim_disorder or getattr(args, "reuse_from", None):
+            parser.error("--crop and --reuse-from require a pair table")
         files = reference_files(args.input)
         with benchmark_directory(args.result_dir) as root:
             logging.info("structppi %s bench: %d reference(s), %d prediction(s) per reference",

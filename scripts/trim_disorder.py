@@ -19,16 +19,19 @@ from tempfile import TemporaryDirectory
 from threading import Lock
 
 if __package__:
-    from . import cli_options as cli, config, crop_tools, environment
-    from .infer_cuda import find_alignments, read_chain
+    from . import cli_options as cli, config, crop_cache, crop_tools, environment
+    from .infer_cuda import find_alignments
+    from .pair_inputs import prediction_rows
     from .utils import fasta_entries, file_sha256, sha256_str
     from .workflow import add_output_arguments, pair_identity, register_pair, run_individual_stage
 else:
     import cli_options as cli
     import config
+    import crop_cache
     import crop_tools
     import environment
-    from infer_cuda import find_alignments, read_chain
+    from infer_cuda import find_alignments
+    from pair_inputs import prediction_rows
     from utils import fasta_entries, file_sha256, sha256_str
     from workflow import add_output_arguments, pair_identity, register_pair, run_individual_stage
 
@@ -36,6 +39,19 @@ else:
 ROLES = ("query", "target")
 STRIP_INSERTIONS = str.maketrans("", "", ascii_lowercase + ".")
 ARTIFACTS = ("disorder.diso", "trimmed.fa", config.A3M_FILENAME)
+
+
+def crop_workers(requested, count):
+    """Leave room for scoring and inference while bounding concurrent DISOPRED processes."""
+    if requested is None:
+        cpus = crop_tools.available_cpus()
+        requested = min(cpus, 16, max(4, cpus * 3 // 4))
+    return max(1, min(requested, count))
+
+
+def crop_settings():
+    return {"method": "DISOPRED3-from-A3M", "policy": "continuous-termini-v1",
+            "disopred2_fpr": config.DISOPRED_FPR, "max_profile_rows": config.DISOPRED_PROFILE_ROWS}
 
 
 def alignment_rows(path: Path, query: str) -> Iterator[tuple[str, str, str]]:
@@ -165,6 +181,7 @@ class ChainCrop:
     rows: int
     digests: dict[str, str]
     elapsed: float | None = None
+    cached: bool = False
 
     def write(self, directory, role, chain):
         directory.mkdir()
@@ -227,6 +244,8 @@ class TrimSession:
         self.chains = {}
         self.sources = {}
         self.computed = 0
+        self.hits = 0
+        self.cache = crop_cache.cache_root()
 
     def source_digest(self, role, chain, source):
         # The per-run index only saves repeated reads. Recheck file changes and
@@ -248,6 +267,8 @@ class TrimSession:
             if self.signature is None:
                 self.tools = crop_tools.resolve(environment.environment_dir(), prepare=True)
                 self.signature = tool_signature(self.tools)
+                self.settings = crop_settings()
+                self.cache_signature = {**self.settings, **self.signature}
 
     def prefetch(self, chain, source):
         digest = self.source_digest("chain", chain, source)
@@ -260,26 +281,54 @@ class TrimSession:
                    for role, chain, source in zip(ROLES, chains, alignments, strict=True)}
         self.prepare_tools()
         return {
-            "method": "DISOPRED3-from-A3M", "policy": "continuous-termini-v1", "disopred2_fpr": config.DISOPRED_FPR,
-            "max_profile_rows": config.DISOPRED_PROFILE_ROWS, "inputs": pair_identity(chains),
+            **self.settings, "inputs": pair_identity(chains),
             "source_a3m": sources,
             **self.signature,
         }
 
     def remember(self, keys, crops):
+        verified = []
         with self.lock:
             for key, result in zip(keys, crops, strict=True):
                 if key not in self.chains:
                     future = Future()
                     future.set_result(result)
                     self.chains[key] = future
+                    verified.append((key, result))
+        # A resumed pair may predate the persistent cache. Never publish
+        # either chain until both have passed verified_crops().
+        for key, result in verified:
+            with crop_cache.locked_entry(self.cache, crop_cache.cache_key(key, self.cache_signature)) as entry:
+                if entry is not None and not entry.exists():
+                    crop_cache.store(entry, result)
+
+    def resolve_chain(self, key, chain, source, directory):
+        cache_key = crop_cache.cache_key(key, self.cache_signature)
+        with crop_cache.locked_entry(self.cache, cache_key) as entry:
+            restored = crop_cache.restore(entry, directory)
+            if restored is not None:
+                rows, digests = restored
+                try:
+                    start, end = retained_range(directory / "disorder.diso", chain)
+                except ValueError:
+                    shutil.rmtree(directory)
+                else:
+                    if file_sha256(source) != key[1]:
+                        raise ValueError(f"MSA changed during trimming: {source}. Retry the stage.")
+                    with self.lock:
+                        self.hits += 1
+                    return ChainCrop(directory, start, end, rows, digests, cached=True)
+            with self.lock:
+                self.computed += 1
+            result = crop_chain(chain, source, key[1], directory, self.tools)
+            crop_cache.store(entry, result)
+            return result
 
     def submit(self, key, chain, source):
         with self.lock:
             if key not in self.chains:
                 directory = self.directory / str(len(self.chains))
-                self.chains[key] = self.workers.submit(crop_chain, chain, source, key[1], directory, self.tools)
-                self.computed += 1
+                self.chains[key] = self.workers.submit(self.resolve_chain, key, chain, source, directory)
             return self.chains[key]
 
 
@@ -325,6 +374,8 @@ def trim_pair(chains: tuple[str, str], alignments: list[Path], output: Path, *, 
             except (OSError, ValueError) as exc:
                 raise ValueError(f"{role}: {exc}") from exc
             timing = "verified previous result" if result.elapsed is None else f"chain calculation {result.elapsed:.2f} s"
+            if result.cached:
+                timing = "persistent crop cache hit"
             emit(f"{role}: {result.rows} MSA rows, retained original residues {result.start}–{result.end} "
                  f"of {len(chain)} ({timing})")
         (staged / config.TRIM_MANIFEST).write_text(json.dumps({"request": request, "chains": regions}, indent=2) + "\n")
@@ -333,10 +384,12 @@ def trim_pair(chains: tuple[str, str], alignments: list[Path], output: Path, *, 
 
 
 def main(argv=None) -> int:
-    parser = cli.command_parser("trim", "按比对结果裁剪两条蛋白链的无序末端")
-    cli.add_pair_inputs(parser, single=True)
-    parser.add_argument("--msa-dir", type=Path, metavar="DIR", help="读取两条链已有的 A3M")
-    add_output_arguments(parser, "保存裁剪后的两条链和原始残基范围")
+    parser = cli.command_parser("trim", "裁剪表中各链的无序末端，导出 pairs.tsv、msa_db/ 和 mapping.tsv")
+    cli.add_pair_inputs(parser)
+    parser.add_argument("--msa-dir", type=Path, metavar="DIR", help="读取本地全长 A3M")
+    parser.add_argument("--msa-cpu", "--cpu", "-n", type=cli.positive_int, metavar="N",
+                        help="同时裁剪的链数，默认按可用 CPU 自动选择")
+    add_output_arguments(parser, "批量导出的新目录或空目录")
     parser.add_argument("--managed-root", type=Path, help=argparse.SUPPRESS)
     argv = sys.argv[1:] if argv is None else argv
     args = parser.parse_args(argv)
@@ -345,10 +398,20 @@ def main(argv=None) -> int:
     if args.msa_dir is None:
         parser.error("--msa-dir is required with --output")
     try:
-        chains = (read_chain(args.query), read_chain(args.target))
-        if args.managed_root is not None:
-            register_pair(args.managed_root, chains)
-        trim_pair(chains, find_alignments(args.msa_dir, chains), args.output.resolve())
+        rows = prediction_rows(args.input)
+        if args.managed_root is None:
+            if __package__:
+                from .trim_table import trim_table
+            else:
+                from trim_table import trim_table
+            return trim_table(rows, args.msa_dir, args.output, args.msa_cpu)
+        if len(rows) != 1:
+            raise ValueError("Use -o DIR to export a table with multiple pairs")
+        chains = rows[0][1]
+        register_pair(args.managed_root, chains)
+        output = args.output.resolve()
+        with trim_session(output.parent, crop_workers(args.msa_cpu, len(set(chains)))) as session:
+            trim_pair(chains, find_alignments(args.msa_dir, chains), output, session=session)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         parser.exit(1, f"trim: {exc}\n")
     return 0

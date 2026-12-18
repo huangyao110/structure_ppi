@@ -53,7 +53,7 @@ def predict(request, work):
             for key in sorted(specs):
                 lock = locks.enter_context((cache / f"{key}.lock").open("a"))
                 fcntl.flock(lock, fcntl.LOCK_EX)
-        failed = run_embed(None, None, cache, a3m_dir=None, use_msa=False, specs=specs.values(), completed=ready,
+        failed = run_embed(None, cache, a3m_dir=None, use_msa=False, specs=specs.values(), completed=ready,
                            esmc_path=settings["esmc"], seed=settings["seed"], esmc_precision=settings["precision"],
                            max_msa_sequences=settings["max_msa"], **shared)
     # Release possible cyclic references to the language model before placing the trunk.

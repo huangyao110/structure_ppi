@@ -90,9 +90,8 @@ def read_table(path):
 
 
 def test_dry_run_counts_all_records_without_running_stages(tmp_path, msa_server):
-    (tmp_path / "q.fa").write_text(">q1\nA\n>q2\nV\n")
-    (tmp_path / "t.fa").write_text(">t1\nV\n>t2\nC\n>t3\nG\n")
-    args = ("run", "-q", "q.fa", "-t", "t.fa", "--model", "af2", "--model", "boltz-2",
+    (tmp_path / "input.tsv").write_text("A V\nA C\nA G\nV V\nV C\nV G\n")
+    args = ("run", "-i", "input.tsv", "--model", "af2", "--model", "boltz-2",
             "--seed", "1", "2", "3", "1", "--result-dir", "preview")
     preview = run_cli(tmp_path, *args, "--dry-run")
     assert preview.returncode == 0, preview.stderr
@@ -101,6 +100,7 @@ def test_dry_run_counts_all_records_without_running_stages(tmp_path, msa_server)
 
 
 def make_inputs(path):
+    (path / "input.tsv").write_text("G\tG\n")
     (path / "query.fa").write_text(">query\nG\n")
     (path / "target.fa").write_text(">target\nG\n")
 
@@ -161,7 +161,7 @@ def test_cuda_models_share_an_ipsae_compatible_output(tmp_path):
     alignment.write_text(">query\nG\n")
 
     run = run_cli(
-        tmp_path, "infer", "-q", "query.fa", "-t", "target.fa", "--model", "all",
+        tmp_path, "infer", "-i", "input.tsv", "--model", "all",
         "--cuda-dir", ".", "-a3m", "msa, cache", "-o", "confidences results",
         "--simplefold2-python", str(tmp_path / "apple"),
     )
@@ -210,6 +210,7 @@ def test_cuda_models_share_an_ipsae_compatible_output(tmp_path):
     assert result["pdcokq"].eq(result["pdockq"]).all()
     assert result["pdockq"].eq(result.loc["boltz-2", "pdockq"]).all()
     assert result["pdockq2"].gt(0).all()
+    assert result["ccc"].eq(1).all()
     lis = 1 - (3 + 4) / (2 * 12)
     assert result["lis"].to_list() == pytest.approx([lis] * len(config.MODELS), abs=5e-5)
     for column in ("clis", "ilis"):
@@ -224,7 +225,7 @@ def test_failed_run_leaves_no_result_and_can_be_retried(tmp_path):
     binary = tmp_path / "cf-af3"
     make_runner(binary, "from pathlib import Path\nPath('result/fold.cif').write_text('partial')\nraise SystemExit(7)\n")
     make_runner(tmp_path / "cf-ef2", FAKE_CUDA)
-    args = ("infer", "--no-msa", "-q", "query.fa", "-t", "target.fa", "--model", "mol-1", "--cuda-dir", ".", "-o", "out")
+    args = ("infer", "--no-msa", "-i", "input.tsv", "--model", "mol-1", "--cuda-dir", ".", "-o", "out")
     run = run_cli(tmp_path, *args, "--model", "esmfold2")
     assert run.returncode == 1
     assert "exit code 7" in run.stderr
@@ -412,7 +413,7 @@ def test_screen_default_imports_hits_and_refines_with_the_same_files(tmp_path, l
     assert len(refined) == 2 and len(initial["alignments"]) == 2
     assert all(json.loads(p.read_text())["alignments"] == initial["alignments"] for p in refined)
     assert run_cli(tmp_path, *args, "--msa-offline").returncode == 0
-    (tmp_path / "q.fa").write_text(">new\nT\n")
+    (tmp_path / "input.tsv").write_text("T A\nT A\nT C\n")
     changed = run_cli(tmp_path, *args)
     assert changed.returncode and "settings changed" in changed.stderr
     assert [entry[2]["sequence"] for entry in local_msa_server.direct_requests] == ["G", "G"]
@@ -422,7 +423,7 @@ def test_screen_default_imports_hits_and_refines_with_the_same_files(tmp_path, l
 def test_direct_infer_requires_existing_msa_unless_explicitly_disabled(tmp_path, local_msa_server, output, cache):
     make_inputs(tmp_path)
     make_runner(tmp_path / "cf-af2", FAKE_CUDA)
-    args = ("infer", "-q", "query.fa", "-t", "target.fa", "--cuda-dir", ".", "--model", "af2")
+    args = ("infer", "-i", "input.tsv", "--cuda-dir", ".", "--model", "af2")
     result = run_cli(tmp_path, *args, "-o", output)
     assert result.returncode and "--msa-dir" in result.stderr and "--no-msa" in result.stderr
     path = tmp_path / cache / "entry/0.a3m"
@@ -553,7 +554,7 @@ def test_run_generates_a3m_via_http_without_protenix(tmp_path, monkeypatch, msa_
     monkeypatch.setenv("STRUCTPPI_ENV_DIR", str(tmp_path / "runtime"))
     make_inputs(tmp_path)
     make_runner(tmp_path / "cf-af2", FAKE_CUDA)
-    args = ("-q", "query.fa", "-t", "target.fa", "--result-dir", "direct-http")
+    args = ("-i", "input.tsv", "--result-dir", "direct-http")
     denied = run_cli(tmp_path, "msa", *args)
     assert denied.returncode == 1
     assert "HTTP 401" in denied.stdout
@@ -631,7 +632,7 @@ def test_run_uses_project_config_for_backend_and_output_layout(tmp_path, monkeyp
     scripts.mkdir(parents=True)
     entrypoint = checkout / "main.py"
     shutil.copyfile(ENTRYPOINT, entrypoint)
-    names = ("__init__", "config", "cli_options", "utils", "environment", "crop_tools", "msa", "msa_cache", "msa_client",
+    names = ("__init__", "config", "cli_options", "utils", "environment", "crop_tools", "pair_inputs", "msa", "msa_cache", "msa_client",
              "workflow", "run_report", "progress", "infer_cuda", "simplefold2_runner", "managed_tools", "sf2_native",
              "esmfold2_runner", "ef2_worker", "localfold_worker", "prediction_io", "gpu_schedule", "gpu_profile", "calc_ipsae", "ipsae")
     for name in names:
@@ -654,7 +655,7 @@ MODELS["af2"].inference_defaults.update(seed=19, recycles=2)
     make_runner(tmp_path / "cf-af2", FAKE_CUDA + 'assert Path(flags["--weights-dir"]).name == "configured-weights"\n')
 
     result = run_cli(
-        tmp_path, "run", "-q", "query.fa", "-t", "target.fa", "--model", "af2",
+        tmp_path, "run", "-i", "input.tsv", "--model", "af2",
         "--cuda-dir", ".", "--result-dir", "configured", entrypoint=entrypoint,
     )
     assert result.returncode == 0, result.stdout + result.stderr
@@ -776,7 +777,9 @@ def test_result_directory_rejects_a_changed_pair(tmp_path, msa_server):
     assert initial.returncode == 0, initial.stdout + initial.stderr
 
     for stage, options in (("msa", msa), ("infer", infer), ("run", (*msa, *infer))):
-        changed = run_cli(tmp_path, stage, *path, "-t", "alternate.fa", *options)
+        (tmp_path / "changed.tsv").write_text("G A\n")
+        source = (*path, "-t", "alternate.fa") if stage == "msa" else ("--result-dir", "pair", "-i", "changed.tsv")
+        changed = run_cli(tmp_path, stage, *source, *options)
         assert changed.returncode != 0
         assert "Input changed" in changed.stdout + changed.stderr
         assert ": target. Use a new --result-dir" in changed.stdout + changed.stderr
@@ -792,7 +795,7 @@ def test_run_scores_partial_results_and_reuses_completed_predictions(tmp_path, m
     binary = tmp_path / "cf-af3"
     make_runner(binary, "raise SystemExit(17)\n")
     args = (
-        "run", "-q", "query.fa", "-t", "target.fa",
+        "run", "-i", "input.tsv",
         "--cuda-dir", ".", "--model", "af2", "--model", "boltz-2", "--result-dir", "resumable",
     )
     first = run_cli(tmp_path, *args)
@@ -834,7 +837,7 @@ def test_seed_replicates_share_msa_and_resume_independently(tmp_path, msa_server
     make_inputs(tmp_path)
     make_runner(tmp_path / "cf-af2", FAKE_CUDA)
     make_runner(tmp_path / "cf-af3", FAKE_CUDA)
-    args = ("-q", "query.fa", "-t", "target.fa", "--model", "af2", "--model", "mol-1",
+    args = ("-i", "input.tsv", "--model", "af2", "--model", "mol-1",
             "--cuda-dir", ".", "--result-dir", "seeds")
     run = run_cli(tmp_path, "run", *args, "--seed", "1", "2", "--seed", "1")
     assert run.returncode == 0, run.stdout + run.stderr
@@ -888,7 +891,7 @@ def test_seed_replicates_share_msa_and_resume_independently(tmp_path, msa_server
 
 @pytest.mark.parametrize(("command", "seed"), [("run", "-1"), ("infer", "4294967296")])
 def test_invalid_seed_is_rejected_before_stages(tmp_path, command, seed):
-    result = run_cli(tmp_path, command, "-q", "q.fa", "-t", "t.fa", "--model", "af2",
+    result = run_cli(tmp_path, command, "-i", "input.tsv", "--model", "af2",
                      "--result-dir", "unused", "--seed", seed)
     assert result.returncode == 2 and "seed must be between" in result.stderr
     assert not (tmp_path / "unused").exists()
@@ -900,7 +903,7 @@ def test_run_collects_outputs_and_step_logs_in_one_directory(tmp_path, msa_serve
     make_inputs(tmp_path)
     make_runner(tmp_path / "cf-af2", FAKE_CUDA)
     run = run_cli(
-        tmp_path, "run", "-q", "query.fa", "-t", "target.fa", "--model", "af2",
+        tmp_path, "run", "-i", "input.tsv", "--model", "af2",
         "--cuda-dir", ".", "-o", "case results",
     )
     assert run.returncode == 0, run.stdout + run.stderr
@@ -936,7 +939,7 @@ def test_run_collects_outputs_and_step_logs_in_one_directory(tmp_path, msa_serve
     msa = run_cli(tmp_path, "msa", "-i", "query.fa", "--result-dir", "manual")
     assert msa.returncode == 0, msa.stdout + msa.stderr
     infer = run_cli(
-        tmp_path, "infer", "-q", "query.fa", "-t", "target.fa", "--model", "af2",
+        tmp_path, "infer", "-i", "input.tsv", "--model", "af2",
         "--cuda-dir", ".", "--result-dir", "manual",
     )
     assert infer.returncode == 0, infer.stdout + infer.stderr
@@ -947,7 +950,7 @@ def test_run_stops_on_failed_msa_and_records_skipped_steps(tmp_path, msa_server)
     make_inputs(tmp_path)
     msa_server.fail = True
     run = run_cli(
-        tmp_path, "run", "-q", "query.fa", "-t", "target.fa", "--model", "af2",
+        tmp_path, "run", "-i", "input.tsv", "--model", "af2",
         "--result-dir", "failed",
     )
     assert run.returncode == 1, run.stdout + run.stderr
@@ -976,6 +979,7 @@ def setup_disopred(tmp_path, monkeypatch):
     for name in DATA_FILES:
         (data / name).write_text("fixture")
     monkeypatch.setenv("PATH", str(bins) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("STRUCTPPI_CROP_CACHE", str(tmp_path / "crop-cache"))
     monkeypatch.setenv("DISOPRED_HOME", str(disopred))
     monkeypatch.delenv("DSO_LIB_PATH", raising=False)
     monkeypatch.setenv("STRUCTPPI_ENV_DIR", str(tmp_path / "runtime"))
@@ -1007,7 +1011,8 @@ assert Path("B.a3m").read_text().splitlines()[-1] == "C"
         path.parent.mkdir(parents=True)
         (tmp_path / f"{role}.fa").write_text(f">{role}\n{chain}\n")
         path.write_text(f">{role}\n{chain}\n>hit\n{chain.replace('G', hit)}\n")
-    inputs = ("-q", "query.fa", "-t", "target.fa", "--model", "af2", "--cuda-dir", ".", "--result-dir", "results")
+    (tmp_path / "input.tsv").write_text("AAAAAAAGAAAAAAA CCCCCCGCCCCCCCC\n")
+    inputs = ("-i", "input.tsv", "--model", "af2", "--cuda-dir", ".", "--result-dir", "results")
     args = (*inputs, "--crop")
     run = run_cli(tmp_path, "run", *args)
     assert run.returncode == 0, run.stdout + run.stderr

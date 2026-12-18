@@ -1,6 +1,7 @@
 """Resolve and index validated local A3M files."""
 
 import os
+import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Iterable, Iterator
@@ -29,6 +30,55 @@ def alignment_files(root: Path) -> Iterator[Path]:
         parents = path.relative_to(root).parts[:-1]
         if all(not name.startswith(config.MSA_WORK_PREFIX) for name in parents):
             yield path
+
+
+def copy_alignment(source: Path, destination: Path, sequence: str) -> None:
+    """Verify the copied query before publishing from a possibly live cache."""
+    shutil.copyfile(source, destination)
+    if (a3m_query(destination) or "").upper() != sequence.upper():
+        raise ValueError(f"Shared MSA changed during import: {source}")
+
+
+def merge_msa_directories(sources: Iterable[Path], output: Path, depth: int = config.MSA_HASH_DEPTH, *, emit=print):
+    """Publish a standalone cache. Source order breaks ties between alignments for the same query."""
+    roots = list(dict.fromkeys(path.expanduser().resolve() for path in sources))
+    output = output.expanduser().resolve()
+    for root in roots:
+        if not root.is_dir():
+            raise FileNotFoundError(f"MSA cache directory does not exist: {root}")
+        if output.is_relative_to(root) or root.is_relative_to(output):
+            raise ValueError(f"MSA input and output directories must be separate: {root}, {output}")
+    if output.exists() and (not output.is_dir() or any(output.iterdir())):
+        raise ValueError(f"Use a new or empty MSA output directory: {output}")
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=config.MSA_WORK_PREFIX, dir=output.parent) as temporary:
+        staged = Path(temporary) / "msa"
+        alignments = {}
+        duplicates = invalid = 0
+        for root in roots:
+            before = len(alignments)
+            for path in sorted(alignment_files(root)):
+                query = a3m_query(path)
+                if not query or not query.isalpha():
+                    invalid += 1
+                    emit(f"Skipping invalid A3M query: {path}")
+                    continue
+                sequence = query.upper()
+                if sequence in alignments:
+                    duplicates += 1
+                    continue
+                folder = build_hash_output_dir(staged, md5_str(sequence), depth)
+                folder.mkdir(parents=True)
+                dest = folder / config.A3M_FILENAME
+                copy_alignment(path, dest, sequence)
+                alignments[sequence] = dest
+            emit(f"Imported {len(alignments) - before} alignments from {root}")
+        if not alignments:
+            raise ValueError(f"No valid {config.A3M_FILENAME} files found in the input directories")
+        update_msa_index(staged, alignments)
+        staged.rename(output)
+    emit(f"Merged {len(alignments)} unique alignments into {output} (duplicates={duplicates}, invalid={invalid})")
 
 
 def find_cached_alignments(root: Path, sequences: Iterable[str], depth: int = config.MSA_HASH_DEPTH) -> dict[str, Path]:

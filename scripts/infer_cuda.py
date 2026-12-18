@@ -30,10 +30,11 @@ if __package__:
     from .progress import InferenceProgress, console
     from .prediction_io import artifact_digests, publish_prediction, validate_prediction, weight_identity
     from .msa_cache import find_cached_alignments
+    from .pair_inputs import prediction_rows
     from .utils import file_sha256, protein_records, write_json
     from .run_report import predictions, task_event
     from .workflow import (PARTIAL_INFERENCE, add_output_arguments, managed_path, pair_identity,
-                           register_pair, result_directory, run_individual_stage, trim_options)
+                           register_pair, result_directory, run_individual_stage, run_stage, trim_options)
 else:
     import cli_options as cli
     import config
@@ -45,10 +46,11 @@ else:
     from progress import InferenceProgress, console
     from prediction_io import artifact_digests, publish_prediction, validate_prediction, weight_identity
     from msa_cache import find_cached_alignments
+    from pair_inputs import prediction_rows
     from utils import file_sha256, protein_records, write_json
     from run_report import predictions, task_event
     from workflow import (PARTIAL_INFERENCE, add_output_arguments, managed_path, pair_identity,
-                           register_pair, result_directory, run_individual_stage, trim_options)
+                           register_pair, result_directory, run_individual_stage, run_stage, trim_options)
 
 
 CONFIDENCE_NAMES = (config.CONFIDENCE_FILENAME, config.CONFIDENCE_SUMMARY_FILENAME)
@@ -697,15 +699,16 @@ def run_model(
 
 
 def main(argv=None) -> int:
-    parser = cli.command_parser("infer", "用本地模型预测一对蛋白质的结构",
-                                usage="%(prog)s -q FASTA -t FASTA --model MODEL [MODEL ...] (-o DIR | --result-dir DIR) [选项]")
-    cli.add_pair_inputs(parser, single=True)
+    parser = cli.command_parser("infer", "按配对表预测复合物结构，只读取本地比对",
+                                usage="%(prog)s -i PAIRS.tsv --model MODEL [MODEL ...] (-o DIR | --result-dir DIR) [选项]")
+    cli.add_pair_inputs(parser)
     add_output_arguments(parser, "直接将各个模型的预测写入指定目录")
     cli.add_models(parser, required=True)
     cli.add_seeds(parser)
     cli.add_msa_options(parser, cached_only=True)
-    cli.add_crop_options(parser.add_argument_group("末端裁剪"))
-    cli.add_execution(parser, batch=False)
+    cli.add_crop_options(parser.add_argument_group("末端裁剪"), batch=True)
+    parser.add_argument("--msa-cpu", type=cli.positive_int, metavar="N", help="批量裁剪的并发链数")
+    cli.add_execution(parser)
     parser.add_argument("--managed-root", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--report-partial", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--report-events", action="store_true", help=argparse.SUPPRESS)
@@ -715,16 +718,37 @@ def main(argv=None) -> int:
         groups = inference_devices(args, {job.model for job in jobs})
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
+    try:
+        table = prediction_rows(args.input)
+        if len(table) > 1:
+            if args.managed_root is not None:
+                raise ValueError("Expected a single pair in a managed inference stage")
+            if __package__:
+                from .pair_batch import infer_table
+            else:
+                from pair_batch import infer_table
+            args.device_groups = groups
+            with result_directory(args.result_dir or args.output) as root:
+                if args.input.expanduser().resolve() == root / "pairs.tsv":
+                    raise ValueError("Use an output directory separate from the input table")
+                return infer_table(root, table, jobs, args)
+        args.chains = table[0][1]
+    except FOLD_ERRORS as exc:
+        parser.exit(1, f"infer: {exc}\n")
     trim = trim_options(args)
     if args.result_dir is not None:
         return run_individual_stage("infer", sys.argv[1:] if argv is None else argv, trim, job_count=len(jobs))
-    if trim is not None and args.managed_root is None:
-        parser.error("Use --result-dir with --crop so the original inputs and residue mapping are recorded")
+    direct_crop = trim is not None and args.managed_root is None
     try:
         with (
-            result_directory(args.output) if args.devices is not None else nullcontext(),
+            result_directory(args.output) if direct_crop or args.devices is not None else nullcontext() as root,
             InferenceProgress(len(jobs), disabled=args.report_events or args.managed_root is not None) as progress,
         ):
+            if direct_crop:
+                register_pair(root, args.chains)
+                if code := run_stage("trim", root, trim):
+                    return code
+                args.managed_root = root
             return infer(args, trim, jobs, groups, progress)
     except FOLD_ERRORS as exc:
         parser.exit(1, f"infer: {exc}\n")
@@ -759,7 +783,7 @@ class InferenceInputs:
 
 def inference_inputs(args, trim, jobs):
     """Validate requested inputs against any previous run before planning a single pair."""
-    chains = (read_chain(args.query), read_chain(args.target))
+    chains = args.chains
     pair = pair_identity(chains)
     output = args.output.resolve()
     if args.managed_root is not None:

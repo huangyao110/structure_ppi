@@ -168,7 +168,7 @@ def test_infer_switches_checkpoints_and_groups_only_seeds(tmp_path, wheel):
     install(tmp_path, wheel)
     make_inputs(tmp_path)
     models = ["af2", "af2m", "boltz-2", "mol-1", "opendde-v2"]
-    args = ("infer", "-q", "query.fa", "-t", "target.fa", "--no-msa", "--output", "out",
+    args = ("infer", "-i", "input.tsv", "--no-msa", "--output", "out",
             "--cuda-dir", ".", "--weights-dir", "weights", "--model", *models,
             "--seed", "7", "9", "13", "--seed-batch-size", "2")
     result = run_cli(tmp_path, *args)
@@ -231,7 +231,7 @@ def test_server_crash_only_fails_active_seed_and_sharding_uses_standalone(tmp_pa
     make_inputs(tmp_path)
     runner = infer_cuda.CudaRunner("boltz-2", tmp_path / "cf-af3", tmp_path / "weights")
     assert runner.resident_worker(("1", "2")) is None
-    result = run_cli(tmp_path, "infer", "-q", "query.fa", "-t", "target.fa", "--no-msa", "-o", "out",
+    result = run_cli(tmp_path, "infer", "-i", "input.tsv", "--no-msa", "-o", "out",
                      "--cuda-dir", ".", "--weights-dir", "weights", "--model", "boltz-2",
                      "--seed", "91", "23", "--seed-batch-size", "1")
     assert result.returncode == 1

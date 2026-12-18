@@ -92,7 +92,7 @@ def test_simplefold2_gpu_profile_consistent_across_commands(tmp_path, two_gpus):
     args = ["--model", "simplefold2", "--devices", "0", "--gpu-profile", "gpu.jsonl",
             "--simplefold2-python", str(tmp_path / "apple"), "--no-msa",
             "--sf-model", "custom", "--sampler", "reference", "--offload-plm"]
-    for command in (["infer", "-q", "query.fa", "-t", "target.fa", "-o", "single"],
+    for command in (["infer", "-i", "input.tsv", "-o", "single"],
                     ["bench", "-i", "pairs.tsv", "-o", "batch"]):
         result = run_cli(tmp_path, *command, *args)
         assert result.returncode == 0, result.stdout + result.stderr
@@ -284,10 +284,9 @@ for name, pair in json.loads(Path(arg("--input")).read_text())["queries"].items(
     (seed / (name + "_seed_42_confidences.json")).write_text(json.dumps({"iptm": int(name[-1]) / 5}))
 ''')
     root = tmp_path / "out"
-    q, t = tmp_path / "q.fa", tmp_path / "t.fa"
-    q.write_text(">q\nG\n")
-    t.write_text(">a\nGG\n>b\nAAAAA\n>c\nAAA\n>d\nGGA\n")
-    args = ["-q", str(q), "-t", str(t), "-o", str(root), "--top-k", "2", "--devices", "1,0",
+    table = tmp_path / "input.tsv"
+    table.write_text("G GG\nG AAAAA\nG AAA\nG GGA\n")
+    args = ["-i", str(table), "-o", str(root), "--top-k", "2", "--devices", "1,0",
             "--simplefold2-python", str(interpreter), "--af-model", "af2", "--no-msa"]
     launched = []
     def run(root, pairs, jobs, args, *, selected, prepared_alignments):
@@ -311,7 +310,7 @@ for name, pair in json.loads(Path(arg("--input")).read_text())["queries"].items(
         lengths = [sum(len(c["sequence"]) for c in q["chains"]) for q in queries.values()]
         assert lengths == sorted(lengths)
     rows = read_table(root / "screen.tsv")
-    assert [r["target"] for r in rows if r["selected"] == "1"] == ([] if missing else ["d", "c"])
+    assert [r["target"] for r in rows if r["selected"] == "1"] == ([] if missing else ["GGA", "AAA"])
     assert len(rows) == 4
 
 
@@ -319,7 +318,7 @@ def test_short_batch_splits_seeds_under_one_case_lock(tmp_path, two_gpus, monkey
     monkeypatch.setenv("STRUCTPPI_PROGRESS", "1")
     args = (*pair_args(tmp_path), "--model", "boltz-2", "--seed", "2", "4", "--devices", "1,0",
             "--weights-dir", str(tmp_path / "weights"), "--gpu-profile", "history.jsonl")
-    (tmp_path / "target.fa").write_text(">t1\nG\n>alias\nG\n")
+    (tmp_path / "input.tsv").write_text("G G\nG G\n")
     group_backend(tmp_path, "cf-af3")
     marker = tmp_path / "weights" / (config.MODELS["boltz-2"].weight_files[0] + ".raw/done")
     marker.parent.mkdir(parents=True)

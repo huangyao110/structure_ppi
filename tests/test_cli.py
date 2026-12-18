@@ -93,7 +93,7 @@ def test_models_is_offline_and_lists_usable_names(tmp_path, monkeypatch):
 @pytest.mark.parametrize("route", [("run",), ("infer",), ("trim",), ("bench", "pairs")])
 def test_crop_no_longer_accepts_a_tool_directory(tmp_path, route):
     assert "--disopred-dir" not in successful(tmp_path, *route, "--help")
-    inputs = ["-i", "input.tsv"] if route[0] == "bench" else ["-q", "q.fa", "-t", "t.fa"]
+    inputs = ["-i", "input.tsv"]
     if route[0] != "trim":
         inputs += ["--model", "af2", "--crop"]
     result = run_cli(tmp_path, *route, *inputs, "-o", "out", "--disopred-dir", "tools")
@@ -111,7 +111,7 @@ def test_prediction_help_is_model_focused(tmp_path, command):
 
 def test_model_list_and_repeated_flags_have_the_same_plan(tmp_path):
     make_inputs(tmp_path)
-    opts = ["run", "-q", "query.fa", "-t", "target.fa", "--seed", "1", "2", "--dry-run"]
+    opts = ["run", "-i", "input.tsv", "--seed", "1", "2", "--dry-run"]
     compact = successful(tmp_path, *opts, "--model", "af2", "sf2", "af2", "--crop")
     legacy = successful(tmp_path, *opts, "--model", "af2", "--model", "simplefold2", "--trim-disorder")
     assert compact == legacy and "4 predictions" in compact
@@ -125,7 +125,7 @@ def test_compact_run_preserves_version_and_reuses_previous_results(tmp_path):
     make_inputs(tmp_path)
     make_runner(tmp_path / "cf-af2", FAKE_CUDA)
     apple_backend(tmp_path)
-    args = ["run", "-q", "query.fa", "-t", "target.fa", "-o", "out", "--no-msa",
+    args = ["run", "-i", "input.tsv", "-o", "out", "--no-msa",
             "--cuda-dir", ".", "--simplefold2-python", str(tmp_path / "apple"), "--sampler", "reference"]
     successful(tmp_path, *args, "--model", "af2", "sf2", "--sf-version", "155m")
     root = tmp_path / "out"
@@ -192,9 +192,9 @@ def test_screen_labels_by_id_sequence_alias_and_legacy(tmp_path):
     successful(tmp_path, "screen", *args, "--model", "boltz-2", "--no-msa", "--top-k", "1")
     rows = read_table(tmp_path / "out/screen.tsv")
     selected = next(row for row in rows if row["selected"] == "1")
-    expected = int(selected["target"] == "first")
+    expected = int(selected["target"] == "A")
     labels = tmp_path / "labels.tsv"
-    for content in ("protein1,protein2,label\nq,other,0\nq,duplicate,1\nq,first,1\n",
+    for content in ("protein1,protein2,label\nG,C,0\nG,A,1\nG,A,1\n",
                     "G C 0\nG A 1\n",
                     "pair\tlabel\npair_000000001\t1\npair_000000003\t0\n"):
         labels.write_text(content)
@@ -206,7 +206,7 @@ def test_screen_labels_by_id_sequence_alias_and_legacy(tmp_path):
     labels.write_text("a\tb\t1\na\tc\t0\n")
     (tmp_path / "lookup.fa").write_text(">a\nG\n>b\nA\n>c\nC\n")
     successful(tmp_path, "bench", "screen", *args, "--fasta", "lookup.fa")
-    labels.write_text("q\tfirst\t1\nq\tduplicate\t0\nq\tother\t1\n")
+    labels.write_text("G\tA\t1\nG\tA\t0\nG\tC\t1\n")
     fail = run_cli(tmp_path, "bench", "screen", *args)
     assert fail.returncode == 1 and "conflicting labels" in fail.stderr
 
@@ -282,7 +282,7 @@ for seed in item["seeds"]:
     np.savez(d / ("plddt_" + name + ".npz"), plddt=[0.9,0.9])
     (d / ("confidence_" + name + ".json")).write_text(json.dumps({"iptm":0.5,"ptm":0.8}))
 ''')
-    args = ["run", "-q", "query.fa", "-t", "target.fa", "--model", "esmfold2", "--backend", "python",
+    args = ["run", "-i", "input.tsv", "--model", "esmfold2", "--backend", "python",
             "--esm-python", str(interpreter), "--esm-model", "custom", "--embed-seed", "17", "--num-loops", "3",
             "--esm-cache-dir", "cache", "--seed", "2", "5", "--no-msa", "-o", "out"]
     for state in ("computed", "reused"):
@@ -296,5 +296,5 @@ for seed in item["seeds"]:
     assert json.loads((case / "fold_confidences.json").read_text())["token_plddts"] == [90, 90]
     changed = run_cli(tmp_path, *args, "--num-loops", "4")
     assert changed.returncode == 1 and (case / "prediction.json").exists()
-    invalid = run_cli(tmp_path, *args[:5], "--model", "af2", "--backend", "python", "--dry-run")
+    invalid = run_cli(tmp_path, *args[:3], "--model", "af2", "--backend", "python", "--dry-run")
     assert invalid.returncode == 2 and "--backend python requires" in invalid.stderr

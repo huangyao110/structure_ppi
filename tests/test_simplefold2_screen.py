@@ -13,10 +13,8 @@ from test_pair_batch import fake_cif
 
 @pytest.mark.parametrize("missing_confidence", [False, True])
 def test_screen_handoff_requires_complete_ranking(tmp_path, monkeypatch, missing_confidence):
-    query = tmp_path / "query.fa"
-    query.write_text(">query\nACDE\n")
-    target = tmp_path / "target.fa"
-    target.write_text(">target1\nFGHIK\n>target2\nLMNPQ\n")
+    table = tmp_path / "pairs.tsv"
+    table.write_text("ACDE FGHIK\nACDE LMNPQ\n")
     msa = tmp_path / "msa"
     msa.mkdir()
     alignment = msa / "0.a3m"
@@ -57,7 +55,7 @@ def test_screen_handoff_requires_complete_ranking(tmp_path, monkeypatch, missing
     monkeypatch.setattr(screen.sf.sf2_native, "compiler", lambda: None)
     monkeypatch.setattr(screen, "run_pairs", capture)
     monkeypatch.setattr(subprocess, "run", fake_run)
-    argv = ["-q", str(query), "-t", str(target), "--output", str(root),
+    argv = ["-i", str(table), "--output", str(root),
             "--top-k", "1", "--refine-model", "af2", "boltz-2", "--msa-dir", str(msa)]
     if missing_confidence:
         with pytest.raises(SystemExit) as exc:
@@ -66,7 +64,7 @@ def test_screen_handoff_requires_complete_ranking(tmp_path, monkeypatch, missing
         assert not downstream
     else:
         assert screen.main(argv) == 0
-        assert downstream == [(("query", "ACDE"), ("target2", "LMNPQ"))]
+        assert downstream == [(("ACDE", "ACDE"), ("LMNPQ", "LMNPQ"))]
     with (root / "screen.tsv").open() as stream:
         rows = list(csv.DictReader(stream, delimiter="\t"))
     assert [row["status"] for row in rows] == ["scored", "failed" if missing_confidence else "scored"]

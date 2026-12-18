@@ -48,6 +48,31 @@ BLAST = {
 }
 
 
+def available_cpus() -> int:
+    """Respect the process CPU set and any tighter cgroup-v2 quota."""
+    count = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+    try:
+        count = min(count, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        pass
+    mount = Path("/sys/fs/cgroup")
+    try:
+        for line in Path("/proc/self/cgroup").read_text().splitlines():
+            if not line.startswith("0::"):
+                continue
+            group = (mount / line[3:].lstrip("/")).resolve()
+            while group.is_relative_to(mount):
+                limit = group / "cpu.max"
+                if limit.is_file():
+                    quota, period = limit.read_text().split()
+                    if quota != "max":
+                        count = min(count, int(quota) // int(period))
+                group = group.parent
+    except (OSError, ValueError, ZeroDivisionError):
+        pass
+    return max(1, count)
+
+
 def _download(url: str, dest: Path) -> None:
     subprocess.run(
         [

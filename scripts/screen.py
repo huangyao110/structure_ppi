@@ -13,10 +13,11 @@ if __package__:
     from .gpu_schedule import device_groups
     from .msa import ensure_alignments
     from .infer_cuda import inference_devices
+    from .pair_inputs import prediction_columns, prediction_rows
     from .pair_batch import Pair, export_pair, pair_plan, record_plan, run_pairs
     from .progress import InferenceProgress
     from .run_report import predictions, write_table
-    from .utils import file_sha256, protein_records, sha256_str, write_json
+    from .utils import file_sha256, sha256_str, write_json
     from .workflow import managed_path, pair_identity, result_directory
 else:
     import cli_options as cli
@@ -30,10 +31,11 @@ else:
     from gpu_schedule import device_groups
     from msa import ensure_alignments
     from infer_cuda import inference_devices
+    from pair_inputs import prediction_columns, prediction_rows
     from pair_batch import Pair, export_pair, pair_plan, record_plan, run_pairs
     from progress import InferenceProgress
     from run_report import predictions, write_table
-    from utils import file_sha256, protein_records, sha256_str, write_json
+    from utils import file_sha256, sha256_str, write_json
     from workflow import managed_path, pair_identity, result_directory
 
 
@@ -215,7 +217,7 @@ def screen_contacts(root, pairs, aliases, alignments, args, started):
 
 def screen_parser():
     parser = cli.command_parser("screen", "提取链间接触图，或按 ipTM 初筛并复筛",
-                                usage="%(prog)s -q FASTA -t FASTA -o DIR [选项]")
+                                usage="%(prog)s -i PAIRS.tsv -o DIR [选项]")
     cli.add_pair_inputs(parser)
     cli.add_result_dir(parser)
     parser.add_argument("--contacts", action="store_true",
@@ -276,9 +278,9 @@ def main(argv=None):
     try:
         models = args.model if args.contacts else config.selected_models(args.refine_model or [])
         args.device_groups = inference_devices(args, models)
-        queries = protein_records(args.query.expanduser())
-        targets = protein_records(args.target.expanduser())
+        queries, targets, labels = prediction_columns(prediction_rows(args.input))
         settings, interpreter = screen_settings(args)
+        settings["pairing"] = "rows"
         compatible = sf.compatible_settings if interpreter else None
         with result_directory(args.result_dir) as root:
             started = time.monotonic()
@@ -287,7 +289,7 @@ def main(argv=None):
             alignments = prepare_screen_msa(root, queries, targets, settings, compatible, args)
             settings["alignments"] = {sha256_str(seq): file_sha256(path) for seq, path in alignments.items()}
             record_plan(root, queries, targets, settings, compatible=compatible)
-            pairs, aliases = pair_plan(root, queries, targets)
+            pairs, aliases = pair_plan(root, queries, targets, labels)
             if args.contacts:
                 return screen_contacts(root, pairs, aliases, alignments, args, started)
             return screen(root, pairs, aliases, alignments, interpreter, args, started=started)

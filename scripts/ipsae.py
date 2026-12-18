@@ -6,6 +6,7 @@
 #    pDockQ: Bryant, Pozotti, and Eloffson. https://www.nature.com/articles/s41467-022-28865-w
 #    pDockQ2: Zhu, Shenoy, Kundrotas, Elofsson. https://academic.oup.com/bioinformatics/article/39/7/btad424/7219714
 #    LIS: Kim, Hu, Comjean, Rodiger, Mohr, Perrimon. https://www.biorxiv.org/content/10.1101/2024.02.19.580970v1
+#    CCC: Lambourne et al. https://doi.org/10.1038/s41467-026-70942-x
 
 # Roland Dunbrack
 # Fox Chase Cancer Center
@@ -21,11 +22,12 @@ import argparse
 import json
 import math
 from dataclasses import dataclass
-from itertools import permutations
+from itertools import combinations, permutations
 from pathlib import Path
 from typing import NamedTuple
 
 import numpy as np
+from Bio.PDB.kdtrees import KDTree
 
 if __package__:
     from .prediction_io import read_atom_site, read_confidence
@@ -37,6 +39,9 @@ else:
 
 NUCLEOTIDES = frozenset("DA DC DT DG A C U G".split())
 RESIDUES = NUCLEOTIDES.union("ALA ARG ASN ASP CYS GLN GLU GLY HIS ILE LEU LYS MET PHE PRO SER THR TRP TYR VAL".split())
+# The N-O cutoff includes both hydrogen bonds (<= 3.5 Å) and salt bridges.
+CCC_DISTANCES = {("C", "C"): 5.0, ("N", "O"): 5.5, ("O", "N"): 5.5, ("S", "S"): 2.56}
+CCC_PAE_CUTOFF = 4.0
 
 
 class Atom(NamedTuple):
@@ -87,10 +92,12 @@ class Structure:
     nucleic: set
     coordinates: np.ndarray
     numbers: np.ndarray
+    contact_atoms: list[list[Atom]]
 
 
 def read_structure(path):
     ca, beta, mask = [], {}, []
+    sites = {}
     for atom in atoms(path):
         if atom is None:
             mask.append(False)
@@ -102,7 +109,12 @@ def read_structure(path):
             mask.append(False)
         if atom.name == "CB" or "C3" in atom.name or (atom.residue == "GLY" and atom.name == "CA"):
             beta[atom.chain, atom.number] = atom
+        if atom.name.startswith(("C", "N", "O")) or (atom.residue == "CYS" and atom.name == "SG"):
+            if not all(map(math.isfinite, atom.xyz)):
+                raise ValueError("Invalid coordinates")
+            sites.setdefault((atom.chain, atom.number, atom.residue), []).append(atom)
     cb = [beta.get((a.chain, a.number), a) for a in ca]
+    contact_atoms = [sites.get((a.chain, a.number, a.residue), []) for a in ca]
     indices = {}
     for i, a in enumerate(ca):
         indices.setdefault(a.chain, []).append(i)
@@ -111,7 +123,8 @@ def read_structure(path):
     coords = np.array([a.xyz for a in cb])
     if not np.isfinite(coords).all():
         raise ValueError("Invalid coordinates")
-    return Structure(ca, cb, np.array(mask, dtype=bool), positions, nucleic, coords, np.array([a.number for a in ca]))
+    return Structure(ca, cb, np.array(mask, dtype=bool), positions, nucleic, coords,
+                     np.array([a.number for a in ca]), contact_atoms)
 
 
 @dataclass
@@ -233,6 +246,36 @@ def distances(left, right):
     return np.sqrt(squared, out=squared)
 
 
+def residue_contacts(structure, rows, cols):
+    """Interactome3D contacts, deduplicated by the two global PAE indices."""
+    sites = [(i, atom) for i in rows for atom in structure.contact_atoms[i]]
+    if not sites:
+        return set()
+    tree = KDTree(np.array([atom.xyz for _, atom in sites]), 10)
+    radius = max(CCC_DISTANCES.values())
+    contacts = set()
+    for j in cols:
+        for right in structure.contact_atoms[j]:
+            for hit in tree.search(np.asarray(right.xyz), radius):
+                i, left = sites[hit.index]
+                if hit.radius <= CCC_DISTANCES.get((left.name[0], right.name[0]), -1):
+                    contacts.add((i, j))
+    return contacts
+
+
+def confident_contact_counts(structure, pae):
+    """Use the authors' directed PAE < 4 Å test, sharing geometry across directions."""
+    counts = {}
+    for a, b in combinations(structure.indices, 2):
+        if a in structure.nucleic or b in structure.nucleic:
+            counts[a, b] = counts[b, a] = np.nan
+            continue
+        contacts = residue_contacts(structure, structure.indices[a], structure.indices[b])
+        counts[a, b] = sum(1 for i, j in contacts if pae[i, j] < CCC_PAE_CUTOFF)
+        counts[b, a] = sum(1 for i, j in contacts if pae[j, i] < CCC_PAE_CUTOFF)
+    return counts
+
+
 def docking_scores(pae, contacts, left, right):
     count = int(contacts.sum())
     if not count:
@@ -280,6 +323,7 @@ class PairScore:
     lis: float
     clis: float
     react: float
+    ccc: int | float
     counts: tuple[int, int, int, int]
 
 
@@ -321,7 +365,7 @@ def interface_numbers(mask, numbers, rows, cols):
     return set(numbers[rows[mask.any(axis=1)]].tolist()), set(numbers[cols[mask.any(axis=0)]].tolist())
 
 
-def score_pair(a, b, structure, confidence, distance, pae_cutoff, dist_cutoff, byres):
+def score_pair(a, b, structure, confidence, distance, pae_cutoff, dist_cutoff, byres, ccc):
     rows, cols = structure.indices[a], structure.indices[b]
     protein = a not in structure.nucleic and b not in structure.nucleic
     pae = confidence.pae[np.ix_(rows, cols)]
@@ -336,7 +380,7 @@ def score_pair(a, b, structure, confidence, distance, pae_cutoff, dist_cutoff, b
     write_residues(byres, a, b, structure, confidence, scales, vectors)
     result = PairScore(*scales, confidence.iptm[a, b], vectors[2].max(), pdockq, pdockq2, lis(pae, confident),
                        lis(pae, confident & contacts) if protein else np.nan,
-                       reactifptm(pae, distance, len(structure.ca)) if protein else np.nan, counts)
+                       reactifptm(pae, distance, len(structure.ca)) if protein else np.nan, ccc, counts)
     return result, (left, right)
 
 
@@ -351,7 +395,8 @@ def combine(forward, reverse, boltz):
         max(reverse.iptm, forward.iptm) if boltz else reverse.iptm,
         max(reverse.iptm_pae, forward.iptm_pae), reverse.pdockq, max(reverse.pdockq2, forward.pdockq2),
         (reverse.lis + forward.lis) / 2.0, (reverse.clis + forward.clis) / 2.0,
-        max(reverse.react, forward.react), counts,
+        # Published CCC uses PAE[chain A, chain B] even when the reverse count is higher.
+        max(reverse.react, forward.react), forward.ccc, counts,
     )
 
 
@@ -364,7 +409,7 @@ def score_line(a, b, pae, dist, kind, s, model):
         f"{s.pdockq:8.4f}   {s.pdockq2:8.4f}   {s.lis:8.4f}   "
         f"{res.count:5d}  {chn.count:5d}  {dom.count:5d}  {res.d0:6.2f}  {chn.d0:6.2f}  {dom.d0:6.2f}  "
         f"{left:5d}   {right:5d}   {near_left:5d}   {near_right:5d}   "
-        f"{s.clis:8.6f}   {math.sqrt(s.lis * s.clis):8.6f}   {s.react:8.6f}   {model}\n"
+        f"{s.clis:8.6f}   {math.sqrt(s.lis * s.clis):8.6f}   {s.react:8.6f}   {s.ccc:5}   {model}\n"
     )
 
 
@@ -379,7 +424,7 @@ COLORS = {'A':'magenta',   'B':'marine',   'C':'lime',        'D':'orange',
 SCORE_HEADER = (
     "Chn1 Chn2 PAE Dist Type ipSAE ipSAE_d0chn ipSAE_d0dom ipTM_af ipTM_d0chn "
     "pDockQ pDockQ2 LIS n0res n0chn n0dom d0res d0chn d0dom nres1 nres2 dist1 dist2 "
-    "cLIS iLIS reactifpTM Model\n"
+    "cLIS iLIS reactifpTM CCC Model\n"
 )
 RESIDUE_HEADER = "i   AlignChn ScoredChain  AlignResNum  AlignResType  AlignRespLDDT      n0chn  n0dom  n0res    d0chn     d0dom     d0res   ipTM_pae  ipSAE_d0chn ipSAE_d0dom    ipSAE \n"
 
@@ -423,6 +468,7 @@ def score_structure(pae_path, structure_path, pae_cutoff, dist_cutoff, prefix=No
     """Write all three reports. Calls share no mutable state, including across scoring threads."""
     structure = read_structure(structure_path)
     confidence = read_scores(pae_path, structure_path, structure)
+    ccc = confident_contact_counts(structure, confidence.pae)
     if prefix is None:
         prefix = score_report_path(structure_path, pae_cutoff, dist_cutoff).with_suffix("")
     pairs = {}
@@ -436,7 +482,7 @@ def score_structure(pae_path, structure_path, pae_cutoff, dist_cutoff, prefix=No
                 distance = distance.T
             else:
                 distance = distances(structure.coordinates[structure.indices[a]], structure.coordinates[structure.indices[b]])
-            pairs[a, b] = score_pair(a, b, structure, confidence, distance, pae_cutoff, dist_cutoff, byres)
+            pairs[a, b] = score_pair(a, b, structure, confidence, distance, pae_cutoff, dist_cutoff, byres, ccc[a, b])
     with open(f"{prefix}.txt", "w", encoding="utf-8") as out, open(f"{prefix}.pml", "w", encoding="utf-8") as pml:
         write_summary(out, pml, pairs, confidence.boltz, str(structure_path.with_suffix("")),
                       score_cutoff(pae_cutoff), score_cutoff(dist_cutoff))
