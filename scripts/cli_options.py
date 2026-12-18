@@ -3,6 +3,7 @@
 import argparse
 import math
 import os
+from copy import copy
 from pathlib import Path
 
 if __package__:
@@ -11,6 +12,62 @@ if __package__:
 else:
     import config
     from gpu_schedule import add_gpu_arguments
+
+
+# Keep examples beside the parser contract. These are also parsed in the CLI tests.
+EXAMPLES = {
+    "run": ("-q query.fa -t target.fa --model af2 -o results/pair",
+            "-q query.fa -t targets.fa --model af2 boltz-2 --dry-run"),
+    "screen": ("-q query.fa -t targets.fa -o results/screen",
+               "-q query.fa -t targets.fa --top-k 10 --refine-model af2 -o results/refine",
+               "--contacts -q query.fa -t targets.fa -o results/contacts"),
+    "bench": ("pairs -i pairs.tsv -o scores.tsv", "structure -i refs/ -o results/bench",
+              "screen -i results/screen --labels labels.tsv"),
+    "bench pairs": ("-i pairs.tsv -o scores.tsv", "-i pairs.tsv --mode concat -o contacts.tsv",
+                    "-i ids.tsv --fasta proteins.fa --model af2 boltz-2 -o results/pairs"),
+    "bench structure": ("-i refs/ -o results/bench", "-i complex.cif --chains A B --model boltz-2 -o results/ab"),
+    "bench screen": ("-i results/screen --labels labels.tsv", "-i results/screen --baseline results/direct -o metrics.json"),
+    "msa": ("-i query.fa target.fa -o alignments", "-i proteins.fa --msa-dir alignments --msa-offline -o local"),
+    "trim": ("-q query.fa -t target.fa --msa-dir alignments -o trimmed",),
+    "infer": ("-q query.fa -t target.fa --model af2 --msa-dir alignments -o predictions",
+              "-q query.fa -t target.fa --model ef2-fast -o predictions-fast"),
+    "score": ("--result-dir results/pair", "-i predictions -o scores.csv"),
+    "export": ("-q query.fa -t targets.fa --msa-dir alignments -o inputs.json",
+               "--pairs pairs.tsv --msa-dir alignments --format boltz -o inputs/"),
+    "models": ("", "install --model af2 boltz-2"),
+    "models install": ("--model af2 boltz-2", "--model sf2 --sf-version 155m --weights-dir weights"),
+    "doctor": ("--quick", "--model af2", "create --model af2"),
+    "doctor create": ("--model af2", "--skip-weights"),
+    "update": ("",),
+}
+
+
+class CommandHelp(argparse.RawDescriptionHelpFormatter):
+    """Show one short and one long spelling. Legacy aliases remain accepted."""
+
+    def _format_action_invocation(self, action):
+        if len(action.option_strings) > 1:
+            action = copy(action)
+            short = [flag for flag in action.option_strings if len(flag) == 2]
+            long = [flag for flag in action.option_strings if flag.startswith("--")]
+            action.option_strings = short[:1] + long[:1] or action.option_strings[:1]
+        return super()._format_action_invocation(action)
+
+
+def example(command, index=0, *, program="structppi"):
+    return f"{program} {command} {EXAMPLES[command][index]}".rstrip()
+
+
+def examples(command):
+    return "示例\n" + "\n".join(f"  {example(command, i)}" for i in range(len(EXAMPLES[command])))
+
+
+def command_parser(command, description, *, epilog=None, usage=None):
+    footer = examples(command)
+    if epilog:
+        footer = f"{epilog}\n\n{footer}"
+    return argparse.ArgumentParser(prog=f"structppi {command}", description=description, usage=usage,
+                                   formatter_class=CommandHelp, epilog=footer)
 
 
 def positive_int(value: str) -> int:
@@ -40,7 +97,7 @@ def add_pair_inputs(parser, *, single=False):
     parser.add_argument("-t", "--target", type=Path, required=True, metavar="FASTA", help=f"目标链，{source}")
 
 
-def add_result_dir(parser, *, required=True):
+def add_result_dir(parser, *, required=True, help_text="结果目录，重复运行时复用已完成的预测"):
     parser.add_argument(
         "-o",
         "--output",
@@ -49,12 +106,12 @@ def add_result_dir(parser, *, required=True):
         type=Path,
         required=required,
         metavar="DIR",
-        help="结果目录，重复运行时复用已完成的预测",
+        help=help_text,
     )
 
 
 def add_models(parser, *, required=False, default=None):
-    hint = f"。默认使用 {default}" if default else ""
+    hint = f"。默认值为 {default}" if default else ""
     parser.add_argument(
         "--model",
         type=config.model_name,
@@ -63,7 +120,7 @@ def add_models(parser, *, required=False, default=None):
         action="extend",
         nargs="+",
         required=required,
-        help=f"可选 {', '.join(config.MODELS)}。可指定多个模型，all 表示全部{hint}",
+        help=f"可指定多个模型，all 表示全部{hint}。用 structppi models 查看名称和简写",
     )
 
 
@@ -116,6 +173,7 @@ def add_execution(parser, *, batch=True):
         help="同一复合物每次最多提交的种子数，默认 %(default)s，设为 1 可逐个提交",
     )
     group.add_argument("--weights-dir", type=Path, metavar="DIR", help=config.WEIGHTS_HELP)
+    group = parser.add_argument_group("SimpleFold2")
     add_sf2_version(group)
     group.add_argument("--sf-steps", type=positive_int, metavar="N",
                        help="SimpleFold2 扩散采样步数，默认使用模型配置（标准版 200）。减少步数会改变预测结果")
@@ -160,14 +218,13 @@ def _add_compatibility_options(parser):
 def add_msa_options(parser, *, cached_only=False):
     group = parser.add_argument_group("序列比对")
     mode = group.add_mutually_exclusive_group()
-    help_text = "默认读取已有 A3M，不发起搜索" if cached_only else "默认使用 MSA，优先复用缓存，缺失时向配置的服务请求"
-    help_text += "。ESMFold2 系列的 Fast 模型只用序列"
-    mode.add_argument("--msa", dest="no_msa", action="store_false", default=None, help=help_text)
-    mode.add_argument("--no-msa", action="store_true", help="仅传入序列，显式关闭模型的 MSA 输入")
+    # MSA is automatic. Keep the explicit positive form for existing workflows.
+    mode.add_argument("--msa", dest="no_msa", action="store_false", default=None, help=argparse.SUPPRESS)
+    mode.add_argument("--no-msa", action="store_true", help="仅用序列推理。ESMFold2 Fast 系列自动使用此模式")
     if cached_only:
-        group.add_argument("-a3m", "--msa-dir", type=Path, metavar="DIR", help="复用所有链的本地 A3M")
+        group.add_argument("--msa-dir", "-a3m", type=Path, metavar="DIR", help="读取已有 A3M，infer 不发起搜索")
         return
-    group.add_argument("--msa-dir", type=Path, metavar="DIR", help="按序列复用本地 A3M 缓存")
+    group.add_argument("--msa-dir", type=Path, metavar="DIR", help="优先复用本地 A3M，默认向比对服务请求缺失项")
     group.add_argument("--msa-offline", action="store_true", help="只使用本地比对，不向服务器提交序列")
     group.add_argument("--msa-server", metavar="URL", help="仅使用指定的 ColabFold 兼容服务")
     group.add_argument(
@@ -196,6 +253,23 @@ def add_crop_options(parser):
     )
 
 
+def msa_stage_options(args):
+    """Forward the same search and cache policy for one pair or a ready queue."""
+    options = ["--cpu", str(args.msa_cpu), "--timeout", str(args.msa_timeout)]
+    if args.msa_server:
+        options.extend(["--msa-server", args.msa_server])
+    if getattr(args, "msa_offline", False):
+        options.append("--msa-offline")
+    if args.msa_dir:
+        options.extend(["--msa-dir", str(args.msa_dir.expanduser().resolve())])
+    return options
+
+
+def score_stage_options(args, *, workers=None):
+    return ["--pae-cutoff", str(args.pae_cutoff), "--dist-cutoff", str(args.dist_cutoff),
+            "--score-workers", str(args.score_workers if workers is None else workers)]
+
+
 def add_scoring(parser, *, cutoffs=True):
     group = parser.add_argument_group("评分")
     group.add_argument(
@@ -203,7 +277,7 @@ def add_scoring(parser, *, cutoffs=True):
         type=positive_int,
         default=config.SCORE_WORKERS,
         metavar="N",
-        help="并发评分进程数，默认 %(default)s",
+        help="并发评分任务上限，默认 %(default)s",
     )
     if cutoffs:
         group.add_argument(
@@ -223,7 +297,26 @@ def add_scoring(parser, *, cutoffs=True):
 
 
 def parse_prediction_args(parser, argv):
-    args = parser.parse_args(argv)
+    return validate_prediction_args(parser, parser.parse_args(argv))
+
+
+def configure_contacts(parser, args, option):
+    """Both screen and labelled pairs use the same contact-only models and queue."""
+    models = (args.model,) if isinstance(args.model, str) else (args.model or ())
+    if any(model not in (*config.CONTACT_MODELS, "all") for model in models):
+        parser.error(f"{option} supports --model ptxm or ef2.1-fast")
+    if args.gpus_per_fold != 1:
+        parser.error(f"{option} uses one GPU per pair. Use --devices for independent jobs.")
+    if args.backend == "python":
+        parser.error(f"{option} requires the CUDA backend")
+    args.contacts = True
+    args.model = config.CONTACT_MODELS if not models or "all" in models else config.selected_models(models)
+    args.backend = "cuda"
+    if args.no_msa is None and not (args.msa_dir or args.msa_offline or args.msa_server):
+        args.no_msa = True
+
+
+def validate_prediction_args(parser, args):
     models = [args.model] if isinstance(args.model, str) else (args.model or [])
     selected = config.selected_models([*models, *(getattr(args, "refine_model", None) or [])])
     # A crop can need a search even if all prediction checkpoints are sequence-only.

@@ -1,6 +1,5 @@
 """Compare a completed screen with independent labels or a complete direct run."""
 
-import argparse
 import csv
 import json
 import math
@@ -9,31 +8,18 @@ from pathlib import Path
 from statistics import median
 
 if __package__:
-    from .pair_inputs import fasta_lookup, table_rows
-    from .utils import sha256_str, write_json
-    from .cli_options import positive_int
+    from .pair_inputs import chain_index, fasta_lookup, screen_pair_name, table_rows
+    from .utils import read_json, sha256_str, write_json
+    from . import cli_options as cli
 else:
-    from pair_inputs import fasta_lookup, table_rows
-    from utils import sha256_str, write_json
-    from cli_options import positive_int
+    from pair_inputs import chain_index, fasta_lookup, screen_pair_name, table_rows
+    from utils import read_json, sha256_str, write_json
+    import cli_options as cli
 
 
 def read_table(path):
     with path.open(encoding="utf-8", newline="") as stream:
         yield from csv.DictReader(stream, delimiter="\t")
-
-
-def read_json(path):
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def chain_index(records):
-    # The first occurrence of each sequence defines its canonical ordinal.
-    names, positions = defaultdict(set), {}
-    for index, (name, digest) in enumerate(records):
-        names[name].add(digest)
-        positions.setdefault(digest, index)
-    return names, positions
 
 
 def label_map(path, plan, fasta):
@@ -65,7 +51,7 @@ def label_map(path, plan, fasta):
             if digest not in positions:
                 raise ValueError(f"{path}:{line}: protein {value!r} not found in the screen inputs")
             ids.append(positions[digest])
-        name = f"pair_{ids[0] * len(plan['targets']) + ids[1] + 1:09d}"
+        name = screen_pair_name(*ids, len(plan["targets"]))
         label = int(fields[2])
         if labels.setdefault(name, label) != label:
             raise ValueError(f"{path}:{line}: conflicting labels for {name}")
@@ -105,6 +91,8 @@ def prediction_results(root, expected):
 
 def evaluate(root, *, labels=None, baseline=None, k=None, fasta=None):
     plan = read_json(root / "pair_plan.json")
+    if plan.get("settings", {}).get("mode") == "contacts":
+        raise ValueError("Contact maps have no ipTM ranking. Use a ranked screen directory for bench screen.")
     metrics = read_json(root / "screen_metrics.json")
     if not metrics["screen_complete"]:
         raise ValueError("Cannot evaluate an incomplete ranking")
@@ -154,13 +142,13 @@ def evaluate(root, *, labels=None, baseline=None, k=None, fasta=None):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="structppi bench screen", description=__doc__)
-    parser.add_argument("-i", "--input", type=Path, required=True, help="Completed screen directory")
+    parser = cli.command_parser("bench screen", "用标注或全量预测结果评估初筛")
+    parser.add_argument("-i", "--input", type=Path, required=True, help="已完成的初筛结果目录")
     parser.add_argument("--labels", type=Path, help="protein1, protein2, label 表格，兼容 pair、label 两列 TSV")
     parser.add_argument("--fasta", type=Path, help="可选，按 FASTA 解析标注表中的 ID")
-    parser.add_argument("--baseline", type=Path, help="Direct multi-record run covering all candidates")
-    parser.add_argument("--top-k", type=positive_int, help="Re-evaluate at K without running inference")
-    parser.add_argument("-o", "--output", type=Path, help="Optional JSON output path")
+    parser.add_argument("--baseline", type=Path, help="覆盖全部候选的批量 run 结果目录")
+    parser.add_argument("--top-k", type=cli.positive_int, help="按新的 K 值评估，无需重新推理")
+    parser.add_argument("-o", "--output", type=Path, help="另存为 JSON 文件")
     args = parser.parse_args(argv)
     if args.fasta and not args.labels:
         parser.error("--fasta requires --labels")

@@ -19,9 +19,11 @@ else:
     from utils import file_sha256
 
 
-def artifact_digests(directory):
+def artifact_digests(directory, output_format=None):
     result = {}
-    for name in (config.STRUCTURE_CIF, config.CONFIDENCE_FILENAME, config.CONFIDENCE_SUMMARY_FILENAME):
+    names = ((config.CONTACT_FILENAME,) if output_format == "contacts" else
+             (config.STRUCTURE_CIF, config.CONFIDENCE_FILENAME, config.CONFIDENCE_SUMMARY_FILENAME))
+    for name in names:
         path = directory / name
         if path.is_symlink() or not path.is_file() or not path.stat().st_size:
             raise ValueError(f"Missing or invalid output {path}")
@@ -77,18 +79,36 @@ def weight_identity(model, weights, checkpoint=None, backend=None):
     return identities
 
 
+def read_atom_site(path):
+    """Read just the atom table, with the same column names as Bio.PDB's writer."""
+    try:
+        import gemmi
+    except ImportError:
+        from Bio.PDB.MMCIF2Dict import MMCIF2Dict
+
+        return MMCIF2Dict(str(path))
+    try:
+        block = gemmi.cif.read_file(str(path)).sole_block()
+        columns = block.get_mmcif_category("_atom_site.")
+    except (RuntimeError, ValueError) as exc:
+        raise ValueError(f"Invalid mmCIF {path}: {exc}") from exc
+    # Gemmi decodes '.' as False. Never let float(False) turn a missing
+    # coordinate into a real zero. Preserve '?' and '.' for external ligands.
+    return {"_atom_site." + key: [v if isinstance(v, str) else "." if v is False else "?" for v in values]
+            for key, values in columns.items()}
+
+
 def structure_positions(path, sequences, *, table=None):
     """Check coordinates and map the emitted protein C-alpha atoms to the requested chains."""
-    from Bio.PDB.MMCIF2Dict import MMCIF2Dict
     from Bio.SeqUtils import seq1
 
     try:
         if table is None:
-            table = MMCIF2Dict(str(path))
+            table = read_atom_site(path)
         asym = "auth_asym_id" if "_atom_site.auth_asym_id" in table else "label_asym_id"
         fields = (asym, "label_atom_id", "label_comp_id", "label_seq_id", "Cartn_x", "Cartn_y", "Cartn_z")
         atoms = zip(*(table["_atom_site." + key] for key in fields), strict=True)
-        chains = {}
+        chains, letters = {}, {}
         positions = []
         atom_chains = []
         for chain, name, residue, number, x, y, z in atoms:
@@ -96,7 +116,9 @@ def structure_positions(path, sequences, *, table=None):
                 raise ValueError("nonfinite coordinates")
             atom_chains.append(chain)
             if name == "CA":
-                chains.setdefault(chain, []).append(seq1(residue))
+                if residue not in letters:
+                    letters[residue] = seq1(residue)
+                chains.setdefault(chain, []).append(letters[residue])
                 positions.append((chain, int(number)))
         if (tuple("".join(seq) for seq in chains.values()) != tuple(sequences)
                 or len(set(positions)) != len(positions) or set(atom_chains) != set(chains)):
@@ -118,7 +140,8 @@ if msgspec is not None:
         token_plddts: Any = msgspec.UNSET
 
 
-def _confidence_data(path, n):
+def read_confidence(path, n=None):
+    """Skip unused AF3 matrices. Publication also requires an exact token count."""
     raw = path.read_bytes()
     if msgspec is not None:
         try:
@@ -127,13 +150,15 @@ def _confidence_data(path, n):
             # Preserve the existing field-specific errors and legacy JSON support.
             pass
         else:
-            if len(record.pae) != n or any(len(row) != n for row in record.pae):
+            if n is not None and (len(record.pae) != n or any(len(row) != n for row in record.pae)):
                 raise ValueError("invalid PAE matrix")
             return {k: v for k, v in msgspec.structs.asdict(record).items() if v is not msgspec.UNSET}
 
     data = json.loads(raw)
     if not isinstance(data, dict):
         raise ValueError("invalid confidence object")
+    if n is None:
+        return data
     pae = data["pae"]
     if not isinstance(pae, list) or len(pae) != n or any(
             not isinstance(r, list) or len(r) != n or not all(map(_valid, r)) for r in pae):
@@ -154,7 +179,7 @@ def validate_prediction(directory, sequences, *, table=None):
         metrics = [summary[k] for k in ("iptm", "ptm") if isinstance(summary, dict) and summary.get(k) is not None]
         if not metrics or not all(_valid(m, 1) for m in metrics):
             raise ValueError("missing or invalid confidence summary")
-        data = _confidence_data(directory / config.CONFIDENCE_FILENAME, n)
+        data = read_confidence(directory / config.CONFIDENCE_FILENAME, n)
         tokens = list(zip(data["token_chain_ids"], data["token_res_ids"], strict=True))
         if tokens != positions or data.get("atom_chain_ids", atom_chains) != atom_chains:
             raise ValueError("confidence order does not match structure")
@@ -169,21 +194,29 @@ def validate_prediction(directory, sequences, *, table=None):
 
 def write_token_prediction(destination, structure, summary, pae, plddt, chain_ids, residue_ids):
     """Write a dense confidence matrix in the standard format without duplicating it in memory."""
+    import numpy as np
+
     if pae.shape != (len(plddt), len(plddt)):
         raise ValueError("PAE dimensions do not match structure")
     destination.mkdir()
     shutil.copyfile(structure, destination / config.STRUCTURE_CIF)
     (destination / config.CONFIDENCE_SUMMARY_FILENAME).write_text(json.dumps(summary) + "\n", encoding="utf-8")
     # Write one PAE row at a time to avoid a second full matrix of Python numbers.
-    with (destination / config.CONFIDENCE_FILENAME).open("w", encoding="utf-8") as stream:
-        stream.write('{"pae":[')
+    with (destination / config.CONFIDENCE_FILENAME).open("wb") as stream:
+        stream.write(b'{"pae":[')
         for i, row in enumerate(pae):
             if i:
-                stream.write(",")
-            stream.write(json.dumps(row.tolist(), allow_nan=False, separators=(",", ":")))
-        stream.write('],"token_chain_ids":' + json.dumps(chain_ids))
-        stream.write(',"token_res_ids":' + json.dumps(residue_ids))
-        stream.write(',"token_plddts":' + json.dumps(plddt, allow_nan=False) + "}\n")
+                stream.write(b",")
+            if msgspec is None:
+                stream.write(json.dumps(row.tolist(), allow_nan=False, separators=(",", ":")).encode())
+            else:
+                # msgspec encodes non-finite values as null. Reject them here.
+                if not np.isfinite(row).all():
+                    raise ValueError("nonfinite PAE")
+                stream.write(msgspec.json.encode(row.tolist()))
+        stream.write(b'],"token_chain_ids":' + json.dumps(chain_ids).encode())
+        stream.write(b',"token_res_ids":' + json.dumps(residue_ids).encode())
+        stream.write(b',"token_plddts":' + json.dumps(plddt, allow_nan=False).encode() + b"}\n")
 
 
 def read_pdb(path):
@@ -197,15 +230,12 @@ def read_pdb(path):
         raise ValueError(f"Invalid PDB: {exc}") from exc
 
 
-def publish_prediction(result: Path, target: Path, prediction_info: dict, sequences) -> None:
-    spec = config.MODELS[prediction_info["model"]]
-    output_format = prediction_info.get("output_format", spec.output_format)
+def prepare_structure(result, output_format, sequences, table):
     structure_name = f"{config.STRUCTURE_STEM}.{output_format}"
     for filename in (structure_name, config.CONFIDENCE_FILENAME, config.CONFIDENCE_SUMMARY_FILENAME):
         path = result / filename
         if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
             raise RuntimeError(f"Inference backend did not write {filename}")
-    table = None
     if output_format == "pdb":
         from Bio.PDB import MMCIFIO
 
@@ -219,9 +249,25 @@ def publish_prediction(result: Path, target: Path, prediction_info: dict, sequen
         # CIFs and previously published files still go through the file parser.
         table = getattr(writer, "dic", None)
     validate_prediction(result, sequences, table=table)
+
+
+def publish_prediction(result: Path, target: Path, prediction_info: dict, sequences, *, table=None) -> float | None:
+    """Publish validated artifacts and return the maximum already computed for a contact map."""
+    spec = config.MODELS[prediction_info["model"]]
+    output_format = prediction_info.get("output_format", spec.output_format)
+    contact_max = None
+    if output_format == "contacts":
+        if __package__:
+            from .contact_maps import validate_contacts
+        else:
+            from contact_maps import validate_contacts
+        contact_max = validate_contacts(result, sequences)
+    else:
+        prepare_structure(result, output_format, sequences, table)
     # First use may have downloaded weights since planning.
-    record = {**prediction_info, "artifacts": artifact_digests(result),
+    record = {**prediction_info, "artifacts": artifact_digests(result, output_format),
               "weights": weight_identity(prediction_info["model"], Path(prediction_info["weights_dir"]),
                                          prediction_info["checkpoint"], prediction_info.get("backend"))}
     (result / config.PREDICTION_FILENAME).write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     result.rename(target)
+    return contact_max

@@ -1,7 +1,6 @@
 import argparse
 import json
 import math
-import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -11,16 +10,16 @@ from tempfile import TemporaryDirectory
 
 if __package__:
     from . import cli_options as cli, config
-    from .utils import file_sha256, score_sidecars, scoring_environment
+    from .utils import file_sha256, read_json, score_report_path, score_sidecars
     from .prediction_io import artifact_digests
-    from .run_report import EVENT_PREFIX
+    from .run_report import EVENT_PREFIX, write_table
     from .workflow import add_output_arguments, run_individual_stage
 else:
     import cli_options as cli
     import config
-    from utils import file_sha256, score_sidecars, scoring_environment
+    from utils import file_sha256, read_json, score_report_path, score_sidecars
     from prediction_io import artifact_digests
-    from run_report import EVENT_PREFIX
+    from run_report import EVENT_PREFIX, write_table
     from workflow import add_output_arguments, run_individual_stage
 
 ipsae_path = Path(__file__).resolve().parent / "ipsae.py"
@@ -72,11 +71,6 @@ def read_result(path: Path):
     return read_boltz_result(path)
 
 
-def read_json(file: Path):
-    with open(file, "r") as f:
-        return json.load(f)
-
-
 def read_ipsae(file: Path):
     # Only the first max row is used. Model paths in the last field may contain spaces.
     with file.open(encoding="utf-8") as stream:
@@ -109,13 +103,6 @@ def resolve_output_csv(output_path: Path) -> Path:
     return output_path / config.LEGACY_SCORES_FILENAME
 
 
-def build_ipsae_txt_path(structure_file: Path, pae_cutoff: float, dist_cutoff: float) -> Path:
-    pae_string, dist_string = [f"{int(cutoff):02d}" if int(cutoff) == cutoff else str(cutoff)
-                               for cutoff in (pae_cutoff, dist_cutoff)]
-    stem = config.SCORE_REPORT_PATTERN.format(structure=structure_file.stem, pae=pae_string, distance=dist_string)
-    return structure_file.parent / f"{stem}.txt"
-
-
 def run_ipsae(
     pae_file: Path, structure_file: Path, pae_cutoff: float, dist_cutoff: float,
     details_dir: Path | None = None,
@@ -132,7 +119,7 @@ def score_prediction(pae_file: Path, structure_file: Path, pae_cutoff: float, di
             return verified[path]
         return file_sha256(path)
 
-    output_txt = build_ipsae_txt_path(structure_file, pae_cutoff, dist_cutoff)
+    output_txt = score_report_path(structure_file, pae_cutoff, dist_cutoff)
     if details_dir is not None:
         details_dir.mkdir(parents=True, exist_ok=True)
         output_txt = details_dir / output_txt.name
@@ -153,11 +140,16 @@ def score_prediction(pae_file: Path, structure_file: Path, pae_cutoff: float, di
 
     with TemporaryDirectory(prefix=".score-", dir=output_txt.parent) as temporary:
         staged = Path(temporary) / output_txt.name
-        command = [sys.executable, str(ipsae_path), str(pae_file), str(structure_file),
-                   str(pae_cutoff), str(dist_cutoff), str(staged.with_suffix(""))]
-        result = subprocess.run(command, capture_output=True, text=True, env=scoring_environment())
-        if result.returncode != 0:
-            raise RuntimeError(f"ipsae failed for {structure_file.name}: {result.stderr.strip() or result.stdout.strip()}")
+        try:
+            if __package__:
+                from .ipsae import score_structure
+            else:
+                from ipsae import score_structure
+            score_structure(pae_file, structure_file, pae_cutoff, dist_cutoff, staged.with_suffix(""))
+        except Exception as exc:
+            # Isolate malformed external inputs to the current sample, including
+            # compressed archive errors. Never swallow process cancellation.
+            raise RuntimeError(f"ipsae failed for {structure_file.name}: {exc}") from exc
         scores = cached_scores(staged)
         if scores is None:
             raise FileNotFoundError(f"Expected ipSAE output not found: {output_txt}")
@@ -206,7 +198,7 @@ def score_sample(path, pae_cutoff, dist_cutoff, details_dir, scorer_digest):
 
 
 class ScorePool:
-    """Start independent score processes as soon as the inference stage publishes each directory."""
+    """Score published predictions in a bounded thread pool shared across cases."""
 
     def __init__(self, workers, pae_cutoff, dist_cutoff, details_dir):
         self.options = (pae_cutoff, dist_cutoff, details_dir, file_sha256(ipsae_path))
@@ -225,6 +217,49 @@ class ScorePool:
         return self.pending[path]
 
 
+def sample_results(paths, workers, pae, dist, details, pool, *, show_progress):
+    """Use the outer case worker directly when it already limits concurrency."""
+    if pool is None and (workers == 1 or len(paths) <= 1):
+        digest = file_sha256(ipsae_path)
+        for path in paths:
+            yield path.name, score_sample(path, pae, dist, details, digest)
+        return
+    manager = nullcontext(pool) if pool is not None else ScorePool(workers, pae, dist, details)
+    with manager as scoring:
+        # Reuse work submitted while the GPU was running and include historical predictions.
+        for path in paths:
+            scoring.submit(path)
+        if show_progress:
+            from tqdm import tqdm
+            paths = tqdm(paths, "Calculating ipSAE")
+        for path in paths:
+            yield path.name, scoring.pending.pop(path).result()
+
+
+def score_directory(input_root, output, pae_cutoff, dist_cutoff, details, *, workers, pool, emit):
+    if not input_root.is_dir():
+        raise FileNotFoundError(f"Input path not found: {input_root}")
+    paths = [p for p in sorted(input_root.iterdir())
+             if p.is_dir() and not p.name.startswith(config.PREDICTION_WORK_PREFIX)]
+    fields = {}
+    rows = {}
+    for name, (summary, scores, error) in sample_results(
+            paths, workers, pae_cutoff, dist_cutoff, details, pool, show_progress=emit is print):
+        if summary is None and scores is None and error is None:
+            continue
+        row = dict(summary or {})
+        fields.update(dict.fromkeys(row))
+        row.update(dict.fromkeys(SCORE_COLUMNS.values()))
+        row.update(scores or {})
+        row.update(pdcokq=row["pdockq"], ipsae_error=error, pae_cutoff=pae_cutoff, dist_cutoff=dist_cutoff)
+        rows[name] = row
+    fields.update(dict.fromkeys((*SCORE_COLUMNS.values(), "pdcokq", "ipsae_error", "pae_cutoff", "dist_cutoff")))
+    output_csv = resolve_output_csv(output)
+    write_table(output_csv, ("", *fields), ({**row, "": name} for name, row in rows.items()), delimiter=",")
+    emit(f"Wrote {len(rows)} score rows to {output_csv}")
+    return rows, list(fields)
+
+
 def calc_ipsae(
     boltz_predres_out: str,
     output_dir: str,
@@ -233,49 +268,34 @@ def calc_ipsae(
     details_dir: Path | None = None,
     *, workers: int = config.SCORE_WORKERS, pool: ScorePool | None = None, emit=print,
 ):
-    input_root = Path(boltz_predres_out)
-    if not input_root.exists():
-        raise FileNotFoundError(f"Input path not found: {input_root}")
+    """Keep the Python API's DataFrame return type without importing pandas for CLI jobs."""
+    import pandas as pd
 
-    result_dirs = [path for path in sorted(input_root.iterdir())
-                   if path.is_dir() and not path.name.startswith(config.PREDICTION_WORK_PREFIX)]
-    summaries = {}
-    scores_by_sample = {}
-    failed_samples = {}
-    manager = nullcontext(pool) if pool is not None else ScorePool(workers, pae_cutoff, dist_cutoff, details_dir)
-    with manager as scoring:
-        # Include historical predictions in the CSV and reuse work already submitted by run.
-        for path in result_dirs:
-            scoring.submit(path)
-        import pandas as pd
-        from tqdm import tqdm
+    rows, fields = score_directory(Path(boltz_predres_out), Path(output_dir), pae_cutoff, dist_cutoff, details_dir,
+                                   workers=workers, pool=pool, emit=emit)
+    return pd.DataFrame.from_dict(rows, orient="index", columns=fields)
 
-        for path in tqdm(result_dirs, "Calculating ipsae", disable=emit is not print):
-            summary, scores, error = scoring.pending.pop(path).result()
-            if summary is not None:
-                summaries[path.name] = summary
-            if scores is not None:
-                scores_by_sample[path.name] = scores
-            if error is not None:
-                failed_samples[path.name] = error
 
-    data = pd.DataFrame(summaries).T
-    scores = pd.DataFrame.from_dict(scores_by_sample, orient="index", columns=list(SCORE_COLUMNS.values()))
-    data = data.reindex(data.index.union(scores.index).union(failed_samples))
-    for name in scores:
-        data[name] = scores[name]
-    data["pdcokq"] = data["pdockq"]  # Legacy CSV column name.
-    data["ipsae_error"] = data.index.map(failed_samples)
-    data["pae_cutoff"] = pae_cutoff
-    data["dist_cutoff"] = dist_cutoff
-
-    output_csv = resolve_output_csv(Path(output_dir))
-    with TemporaryDirectory(prefix=".scores-", dir=output_csv.parent) as temporary:
-        staged = Path(temporary) / output_csv.name
-        data.to_csv(staged)
-        staged.replace(output_csv)
-    emit(f"Wrote {len(data)} score rows to {output_csv}")
-    return data
+def report_scores(rows, report_events, requested, emit, error):
+    if report_events:
+        fields = ("ipsae", "ipsae_error", "pae_cutoff", "dist_cutoff")
+        reported = {name: {key: "" if row[key] is None else str(row[key]) for key in fields}
+                    for name, row in rows.items()}
+        emit(EVENT_PREFIX + json.dumps({"scores": reported}))
+    if requested is not None:
+        for name, row in rows.items():
+            if name not in requested and row["ipsae"] is None:
+                emit(f"Warning: historical prediction {name}: {row['ipsae_error']}")
+        rows = {name: rows.get(name, {}) for name in requested}
+    if not rows:
+        error("score: no predictions to score")
+        return 1
+    failed = False
+    for name, row in rows.items():
+        if row.get("ipsae") is None:
+            error(f"score: {name}: {row.get('ipsae_error') or 'missing score'}")
+            failed = True
+    return int(failed)
 
 
 def main(argv=None, *, pool=None, emit=print, requested=None):
@@ -285,14 +305,12 @@ def main(argv=None, *, pool=None, emit=print, requested=None):
         else:
             emit(message)
 
-    parser = argparse.ArgumentParser(
-        prog="structppi score",
-        description="扫描推理输出并汇总 ipSAE、pDockQ2、iLIS 和 reactifpTM 等界面评分"
-    )
+    parser = cli.command_parser("score", "汇总 ipSAE、pDockQ2、iLIS 和 reactifpTM 等界面评分",
+                                usage="%(prog)s (--result-dir DIR | -i INPUT -o OUTPUT) [选项]")
     parser.add_argument("-i", "--input",
                         help="推理输出根目录，每个子目录包含结构和置信度文件")
     add_output_arguments(parser, f"输出 CSV 路径，或目录（目录则写入 {config.LEGACY_SCORES_FILENAME}）")
-    parser.add_argument("--details-dir", type=Path, help="Directory for per-model scoring reports")
+    parser.add_argument("--details-dir", type=Path, help="各模型评分明细的输出目录")
     parser.add_argument("--strict", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--report-events", action="store_true", help=argparse.SUPPRESS)
     cli.add_scoring(parser)
@@ -302,28 +320,12 @@ def main(argv=None, *, pool=None, emit=print, requested=None):
     if args.input is None:
         parser.error("-i/--input is required with -o/--output")
     try:
-        scores = calc_ipsae(args.input, args.output, args.pae_cutoff, args.dist_cutoff, args.details_dir,
-                            workers=args.score_workers, pool=pool, emit=emit)
+        rows, _ = score_directory(Path(args.input), Path(args.output), args.pae_cutoff, args.dist_cutoff,
+                                  args.details_dir, workers=args.score_workers, pool=pool, emit=emit)
     except (OSError, ValueError) as exc:
         error(f"score: {exc}")
         return 1
-    if args.report_events:
-        fields = ["ipsae", "ipsae_error", "pae_cutoff", "dist_cutoff"]
-        reported = scores[fields].astype("string").fillna("").to_dict(orient="index")
-        emit(EVENT_PREFIX + json.dumps({"scores": reported}))
-    if requested is not None:
-        historical = scores.loc[~scores.index.isin(requested) & scores["ipsae"].isna()]
-        for name, reason in historical["ipsae_error"].items():
-            emit(f"Warning: historical prediction {name}: {reason}")
-        scores = scores.reindex(list(requested))
-    if scores.empty:
-        error("score: no predictions to score")
-        return 1
-    if scores["ipsae"].isna().any():
-        for name, reason in scores.loc[scores["ipsae"].isna(), "ipsae_error"].fillna("missing score").items():
-            error(f"score: {name}: {reason}")
-        return 1
-    return 0
+    return report_scores(rows, args.report_events, requested, emit, error)
 
 
 if __name__ == "__main__":

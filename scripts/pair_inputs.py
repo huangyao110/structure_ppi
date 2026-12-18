@@ -1,6 +1,7 @@
 """Read ordered pairs once for prediction, export and offline evaluation."""
 
 import csv
+from collections import defaultdict
 
 if __package__:
     from .utils import protein_records, protein_sequence
@@ -8,6 +9,19 @@ else:
     from utils import protein_records, protein_sequence
 
 COLUMNS = ("protein1", "protein2", "label")
+
+
+def chain_index(records):
+    """The first occurrence of each sequence defines its canonical screen ordinal."""
+    names, positions = defaultdict(set), {}
+    for index, (name, digest) in enumerate(records):
+        names[name].add(digest)
+        positions.setdefault(digest, index)
+    return names, positions
+
+
+def screen_pair_name(query_index, target_index, target_count):
+    return f"pair_{query_index * target_count + target_index + 1:09d}"
 
 
 def table_rows(path, *, optional_label=False, screen=False):

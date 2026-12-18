@@ -8,11 +8,12 @@ from pathlib import Path
 from textwrap import indent
 from threading import Barrier, Event
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
-from scripts import bench, config
+from scripts import bench, bench_batch, config
 from scripts.bench_batch import run_predictions
 from scripts.calc_ipsae import calc_ipsae
 from scripts.run_report import predictions
@@ -174,6 +175,43 @@ def test_shared_cache_is_read_only_and_only_missing_chains_are_fetched(tmp_path)
     assert len(list((tmp_path / "out/msa").rglob("0.a3m"))) == 2
 
 
+@pytest.mark.parametrize("resident", [True, False])
+def test_all_models_order_uncached_complexes_by_total_length(tmp_path, monkeypatch, resident):
+    refs = {Path(name): SimpleNamespace(sequences=seqs) for name, seqs in [
+        ("long", ("G", "AAAAA")), ("tie1", ("AA", "G", "G")),
+        ("short", ("G", "G")), ("tie2", ("G", "AAA")),
+    ]}
+    jobs = list(predictions(["all"], [8, 3]))
+    rows = {p: [dict(status="pending") for _ in jobs] for p in refs}
+    args = SimpleNamespace(no_msa=True, seed_batch_size=1, batch_size=3)
+    requests = []
+
+    def backend(model, args, runners):
+        return SimpleNamespace(model=model, metadata=lambda: dict(checkpoint=model, weights_dir=str(tmp_path)),
+                               limits=lambda capabilities, count, width: (count, width))
+
+    def worker(current, runner, devices):
+        if not resident:
+            return None
+        kind = bench_batch.BatchWorker if runner.model == config.SIMPLEFOLD2 else bench_batch.LocalFoldWorker
+        return Mock(spec=kind, model=runner.model)
+
+    def record(executor, groups, *args, **kwargs):
+        for group in groups:
+            for fold in group:
+                requests.append((executor.model, fold.reference.name, fold.seed))
+                yield fold, "resident" if resident else "individual", None
+
+    monkeypatch.setattr(bench_batch, "resolve_backend", backend)
+    monkeypatch.setattr(bench_batch, "select_worker", worker)
+    monkeypatch.setattr(bench_batch, "resident_folds", record)
+    monkeypatch.setattr(bench_batch, "dispatch_folds", record)
+    run_predictions(tmp_path, refs, rows, jobs, {}, args)
+    assert requests == [(model, name, seed) for model in config.MODELS
+                        for name in ("short", "tie1", "tie2", "long") for seed in (8, 3)]
+    assert [p.name for p in refs] == ["long", "tie1", "short", "tie2"]
+
+
 def test_bench_packs_sparse_misses_and_recovers_partial_batch(tmp_path):
     group_backend(tmp_path, "cf-af3")
     (tmp_path / "interrupted").touch()
@@ -294,11 +332,16 @@ def test_score_contact_boundaries_and_equivalent_thresholds(tmp_path):
 
 def test_fasta_and_a3m_readers_handle_wrapped_records(tmp_path):
     from scripts.msa_cache import a3m_query
-    from scripts.utils import protein_records
+    from scripts.trim_disorder import alignment_rows
+    from scripts.utils import protein_records, read_fasta
 
     path = tmp_path / "wrapped.fa"
     path.write_text(">one description\r\ng a\r\nT\tA\r\n>two\r\nx\r\n")
     assert protein_records(path) == [("one", "GATA"), ("two", "X")]
+    assert read_fasta(path) == (["one description", "two"], ["gaTA", "x"])
+    path.write_text("# metadata\n>chain annotation\nGA\nTA\n>hit full header\nGaA-T\n")
+    assert list(alignment_rows(path, "GATA")) == [
+        ("chain annotation", "GATA", "GATA"), ("hit full header", "GaA-T", "GA-T")]
     path.write_text("# metadata\n\n>q\nG A\nT\tA\n>ignored\nA--C\n")
     assert a3m_query(path) == "GATA"
     path.write_text(">empty\n>second\nGA\n")

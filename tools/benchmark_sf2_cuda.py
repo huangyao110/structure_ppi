@@ -153,11 +153,6 @@ def benchmark(
 
 
 def main():
-    import torch
-    from safetensors.torch import load_file
-    from simplefold2.model.build import build_architecture, load_config
-    from simplefold2.model.sf2 import load_weights
-
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--weights", type=Path, required=True)
     parser.add_argument("--version", choices=config.SF2_VARIANTS, default="155m")
@@ -178,6 +173,12 @@ def main():
     parser.add_argument("--native-precision", choices=("medium", "highest"), default="medium")
     parser.add_argument("--build-dir", type=Path, default=Path.home() / ".cache/structppi")
     args = parser.parse_args()
+
+    import torch
+    from safetensors.torch import load_file
+    from simplefold2.model.build import build_architecture, load_config
+    from simplefold2.model.sf2 import load_weights
+
     if min(args.tokens + [args.steps, args.repeats]) < 1:
         parser.error("Expected positive tokens, repeats and steps")
     torch.set_float32_matmul_precision(args.baseline_precision)

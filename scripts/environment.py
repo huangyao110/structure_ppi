@@ -422,6 +422,12 @@ def cuda_build_compiler(root: Path) -> Path:
 
 
 MINI_PATCH = Path(__file__).with_name("native") / "protenix_mini.patch"
+CONTACT_PATCH = MINI_PATCH.with_name("contacts.patch")
+
+
+def contacts_dir(root: Path) -> Path:
+    key = hashlib.sha256(config.CUDA_REVISION.encode() + MINI_PATCH.read_bytes() + CONTACT_PATCH.read_bytes())
+    return root / "native" / f"contacts-{key.hexdigest()[:16]}"
 
 
 def protenix_dir(root: Path) -> Path:
@@ -431,6 +437,10 @@ def protenix_dir(root: Path) -> Path:
 
 
 def installed_protenix(root: Path) -> Path | None:
+    # An incomplete source checkout can still run other models or an explicit
+    # CUDA backend. Only the managed Mini build needs the bundled patch.
+    if not MINI_PATCH.is_file():
+        return None
     directory = protenix_dir(root)
     tools = directory / "cpp" / "featurise"
     files = (directory / "cf-af3", tools / "fetch-weights", tools / "af3-featurise")
@@ -485,40 +495,95 @@ def compile_cuda(root: Path, nvcc: Path, binaries: tuple[str, ...]) -> None:
     install_command(command, cwd=root, env=build_env)
 
 
+def archive_cuda_source(source: Path, stage: Path) -> None:
+    """Export immutable revisions, including cpp, without copying local builds or edits."""
+    revision = config.CUDA_REVISION
+    ok, cpp = probe(["git", "-C", source, "rev-parse", "--verify", f"{revision}:cpp"])
+    if not ok or not probe(["git", "-C", source / "cpp", "cat-file", "-e", cpp])[0]:
+        # Leave an existing checkout (including an unrelated revision) untouched.
+        if source.exists():
+            source = stage / "checkout"
+        prepare_cuda_source(source)
+        cpp = subprocess.check_output(["git", "rev-parse", f"{revision}:cpp"], cwd=source, text=True).strip()
+    for repo, ref, target in ((source, revision, stage), (source / "cpp", cpp, stage / "cpp")):
+        archive = stage / "source.tar"
+        install_command(["git", "archive", "--output", archive, ref], cwd=repo)
+        shutil.unpack_archive(archive, target)
+        archive.unlink()
+    # A custom --env-dir may itself live inside another Git repository.
+    install_command(["git", "init", "--quiet"], cwd=stage)
+
+
+def publish_cuda_build(stage, destination, binaries):
+    output = stage / "bin"
+    tools = output / "cpp" / "featurise"
+    tools.mkdir(parents=True)
+    (stage / "cpp" / "featurise" / "featurise").rename(tools / "featurise")
+    (tools / "fetch-weights").symlink_to("featurise")
+    for binary in binaries:
+        (stage / binary).rename(output / binary)
+        (tools / f"{binary.removeprefix('cf-')}-featurise").symlink_to("featurise")
+    if destination.exists():
+        destination.rename(stage / "incomplete")
+    output.rename(destination)
+
+
+def build_patched_cuda(root, nvcc, destination, binaries, patches, validate):
+    with TemporaryDirectory(dir=destination.parent) as tmp:
+        stage = Path(tmp)
+        archive_cuda_source(root / "colabfold-cuda", stage)
+        for patch in patches:
+            install_command(["git", "apply", patch], cwd=stage)
+        compile_cuda(stage, nvcc, binaries)
+        if not validate(stage):
+            raise RuntimeError(f"Built CUDA backend failed its capability check for {destination.name}")
+        publish_cuda_build(stage, destination, binaries)
+    return destination
+
+
 def build_protenix(root: Path, nvcc: Path) -> Path:
     """Patch a disposable copy of the pinned CUDA and C++ sources, then publish both tools together."""
     destination = protenix_dir(root)
     destination.parent.mkdir(parents=True, exist_ok=True)
     if installed_protenix(root) and supports_mini(destination):
         return destination
-    source = root / "colabfold-cuda"
-    prepare_cuda_source(source)
-    with TemporaryDirectory(dir=destination.parent) as tmp:
-        stage = Path(tmp)
-        # Archive each revision separately because cpp is a git submodule. Ignore local edits and binaries.
-        cpp = subprocess.check_output(["git", "rev-parse", f"{config.CUDA_REVISION}:cpp"], cwd=source, text=True).strip()
-        for repo, revision, target in ((source, config.CUDA_REVISION, stage), (source / "cpp", cpp, stage / "cpp")):
-            archive = stage / "source.tar"
-            install_command(["git", "archive", "--output", archive, revision], cwd=repo)
-            shutil.unpack_archive(archive, target)
-            archive.unlink()
-        # A custom --env-dir may itself live inside another Git repository.
-        install_command(["git", "init", "--quiet"], cwd=stage)
-        install_command(["git", "apply", MINI_PATCH], cwd=stage)
-        compile_cuda(stage, nvcc, ("cf-af3",))
-        if not supports_mini(stage):
-            raise RuntimeError("Built cf-af3 lacks protenix_mini support")
-        output = stage / "bin"
-        tools = output / "cpp" / "featurise"
-        tools.mkdir(parents=True)
-        (stage / "cf-af3").rename(output / "cf-af3")
-        (stage / "cpp" / "featurise" / "featurise").rename(tools / "featurise")
-        for name in ("fetch-weights", "af3-featurise"):
-            (tools / name).symlink_to("featurise")
-        if destination.exists():
-            destination.rename(stage / "incomplete")
-        output.rename(destination)
-    return destination
+    return build_patched_cuda(root, nvcc, destination, ("cf-af3",), (MINI_PATCH,), supports_mini)
+
+
+def supports_contacts(directory, binaries):
+    # An unpatched binary must never fall back to normal structure prediction.
+    tools = directory / "cpp" / "featurise"
+    for binary in binaries:
+        feature = tools / f"{binary.removeprefix('cf-')}-featurise"
+        if not ((os.access(tools / "fetch-weights", os.X_OK) and os.access(feature, os.X_OK))
+                or os.access(directory / "cf-fetch", os.X_OK)):
+            return False
+        if probe([directory / binary, "--structppi-contact-version"]) != (True, "structppi-contacts-v1"):
+            return False
+    return True
+
+
+def contact_backend(explicit, models):
+    binaries = selected_binaries(models)
+    candidate = configured_path(explicit or os.environ.get(config.CUDA_DIR_ENV))
+    if candidate and supports_contacts(candidate, binaries):
+        return candidate
+    if explicit:
+        raise ValueError(f"{candidate} lacks contact-only CUDA support. Remove --cuda-dir to build it automatically.")
+    root = environment_dir()
+    destination = contacts_dir(root)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with (root / ".install.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if supports_contacts(destination, binaries):
+            return destination
+        both = selected_binaries(config.CONTACT_MODELS)
+        print("Preparing the contact-only CUDA backend (first use)", flush=True)
+        try:
+            return build_patched_cuda(root, cuda_build_compiler(root), destination, both,
+                                      (MINI_PATCH, CONTACT_PATCH), lambda stage: supports_contacts(stage, both))
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(f"Failed to build the contact-only CUDA backend: {exc}") from exc
 
 
 def find_cuda_backend(explicit: str | None, settings: dict, root: Path, binaries: tuple[str, ...]) -> Path | None:
@@ -868,8 +933,7 @@ def main(argv: list[str] | None = None) -> int:
     if action in config.CREATE_ALIASES:
         action = "create"
     if action == "update":
-        parser = argparse.ArgumentParser(prog=f"{Path(sys.argv[0]).name} update",
-                                         description="从 GitHub main 分支更新当前 Python 环境中的 structppi")
+        parser = cli.command_parser("update", "从 GitHub main 分支更新当前 Python 环境中的 structppi")
         parser.add_argument("--with-esm-python", action="store_true", help=argparse.SUPPRESS)
         parser.add_argument("--with-bench", action="store_true", help=argparse.SUPPRESS)
         options = parser.parse_args(args)
@@ -881,7 +945,7 @@ def main(argv: list[str] | None = None) -> int:
     description = ("创建并验证本地运行环境" if action == "create" else
                    "检查本地依赖和可选裁剪组件，默认再运行 GPU 推理和评分样例")
     command = "doctor create" if action == "create" else action
-    parser = argparse.ArgumentParser(prog=f"structppi {command}", description=description)
+    parser = cli.command_parser(command, description)
     parser.add_argument("--env-dir", type=Path, metavar="DIR", help="指定受管环境目录")
     parser.add_argument("--cuda-dir", help=argparse.SUPPRESS)
     model_default = "预装模型" if action == "create" else "已配置的模型，未配置时使用 af2"

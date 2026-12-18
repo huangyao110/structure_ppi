@@ -146,9 +146,10 @@ class GPUHistory:
                 stream.flush()
                 self.learn(record)
 
-    def choose(self, available, shapes):
-        """Take the longest calibrated workload first; reserve a fitting idle group."""
+    def choose(self, available, shapes, *, ordered=False):
+        """Respect case order, or prioritize slow jobs for a single complex."""
         with self.lock:
+            @lru_cache(maxsize=None)
             def estimates(key):
                 times = {}
                 pressure = {}
@@ -169,13 +170,15 @@ class GPUHistory:
                                            for r, d in enumerate(devices) if d in self.free), default=0)
                 return times, pressure
 
-            info = {key: estimates(key) for key in set(shapes)}
-            def priority(i):
-                times, _ = info[shapes[i]]
+            def priority(item):
+                times, _ = estimates(item[1])
                 return max(times.values(), default=0)
 
-            for index in sorted(range(len(shapes)), key=priority, reverse=True):
-                times, pressure = info[shapes[index]]
+            candidates = enumerate(shapes)
+            if not ordered:
+                candidates = sorted(candidates, key=priority, reverse=True)
+            for index, key in candidates:
+                times, pressure = estimates(key)
                 eligible = [g for g in self.groups if pressure[g] <= 1]
                 if not eligible:
                     eligible = [min(pressure, key=pressure.get)]

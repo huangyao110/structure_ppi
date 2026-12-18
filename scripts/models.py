@@ -1,11 +1,11 @@
 """Print the model registry without loading prediction backends."""
 
-import argparse
 from unicodedata import east_asian_width
 
 if __package__:
-    from . import config
+    from . import cli_options as cli, config
 else:
+    import cli_options as cli
     import config
 
 
@@ -32,13 +32,10 @@ def model_table():
 
 def main(argv=None):
     listing = (f"{model_table()}\n\n"
-               "--model 可用表中的名称或短别名。支持 MSA 的模型默认开启比对。\n"
+               "--model 可用表中的名称或短别名。支持 MSA 的模型默认开启比对，screen --contacts 默认只用序列。\n"
                f"SimpleFold2 可用 --sf-version 选择 {', '.join(config.SF2_VARIANTS)}。\n"
                f"权重目录  {config.weights_dir()}")
-    parser = argparse.ArgumentParser(
-        prog="structppi models", description="列出项目支持的模型和默认版本。",
-        formatter_class=argparse.RawDescriptionHelpFormatter, epilog=listing,
-    )
+    parser = cli.command_parser("models", "列出支持的模型、版本和权重目录。", epilog=listing)
     if __package__:
         from . import weights
     else:

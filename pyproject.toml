@@ -68,6 +68,8 @@ include = [
     "/scripts/simplefold2_runner.py",
     "/scripts/simplefold2_screen.py",
     "/scripts/screen.py",
+    "/scripts/contact_maps.py",
+    "/scripts/contacts.html",
     "/scripts/screen_evaluation.py",
     "/scripts/esmfold2_common.py",
     "/scripts/esmfold2_runner.py",

@@ -15,848 +15,360 @@
 
 # includes support for Boltz structures and structures with nucleic acids
 
-# It may be necessary to install numpy with the following command:
-#      pip install numpy
+"""Reentrant ipSAE scoring for PDB/mmCIF structures and JSON/NPZ confidences."""
 
-# Usage:
-
-#  python ipsae.py <path_to_af2_pae_file>        <path_to_af2_pdb_file>     <pae_cutoff> <dist_cutoff>
-#  python ipsae.py <path_to_af3_pae_file>        <path_to_af3_cif_file>     <pae_cutoff> <dist_cutoff>
-#  python ipsae.py <path_to_boltz_pae_npz_file>  <path_to_boltz_cif_file>   <pae_cutoff> <dist_cutoff>
-#  python ipsae.py <path_to_boltz_pae_npz_file>  <path_to_boltz_pdb_file>   <pae_cutoff> <dist_cutoff>
-#
-# All output files will be in same path/folder as cif or pdb file
-
-import sys, os, math
-from pathlib import Path
+import argparse
 import json
+import math
+from dataclasses import dataclass
+from itertools import permutations
+from pathlib import Path
+from typing import NamedTuple
+
 import numpy as np
-np.set_printoptions(threshold=np.inf)  # for printing out full numpy arrays for debugging
 
 if __package__:
-    from . import config
-    from .utils import score_sidecars
+    from .prediction_io import read_atom_site, read_confidence
+    from .utils import score_cutoff, score_report_path, score_sidecars
 else:
-    import config
-    from utils import score_sidecars
+    from prediction_io import read_atom_site, read_confidence
+    from utils import score_cutoff, score_report_path, score_sidecars
 
 
-# Input and output files and parameters
-
-# Ensure correct usage
-if len(sys.argv) < 5:
-    print("Usage for AF2 (PDB format):")
-    print("   python ipsae.py <path_to_pae_json_file> <path_to_pdb_file> <pae_cutoff> <dist_cutoff>")
-    print("   python ipsae.py RAF1_KSR1_scores_rank_001_alphafold2_multimer_v3_model_4_seed_003.json RAF1_KSR1_unrelaxed_rank_001_alphafold2_multimer_v3_model_4_seed_003.pdb 10 15")
-    print("")
-    print("Usage for AF3 (mmCIF format):")
-    print("   python ipsae.py <path_to_pae_json_file> <path_to_mmcif_file> <pae_cutoff> <dist_cutoff>")
-    print("   python ipsae.py fold_aurka_tpx2_full_data_0.json  fold_aurka_tpx2_model_0.cif 10 15")
-    print("")
-    print("Usage for Boltz (PDB or mmCIF format):")
-    print("   python ipsae.py <path_to_pae_npz_file> <path_to_mmcif_file> <pae_cutoff> <dist_cutoff>")
-    print("   python ipsae.py <path_to_pae_npz_file> <path_to_pdb_file> <pae_cutoff> <dist_cutoff>")
-    print("   python ipsae.py pae_AURKA_TPX2_model_0.npz  AURKA_TPX2_model_0.cif 10 15")
-    print("   python ipsae.py pae_AURKA_TPX2_model_0.npz  AURKA_TPX2_model_0.pdb 10 15")
-
-    sys.exit(1)
-
-pae_file_path =    sys.argv[1]
-pdb_path =         sys.argv[2]
-pae_cutoff =       float(sys.argv[3])
-dist_cutoff =      float(sys.argv[4])
-pae_string = f"{int(pae_cutoff):02d}" if pae_cutoff.is_integer() else str(pae_cutoff)
-dist_string = f"{int(dist_cutoff):02d}" if dist_cutoff.is_integer() else str(dist_cutoff)
-
-plddt_file_path, summary_file_path = score_sidecars(Path(pae_file_path))
-simplefold2 = pae_file_path.endswith("_pae.npz") and plddt_file_path is None
-if pdb_path.endswith(".pdb") and pae_file_path.endswith(".json"):
-    pdb_stem=pdb_path.replace(".pdb","")
-    af2 =    True
-    af3 =    False
-    boltz =  False
-    cif =    False
-
-elif pdb_path.endswith(".cif") and pae_file_path.endswith(".json"):
-    pdb_stem=pdb_path.replace(".cif","")
-    af2 =    False
-    af3 =    True
-    boltz =  False
-    cif =    True
-
-elif pdb_path.endswith(".cif") and pae_file_path.endswith(".npz"):
-    pdb_stem=pdb_path.replace(".cif","")
-    af2 =    False
-    af3 = simplefold2  # Same token mapping as AF3, with pLDDT in the structure
-    boltz = not simplefold2
-    cif =    True
-
-elif pdb_path.endswith(".pdb") and pae_file_path.endswith(".npz"):  # Boltz1/2 in pdb format
-    pdb_stem=pdb_path.replace(".pdb","")
-    af2 =    False
-    af3 =    False
-    boltz  = True
-    cif =    False
-
-else:
-    print("Wrong PDB or PAE file type ", pdb_path)
-    sys.exit()
-
-if len(sys.argv) > 5:
-    path_stem = sys.argv[5]
-else:
-    path_stem = config.SCORE_REPORT_PATTERN.format(structure=pdb_stem, pae=pae_string, distance=dist_string)
-
-file_path =        path_stem + ".txt"
-file2_path =       path_stem + "_byres.txt"
-pml_path =         path_stem + ".pml"
-OUT =              open(file_path,'w')
-PML =              open(pml_path,'w')
-OUT2 =             open(file2_path,'w')
+NUCLEOTIDES = frozenset("DA DC DT DG A C U G".split())
+RESIDUES = NUCLEOTIDES.union("ALA ARG ASN ASP CYS GLN GLU GLY HIS ILE LEU LYS MET PHE PRO SER THR TRP TYR VAL".split())
 
 
+class Atom(NamedTuple):
+    index: int
+    name: str
+    residue: str
+    chain: str
+    number: int
+    xyz: tuple
+    b_factor: str | None
 
-# Define the ptm and d0 functions
+
+def atoms(path):
+    """Yield None for each ligand token, retaining its position in the PAE matrix."""
+    if path.suffix == ".pdb":
+        with path.open() as stream:
+            for line in stream:
+                if not line.startswith(("ATOM", "HETATM")):
+                    continue
+                residue = line[17:20].strip()
+                if residue == "LIG":
+                    yield None
+                    continue
+                xyz = tuple(float(line[i:i + 8]) for i in (30, 38, 46))
+                yield Atom(int(line[6:11]) - 1, line[12:16].strip(), residue, line[21].strip(),
+                           int(line[22:26]), xyz, None)
+        return
+    if path.suffix not in (".cif", ".mmcif"):
+        raise ValueError(f"Unsupported structure format: {path}")
+    table = read_atom_site(path)
+    asym = "auth_asym_id" if "_atom_site.auth_asym_id" in table else "label_asym_id"
+    fields = ("id", "label_atom_id", "label_comp_id", asym, "label_seq_id", "Cartn_x", "Cartn_y", "Cartn_z")
+    columns = [table["_atom_site." + field] for field in fields]
+    factors = table.get("_atom_site.B_iso_or_equiv", [None] * len(columns[0]))
+    for serial, name, residue, chain, number, x, y, z, b in zip(*columns, factors, strict=True):
+        if number == ".":
+            yield None
+        else:
+            yield Atom(int(serial) - 1, name, residue, chain, int(number), (float(x), float(y), float(z)), b)
+
+
+@dataclass
+class Structure:
+    ca: list[Atom]
+    cb: list[Atom]
+    mask: np.ndarray
+    indices: dict
+    nucleic: set
+    coordinates: np.ndarray
+    numbers: np.ndarray
+
+
+def read_structure(path):
+    ca, beta, mask = [], {}, []
+    for atom in atoms(path):
+        if atom is None:
+            mask.append(False)
+            continue
+        if atom.name == "CA" or "C1" in atom.name:
+            ca.append(atom)
+            mask.append(True)
+        elif atom.residue not in RESIDUES:
+            mask.append(False)
+        if atom.name == "CB" or "C3" in atom.name or (atom.residue == "GLY" and atom.name == "CA"):
+            beta[atom.chain, atom.number] = atom
+    cb = [beta.get((a.chain, a.number), a) for a in ca]
+    indices = {}
+    for i, a in enumerate(ca):
+        indices.setdefault(a.chain, []).append(i)
+    positions = {chain: np.array(rows) for chain, rows in indices.items()}
+    nucleic = {a.chain for a in ca if a.residue in NUCLEOTIDES}
+    coords = np.array([a.xyz for a in cb])
+    if not np.isfinite(coords).all():
+        raise ValueError("Invalid coordinates")
+    return Structure(ca, cb, np.array(mask, dtype=bool), positions, nucleic, coords, np.array([a.number for a in ca]))
+
+
+@dataclass
+class Confidence:
+    pae: np.ndarray
+    plddt: np.ndarray
+    cb_plddt: np.ndarray
+    iptm: dict
+    boltz: bool = False
+
+
+def pair_iptm(chains, summary, source):
+    """Map chain labels in encounter order, including non-alphabetical input."""
+    values = {}
+    matrix = summary.get("chain_pair_iptm")
+    for (i, a), (j, b) in permutations(enumerate(chains), 2):
+        if source == "boltz":
+            value = (summary.get("pair_chains_iptm") or {}).get(str(i), {}).get(str(j), 0)
+        elif source == "af2":
+            value = float(summary.get("iptm", -1))
+        elif matrix is None:
+            value = None
+        elif source == "simplefold2":
+            value = matrix.get(a, {}).get(b)
+        else:
+            value = matrix[i][j]
+        values[a, b] = np.nan if value is None else value
+    return values
+
+
+def select_tokens(pae, structure, tokens=None):
+    """Map predicted tokens to polymer residues, excluding ligand atoms only when necessary."""
+    mask = structure.mask
+    positions = [(a.chain, a.number) for a in structure.ca]
+    if pae.shape == (len(positions),) * 2 and tokens == positions:
+        return pae
+    if pae.shape != (len(mask),) * 2:
+        raise ValueError("PAE dimensions do not match structure tokens")
+    if tokens is not None and [p for p, keep in zip(tokens, mask, strict=True) if keep] != positions:
+        raise ValueError("PAE token order does not match structure residues")
+    return pae if mask.all() else pae[np.ix_(mask, mask)]
+
+
+def boltz_confidence(path, plddt_path, structure, summary):
+    with np.load(path, allow_pickle=False) as archive:
+        pae = select_tokens(archive["pae"], structure)
+    if plddt_path is not None and plddt_path.is_file():
+        with np.load(plddt_path, allow_pickle=False) as archive:
+            raw = archive["plddt"]
+        if np.max(raw) <= 1.0:
+            raw = 100.0 * raw
+        plddt = raw[structure.mask]
+    else:
+        plddt = np.zeros(len(structure.ca))
+    return Confidence(pae, plddt, plddt, pair_iptm(structure.indices, summary, "boltz"), boltz=True)
+
+
+def token_confidence(path, structure, summary):
+    simplefold = path.suffix == ".npz"
+    if simplefold:
+        with np.load(path, allow_pickle=False) as archive:
+            data = {k: archive[k] for k in ("pae", "token_chain_ids", "token_res_ids")}
+    else:
+        data = read_confidence(path)
+    tokens = None
+    if "token_chain_ids" in data or "token_res_ids" in data:
+        tokens = list(zip(data["token_chain_ids"], data["token_res_ids"], strict=True))
+    pae = select_tokens(np.asarray(data["pae"]), structure, tokens)
+    if "atom_plddts" in data:
+        values = np.asarray(data["atom_plddts"])
+        plddt, cb = (values[[a.index for a in sites]] for sites in (structure.ca, structure.cb))
+    elif simplefold or "token_plddts" in data:
+        plddt, cb = (np.array([a.b_factor for a in sites], dtype=float) for sites in (structure.ca, structure.cb))
+    else:
+        plddt = cb = np.zeros(len(structure.ca))
+    iptm = pair_iptm(structure.indices, summary, "simplefold2" if simplefold else "af3")
+    return Confidence(pae, plddt, cb, iptm)
+
+
+def read_scores(path, structure_path, structure):
+    n = len(structure.ca)
+    plddt_path, summary_path = score_sidecars(path)
+    if path.suffix == ".json" and structure_path.suffix == ".pdb":
+        data = json.loads(path.read_bytes())
+        pae = np.asarray(data.get("pae", data.get("predicted_aligned_error")))
+        plddt = np.asarray(data.get("plddt", np.zeros(n)))
+        result = Confidence(pae, plddt, plddt, pair_iptm(structure.indices, data, "af2"))
+    elif path.suffix in (".json", ".npz"):
+        summary = json.loads(summary_path.read_bytes()) if summary_path and summary_path.is_file() else {}
+        simplefold = path.name.endswith("_pae.npz") and plddt_path is None and structure_path.suffix != ".pdb"
+        if path.suffix == ".npz" and not simplefold:
+            result = boltz_confidence(path, plddt_path, structure, summary)
+        else:
+            result = token_confidence(path, structure, summary)
+    else:
+        raise ValueError(f"Unsupported PAE format: {path}")
+    if result.pae.shape != (n, n) or not np.isfinite(result.pae).all() or (result.pae < 0).any():
+        raise ValueError("Invalid PAE matrix")
+    if any(values.shape != (n,) or not np.isfinite(values).all() for values in (result.plddt, result.cb_plddt)):
+        raise ValueError("Invalid pLDDT")
+    return result
+
+
 def ptm_func_vec(x, d0):
-    # np.vectorize invoked Python once per element. Keep double precision for NPZ input too.
     return 1.0 / (1.0 + np.square(np.asarray(x, dtype=np.float64) / d0))
 
-# Define the d0 functions for numbers and arrays; minimum value = 1.0; from Yang and Skolnick, PROTEINS: Structure, Function, and Bioinformatics 57:702–710 (2004)
-def calc_d0(L,pair_type):
-    L=float(L)
-    min_value=1.0
-    if pair_type=='nucleic_acid': min_value=2.0
-    if L>27:
-        d0=1.24*(L-15)**(1.0/3.0) - 1.8
-    else:
-        d0=1.0
-    return max(min_value, d0)
 
-def calc_d0_array(L, pair_type):
-    # Convert L to a NumPy array if it isn't already one (enables flexibility in input types)
-    # fixed 01.03.2026: now returns 1.00 instead of 1.04 for minimum value
-    L = np.array(L, dtype=float)
-    L = np.maximum(26,L)
-    min_value=1.0
-
-    if pair_type=='nucleic_acid': min_value=2.0
-
-    # Calculate d0 using the vectorized operation
-    return np.maximum(min_value, 1.24 * (L - 15) ** (1.0/3.0) - 1.8)
-
-
-# Define the parse_atom_line function for PDB lines (by column) and mmCIF lines (split by white_space)
-# parsed_line = parse_atom_line(line)
-# line = "ATOM    123  CA  ALA A  15     11.111  22.222  33.333  1.00 20.00           C"
-def parse_pdb_atom_line(line):
-    atom_num = line[6:11].strip()
-    atom_name = line[12:16].strip()
-    residue_name = line[17:20].strip()
-    if residue_name == "LIG": return None  # ligands in Boltz PDB-format files
-    chain_id = line[21].strip()
-    residue_seq_num = line[22:26].strip()
-    x = line[30:38].strip()
-    y = line[38:46].strip()
-    z = line[46:54].strip()
-
-    # Convert string numbers to integers or floats as appropriate
-    atom_num = int(atom_num)
-    residue_seq_num = int(residue_seq_num)
-    x = float(x)
-    y = float(y)
-    z = float(z)
-
-    return {
-        'atom_num': atom_num,
-        'atom_name': atom_name,
-        'residue_name': residue_name,
-        'chain_id': chain_id,
-        'residue_seq_num': residue_seq_num,
-        'x': x,
-        'y': y,
-        'z': z
-    }
-
-def parse_cif_atom_line(line,fielddict):
-    # for parsing AF3 and Boltz1/2 mmCIF files
-    # ligands do not have residue numbers but modified residues do. Return "None" for ligand.
-    # AF3 mmcif lines
-    # 0      1   2   3     4  5  6 7  8  9  10      11     12      13   14    15 16 17
-    #ATOM   1294 N   N     . ARG A 1 159 ? 5.141   -14.096 10.526  1.00 95.62 159 A 1
-    #ATOM   1295 C   CA    . ARG A 1 159 ? 4.186   -13.376 11.366  1.00 96.27 159 A 1
-    #ATOM   1296 C   C     . ARG A 1 159 ? 2.976   -14.235 11.697  1.00 96.42 159 A 1
-    #ATOM   1297 O   O     . ARG A 1 159 ? 2.654   -15.174 10.969  1.00 95.46 159 A 1
-    # ...
-    #HETATM 1305 N   N     . TPO A 1 160 ? 2.328   -13.853 12.742  1.00 96.42 160 A 1
-    #HETATM 1306 C   CA    . TPO A 1 160 ? 1.081   -14.560 13.218  1.00 96.78 160 A 1
-    #HETATM 1307 C   C     . TPO A 1 160 ? -2.115  -11.668 12.263  1.00 96.19 160 A 1
-    #HETATM 1308 O   O     . TPO A 1 160 ? -1.790  -11.556 11.113  1.00 95.75 160 A 1
-    # ...
-    #HETATM 2608 P   PG    . ATP C 3 .   ? -6.858  4.182   10.275  1.00 84.94 1   C 1
-    #HETATM 2609 O   O1G   . ATP C 3 .   ? -6.178  5.238   11.074  1.00 75.56 1   C 1
-    #HETATM 2610 O   O2G   . ATP C 3 .   ? -5.889  3.166   9.748   1.00 75.15 1   C 1
-    # ...
-    #HETATM 2639 MG  MG    . MG  D 4 .   ? -7.262  2.709   4.825   1.00 91.47 1   D 1
-    #HETATM 2640 MG  MG    . MG  E 5 .   ? -4.994  2.251   8.755   1.00 85.96 1   E 1
-
-
-    # Boltz1 mmcif files (in non-standard order))
-    #_atom_site.group_PDB
-    #_atom_site.id
-    #_atom_site.type_symbol
-    #_atom_site.label_atom_id
-    #_atom_site.label_alt_id
-    #_atom_site.label_comp_id
-    #_atom_site.label_seq_id
-    #_atom_site.auth_seq_id
-    #_atom_site.pdbx_PDB_ins_code
-    #_atom_site.label_asym_id
-    #_atom_site.Cartn_x
-    #_atom_site.Cartn_y
-    #_atom_site.Cartn_z
-    #_atom_site.occupancy
-    #_atom_site.label_entity_id
-    #_atom_site.auth_asym_id
-    #_atom_site.auth_comp_id
-    #_atom_site.B_iso_or_equiv
-    #_atom_site.pdbx_PDB_model_num
-    # 0     1     2  3     4   5   6    7   8  9  10          11         12       13  14 15 16  17 18
-    #ATOM   2652  N  N     . ASN  43   43   ?  B  10.83538   6.06359    18.45139   1  2  B  ASN  1  1
-    #ATOM   2653  C  CA    . ASN  43   43   ?  B  10.76295   5.07366    19.53232   1  2  B  ASN  1  1
-    #ATOM   2654  C  C     . ASN  43   43   ?  B  11.21770   5.64437    20.88774   1  2  B  ASN  1  1
-    #ATOM   2655  O  O     . ASN  43   43   ?  B  12.06730   6.51688    20.91168   1  2  B  ASN  1  1
-    #ATOM   2656  C  CB    . ASN  43   43   ?  B  11.60137   3.84778    19.19481   1  2  B  ASN  1  1
-    #ATOM   2657  C  CG    . ASN  43   43   ?  B  10.96208   3.03997    18.07013   1  2  B  ASN  1  1
-    #ATOM   2658  O  OD1   . ASN  43   43   ?  B  9.79094    3.17033    17.81165   1  2  B  ASN  1  1
-    #ATOM   2659  N  ND2   . ASN  43   43   ?  B  11.77101   2.23791    17.39764   1  2  B  ASN  1  1
-    #HETATM 2660  P  PG    . ATP  .    1    ?  C  -8.79525   6.04621    -4.99212   1  3  C  ATP  1  1
-    #HETATM 2661  O  O1G   . ATP  .    1    ?  C  -10.01901  6.83468    -5.24825   1  3  C  ATP  1  1
-    #HETATM 2662  O  O2G   . ATP  .    1    ?  C  -9.03047   4.56941    -4.85246   1  3  C  ATP  1  1
-    #HETATM 2663  O  O3G   . ATP  .    1    ?  C  -7.97335   6.60305    -3.86656   1  3  C  ATP  1  1
-    #HETATM 2664  P  PB    . ATP  .    1    ?  C  -6.63618   7.04315    -6.56073   1  3  C  ATP  1  1
-    #HETATM 2665  O  O1B   . ATP  .    1    ?  C  -7.04640   8.36577    -7.14326   1  3  C  ATP  1  1
-    #HETATM 2666  O  O2B   . ATP  .    1    ?  C  -5.79036   7.13926    -5.33995   1  3  C  ATP  1  1
-
-
-    linelist =        line.split()
-    atom_num =        linelist[ fielddict['id'] ]
-    atom_name =       linelist[ fielddict['label_atom_id'] ]
-    residue_name =    linelist[ fielddict['label_comp_id'] ]
-    if "auth_asym_id" in fielddict:
-        chain_id =    linelist[ fielddict['auth_asym_id'] ]
-    else:
-        chain_id =    linelist[ fielddict['label_asym_id'] ]
-
-    residue_seq_num = linelist[ fielddict['label_seq_id'] ]
-    x =               linelist[ fielddict['Cartn_x'] ]
-    y =               linelist[ fielddict['Cartn_y'] ]
-    z =               linelist[ fielddict['Cartn_z'] ]
-    b_factor = linelist[fielddict['B_iso_or_equiv']] if 'B_iso_or_equiv' in fielddict else None
-
-    if residue_seq_num == ".": return None   # ligand atom
-
-    # Convert string numbers to integers or floats as appropriate
-    atom_num = int(atom_num)
-    residue_seq_num = int(residue_seq_num)
-    x = float(x)
-    y = float(y)
-    z = float(z)
-
-    return {
-        'atom_num': atom_num,
-        'atom_name': atom_name,
-        'residue_name': residue_name,
-        'chain_id': chain_id,
-        'residue_seq_num': residue_seq_num,
-        'x': x,
-        'y': y,
-        'z': z,
-        'b_factor': b_factor,
-    }
-
-
-
-# Function for printing out residue numbers in PyMOL scripts
-def contiguous_ranges(numbers):
-    if not numbers:  # Check if the set is empty
-        return
-
-    sorted_numbers = sorted(numbers)  # Sort the numbers
-    start = sorted_numbers[0]
-    end = start
-    ranges = []  # List to store ranges
-
-    def format_range(start, end):
-        if start == end:
-            return f"{start}"
-        else:
-            return f"{start}-{end}"
-
-    for number in sorted_numbers[1:]:
-        if number == end + 1:
-            end = number
-        else:
-            ranges.append(format_range(start, end))
-            start = end = number
-
-    # Append the last range after the loop
-    ranges.append(format_range(start, end))
-
-    # Join all ranges with a plus sign and print the result
-    string='+'.join(ranges)
-    return(string)
-
-# Initializes a nested dictionary with all values set to 0
-def init_chainpairdict_zeros(chainlist):
-    return {chain1: {chain2: 0 for chain2 in chainlist if chain1 != chain2} for chain1 in chainlist}
-
-# Initializes a nested dictionary with NumPy arrays of zeros of a specified size
-def init_chainpairdict_npzeros(chainlist, arraysize):
-    return {chain1: {chain2: np.zeros(arraysize) for chain2 in chainlist if chain1 != chain2} for chain1 in chainlist}
-
-# Initializes a nested dictionary with empty sets.
-def init_chainpairdict_set(chainlist):
-    return {chain1: {chain2: set() for chain2 in chainlist if chain1 != chain2} for chain1 in chainlist}
-
-
-def classify_chains(chains, residue_types):
-    nuc_residue_set = {"DA", "DC", "DT", "DG", "A", "C", "U", "G"}
-    chain_types = {}
-
-    # Get unique chains and iterate over them
-    _, first_idx = np.unique(chains, return_index=True)
-    unique_chains = chains[np.sort(first_idx)]
-
-    for chain in unique_chains:
-        # Find indices where the current chain is located
-        indices = np.where(chains == chain)[0]
-        # Get the residues for these indices
-        chain_residues = residue_types[indices]
-        # Count nucleic acid residues
-        nuc_count = sum(residue in nuc_residue_set for residue in chain_residues)
-
-        # Determine if the chain is a nucleic acid or protein
-        chain_types[chain] = 'nucleic_acid' if nuc_count > 0 else 'protein'
-
-    return chain_types
-
-
-# Load residues from AlphaFold PDB or mmCIF file into lists; each residue is a dictionary
-# Read PDB file to get CA coordinates, chainids, and residue numbers
-# Convert to np arrays, and calculate distances
-residues = []
-cb_residues = []
-chains = []
-atomsitefield_num=0
-atomsitefield_dict={} # contains order of atom_site fields in mmCIF files; handles any mmCIF field order
-
-# For af3 and boltz: need mask to identify CA atom tokens in plddt vector and pae matrix;
-# Skip ligand atom tokens and non-CA-atom tokens in PTMs (those not in residue_set)
-token_mask=list()
-residue_set= {"ALA", "ARG", "ASN", "ASP", "CYS",
-              "GLN", "GLU", "GLY", "HIS", "ILE",
-              "LEU", "LYS", "MET", "PHE", "PRO",
-              "SER", "THR", "TRP", "TYR", "VAL",
-              "DA", "DC", "DT", "DG", "A", "C", "U", "G"}
-
-nuc_residue_set = {"DA", "DC", "DT", "DG", "A", "C", "U", "G"}
-
-with open(pdb_path, 'r') as PDB:
-    for line in PDB:
-
-        if line.startswith("_atom_site."):
-            line=line.strip()
-            (atomsite,fieldname)=line.split(".")
-            atomsitefield_dict[fieldname]=atomsitefield_num
-            atomsitefield_num += 1
-            continue
-        
-        if line.startswith("ATOM") or line.startswith("HETATM"):
-            if cif:
-                atom=parse_cif_atom_line(line, atomsitefield_dict)
-            else:
-                atom=parse_pdb_atom_line(line)
-            if atom is None:  # ligand atom
-                token_mask.append(0)
-                continue
-
-            if atom['atom_name'] == "CA" or "C1" in atom['atom_name']:
-                token_mask.append(1)
-                residues.append({
-                    'atom_num': atom['atom_num'],
-                    'coor': np.array([atom['x'], atom['y'], atom['z']]),
-                    'res': atom['residue_name'],
-                    'chainid': atom['chain_id'],
-                    'resnum': atom['residue_seq_num'],
-                    'b_factor': atom.get('b_factor'),
-                    'residue': f"{atom['residue_name']:3}   {atom['chain_id']:3} {atom['residue_seq_num']:4}"
-                })
-                chains.append(atom['chain_id'])
-
-            if atom['atom_name'] == "CB" or "C3" in atom['atom_name'] or (atom['residue_name']=="GLY" and atom['atom_name']=="CA"):
-                cb_residues.append({
-                    'atom_num': atom['atom_num'],
-                    'coor': np.array([atom['x'], atom['y'], atom['z']]),
-                    'res': atom['residue_name'],
-                    'chainid': atom['chain_id'],
-                    'resnum': atom['residue_seq_num'],
-                    'b_factor': atom.get('b_factor'),
-                    'residue': f"{atom['residue_name']:3}   {atom['chain_id']:3} {atom['residue_seq_num']:4}"
-                })
-
-            # add nucleic acids and non-CA atoms in PTM residues to tokens (as 0), whether labeled as "HETATM" (af3) or as "ATOM" (boltz)
-            if atom['atom_name'] != "CA" and "C1" not in atom['atom_name'] and atom['residue_name'] not in residue_set:
-                token_mask.append(0)
-
-# Convert structure information to numpy arrays
-numres = len(residues)
-cb_by_position = {(res['chainid'], res['resnum']): res for res in cb_residues}
-cb_residues = [cb_by_position.get((res['chainid'], res['resnum']), res) for res in residues]
-CA_atom_num=  np.array([res['atom_num']-1 for res in residues])  # for AF3 atom indexing from 0
-CB_atom_num=  np.array([res['atom_num']-1 for res in cb_residues])  # for AF3 atom indexing from 0
-coordinates = np.array([res['coor']       for res in cb_residues])
-chains = np.array(chains)
-
-_, first_idx = np.unique(chains, return_index=True)
-unique_chains = chains[np.sort(first_idx)]
-token_array=np.array(token_mask)
-ntokens=np.sum(token_array)
-residue_types=np.array([res['res'] for res in residues])
-
-# chain types (nucleic acid (NA) or protein) and chain_pair_types ('nucleic_acid' if either chain is NA) for d0 calculation
-# arbitrarily setting d0 to 2.0 for NA/protein or NA/NA chain pairs (approximately 21 base pairs)
-d0_nucleic_acid=2.0
-chain_dict = classify_chains(chains, residue_types)
-chain_pair_type = init_chainpairdict_zeros(unique_chains)
-for chain1 in unique_chains:
-    for chain2 in unique_chains:
-        if chain1==chain2: continue
-        if chain_dict[chain1] == 'nucleic_acid' or chain_dict[chain2] == 'nucleic_acid':
-            chain_pair_type[chain1][chain2]='nucleic_acid'
-        else:
-            chain_pair_type[chain1][chain2]='protein'
-
-
-# Load AF2, AF3, or BOLTZ data and extract plddt and pae_matrix (and ptm_matrix if available)
-if af2:
-
-    if os.path.exists(pae_file_path):
-        if pae_file_path.endswith('.pkl'):
-            data = np.load(pae_file_path, allow_pickle=True)
-        else:
-            with open(pae_file_path, 'r') as file:
-                data = json.load(file)
-
-        if 'iptm' in data: iptm_af2 =   float(data['iptm'])
-        else: iptm_af2=-1.0
-        if 'ptm' in data: ptm_af2  =   float(data['ptm'])
-        else: ptm_af2=-1.0
-
-        if 'plddt' in data:
-            plddt =      np.array(data['plddt'])
-            cb_plddt =   np.array(data['plddt'])  # for pDockQ
-        else:
-            plddt = np.zeros(numres)
-            cb_plddt = np.zeros(numres)
-
-        if 'pae' in data:
-            pae_matrix = np.array(data['pae'])
-        elif 'predicted_aligned_error' in data:
-            pae_matrix=np.array(data['predicted_aligned_error'])
-
-    else:
-        print("AF2 PAE file does not exist: ", pae_file_path)
-        sys.exit()
-
-if boltz:
-    # Boltz filenames:
-    # AURKA_TPX2_model_0.cif
-    # confidence_AURKA_TPX2_model_0.json
-    # pae_AURKA_TPX2_model_0.npz
-    # plddt_AURKA_TPX2_model_0.npz
-
-
-    if plddt_file_path is not None and plddt_file_path.is_file():
-        data_plddt = np.load(plddt_file_path)
-
-        raw_plddt = data_plddt['plddt']
-        # Only multiply by 100 if the max value is <= 1.0 (meaning it's normalized)
-        if np.max(raw_plddt) <= 1.0:
-            plddt_boltz = np.array(100.0 * raw_plddt)
-        else:
-            plddt_boltz = np.array(raw_plddt)
-
-        plddt =    plddt_boltz[np.ix_(token_array.astype(bool))]
-        cb_plddt = plddt_boltz[np.ix_(token_array.astype(bool))]
-    else:
-        plddt = np.zeros(ntokens)
-        cb_plddt = np.zeros(ntokens)
-
-    if os.path.exists(pae_file_path):
-        data_pae = np.load(pae_file_path)
-        pae_matrix_boltz=np.array(data_pae['pae'])
-        if pae_matrix_boltz.shape != (len(token_mask), len(token_mask)):
-            raise ValueError("Boltz PAE dimensions do not match structure tokens")
-        pae_matrix = pae_matrix_boltz[np.ix_(token_array.astype(bool), token_array.astype(bool))]
-
-    else:
-        print("Boltz PAE file does not exist: ", pae_file_path)
-        sys.exit()
-
-    iptm_boltz=   {chain1: {chain2: 0     for chain2 in unique_chains if chain1 != chain2} for chain1 in unique_chains}
-    if summary_file_path is not None and summary_file_path.is_file():
-        with open(summary_file_path, 'r') as file:
-            data_summary = json.load(file)
-
-            boltz_chain_pair_iptm_data = data_summary.get('pair_chains_iptm') or {}
-            for nchain1, chain1 in enumerate(unique_chains):
-                for nchain2, chain2 in enumerate(unique_chains):
-                    if chain1 != chain2:
-                        row = boltz_chain_pair_iptm_data.get(str(nchain1), {})
-                        iptm_boltz[chain1][chain2] = row.get(str(nchain2), 0)
-    else:
-        print("Boltz summary file does not exist: ", summary_file_path)
-
-if af3:
-    # Example Alphafold3 server filenames
-    #   fold_aurka_0_tpx2_0_full_data_0.json
-    #   fold_aurka_0_tpx2_0_summary_confidences_0.json
-    #   fold_aurka_0_tpx2_0_model_0.cif
-    # Example AlphaFold3 downloadable code filenames
-    #   confidences.json
-    #   summary_confidences.json
-    #   model1.cif
-    if simplefold2:
-        with np.load(pae_file_path, allow_pickle=False) as archive:
-            data = {key: archive[key] for key in ("pae", "token_chain_ids", "token_res_ids")}
-    elif os.path.exists(pae_file_path):
-        with open(pae_file_path, 'r') as file:
-            data = json.load(file)
-    else:
-        print("AF3 PAE file does not exist: ", pae_file_path)
-        sys.exit()
-
-    if "atom_plddts" in data:
-        atom_plddts=np.array(data['atom_plddts'])
-        plddt=atom_plddts[CA_atom_num]  # pull out residue plddts from Calpha atoms
-        cb_plddt=atom_plddts[CB_atom_num]  # pull out residue plddts from Cbeta atoms for pDockQ
-    elif simplefold2 or "token_plddts" in data:
-        # SimpleFold2 and native ESMFold2 store per-atom pLDDT in the structure B factors.
-        plddt = np.array([res['b_factor'] for res in residues], dtype=float)
-        cb_plddt = np.array([res['b_factor'] for res in cb_residues], dtype=float)
-    else:
-        plddt = np.zeros(numres)
-        cb_plddt = np.zeros(numres)
-
-    # Get pairwise residue PAE matrix by identifying one token per protein residue.
-    # Modified residues have separate tokens for each atom, so need to pull out Calpha atom as token
-    # Skip ligands
-    if 'pae' in data:
-        pae_matrix_af3 = np.asarray(data['pae'])
-    else:
-        print("no PAE data in AF3 json file; quitting")
-        sys.exit()
-
-    # Native protein-only outputs can give the exact residue order, including UNK.
-    token_positions = None
-    if "token_chain_ids" in data or "token_res_ids" in data:
-        token_positions = list(zip(data["token_chain_ids"], data["token_res_ids"], strict=True))
-    residue_positions = [(res['chainid'], res['resnum']) for res in residues]
-    if pae_matrix_af3.shape == (numres, numres) and token_positions == residue_positions:
-        pae_matrix = pae_matrix_af3
-    else:
-        token_array = np.array(token_mask, dtype=bool)
-        if pae_matrix_af3.shape != (len(token_mask), len(token_mask)):
-            raise ValueError("PAE dimensions do not match structure tokens")
-        if token_positions is not None and [p for p, keep in zip(token_positions, token_mask, strict=True) if keep] != residue_positions:
-            raise ValueError("PAE token order does not match structure residues")
-        pae_matrix = pae_matrix_af3[np.ix_(token_array, token_array)]
-    # Get iptm matrix from AF3 summary_confidences file
-    iptm_af3 = {chain1: {chain2: np.nan for chain2 in unique_chains if chain1 != chain2} for chain1 in unique_chains}
-
-    if summary_file_path is not None and os.path.exists(summary_file_path):
-        with open(summary_file_path,'r') as file:
-            data_summary=json.load(file)
-        af3_chain_pair_iptm_data = data_summary.get('chain_pair_iptm')
-        if af3_chain_pair_iptm_data is not None:
-            for nchain1, chain1 in enumerate(unique_chains):
-                for nchain2, chain2 in enumerate(unique_chains):
-                    if chain1 == chain2: continue
-                    if simplefold2:
-                        pair_iptm = af3_chain_pair_iptm_data.get(chain1, {}).get(chain2)
-                    else:
-                        pair_iptm = af3_chain_pair_iptm_data[nchain1][nchain2]
-                    if pair_iptm is not None:
-                        iptm_af3[chain1][chain2] = pair_iptm
-    else:
-        print("AF3 summary file does not exist: ", summary_file_path)
-
-
-if (pae_matrix.shape != (numres, numres) or not np.isfinite(pae_matrix).all()
-        or (pae_matrix < 0).any()):
-    raise ValueError("Invalid PAE matrix")
-if not np.isfinite(coordinates).all() or not np.isfinite(plddt).all() or not np.isfinite(cb_plddt).all():
-    raise ValueError("Invalid coordinates or pLDDT")
-
-# Release the decoded JSON (including unused contact probabilities) before allocating pair blocks.
-if af2 or af3:
-    del data
-
-# Compute chain-pair-specific interchain PTM and PAE, count valid pairs, and count unique residues
-# First, create dictionaries of appropriate size: top keys are chain1 and chain2 where chain1 != chain2
-# Nomenclature:
-# iptm_d0chn =  calculate iptm  from PAEs with no PAE cutoff; d0 = numres in chain pair = len(chain1) + len(chain2)
-# ipsae_d0chn = calculate ipsae from PAEs with PAE cutoff;    d0 = numres in chain pair = len(chain1) + len(chain2)
-# ipsae_d0dom = calculate ipsae from PAEs with PAE cutoff;    d0 from number of residues in chain1 and chain2 that have interchain PAE<cutoff
-# ipsae_d0res = calculate ipsae from PAEs with PAE cutoff;    d0 from number of residues in chain2 that have interchain PAE<cutoff given residue in chain1
-#
-# for each chain_pair iptm/ipsae, there is (for example)
-# ipsae_d0res_byres = by-residue array;
-# ipsae_d0res_asym  = asymmetric pair value (A->B is different from B->A)
-# ipsae_d0res_max   = maximum of A->B and B->A value
-# ipsae_d0res_asymres = identify of residue that provides each asym maximum
-# ipsae_d0res_maxres =  identify of residue that provides each maximum over both chains
-#
-# n0num = number of residues in whole complex provided by AF2 model
-# n0chn = number of residues in chain pair = len(chain1) + len(chain2)
-# n0dom = number of residues in chain pair that have good PAE values (<cutoff)
-# n0res = number of residues in chain2 that have good PAE residues for each residue of chain1
-
-iptm_d0chn_byres  = init_chainpairdict_npzeros(unique_chains, numres)
-ipsae_d0chn_byres = init_chainpairdict_npzeros(unique_chains, numres)
-ipsae_d0dom_byres = init_chainpairdict_npzeros(unique_chains, numres)
-ipsae_d0res_byres = init_chainpairdict_npzeros(unique_chains, numres)
-
-iptm_d0chn_asym   = init_chainpairdict_zeros(unique_chains)
-ipsae_d0chn_asym  = init_chainpairdict_zeros(unique_chains)
-ipsae_d0dom_asym  = init_chainpairdict_zeros(unique_chains)
-ipsae_d0res_asym  = init_chainpairdict_zeros(unique_chains)
-
-iptm_d0chn_max    = init_chainpairdict_zeros(unique_chains)
-ipsae_d0chn_max   = init_chainpairdict_zeros(unique_chains)
-ipsae_d0dom_max   = init_chainpairdict_zeros(unique_chains)
-ipsae_d0res_max   = init_chainpairdict_zeros(unique_chains)
-
-iptm_d0chn_asymres   = init_chainpairdict_zeros(unique_chains)
-ipsae_d0chn_asymres  = init_chainpairdict_zeros(unique_chains)
-ipsae_d0dom_asymres  = init_chainpairdict_zeros(unique_chains)
-ipsae_d0res_asymres  = init_chainpairdict_zeros(unique_chains)
-
-iptm_d0chn_maxres    = init_chainpairdict_zeros(unique_chains)
-ipsae_d0chn_maxres   = init_chainpairdict_zeros(unique_chains)
-ipsae_d0dom_maxres   = init_chainpairdict_zeros(unique_chains)
-ipsae_d0res_maxres   = init_chainpairdict_zeros(unique_chains)
-
-n0chn       = init_chainpairdict_zeros(unique_chains)
-n0dom       = init_chainpairdict_zeros(unique_chains)
-n0dom_max   = init_chainpairdict_zeros(unique_chains)
-n0res       = init_chainpairdict_zeros(unique_chains)
-n0res_max   = init_chainpairdict_zeros(unique_chains)
-n0res_byres = init_chainpairdict_npzeros(unique_chains, numres)
-
-d0chn       = init_chainpairdict_zeros(unique_chains)
-d0dom       = init_chainpairdict_zeros(unique_chains)
-d0dom_max   = init_chainpairdict_zeros(unique_chains)
-d0res       = init_chainpairdict_zeros(unique_chains)
-d0res_max   = init_chainpairdict_zeros(unique_chains)
-d0res_byres = init_chainpairdict_npzeros(unique_chains, numres)
-
-valid_pair_counts           = init_chainpairdict_zeros(unique_chains)
-dist_valid_pair_counts      = init_chainpairdict_zeros(unique_chains)
-unique_residues_chain1      = init_chainpairdict_set(unique_chains)
-unique_residues_chain2      = init_chainpairdict_set(unique_chains)
-dist_unique_residues_chain1 = init_chainpairdict_set(unique_chains)
-dist_unique_residues_chain2 = init_chainpairdict_set(unique_chains)
-pDockQ_unique_residues      = init_chainpairdict_set(unique_chains)
-
-pDockQ  = init_chainpairdict_zeros(unique_chains)
-pDockQ2 = init_chainpairdict_zeros(unique_chains)
-LIS     = init_chainpairdict_zeros(unique_chains)
-cLIS = init_chainpairdict_zeros(unique_chains)
-reactifptm = init_chainpairdict_zeros(unique_chains)
-
-# Work on one ordered interchain block at a time. Keep the original global
-# indices for the residue reports, including non-contiguous chain positions.
-indices = {chain: np.flatnonzero(chains == chain) for chain in unique_chains}
-resnums = np.array([res["resnum"] for res in residues])
-react_d0 = 1.24 * (max(numres, 19) - 15) ** (1.0 / 3) - 1.8
-OUT2.write("i   AlignChn ScoredChain  AlignResNum  AlignResType  AlignRespLDDT      n0chn  n0dom  n0res    d0chn     d0dom     d0res   ipTM_pae  ipSAE_d0chn ipSAE_d0dom    ipSAE \n")
-for chain1 in unique_chains:
-    for chain2 in unique_chains:
-        if chain1 == chain2:
-            continue
-        rows, cols = indices[chain1], indices[chain2]
-        pair_type = chain_pair_type[chain1][chain2]
-        local_pae = pae_matrix[np.ix_(rows, cols)]
-        local_distance = np.sqrt(((coordinates[rows, None] - coordinates[cols]) ** 2).sum(axis=2))
-
-        # pDockQ and pDockQ2 share their inclusive contact mask.
-        contacts = local_distance <= 8
-        npairs = int(contacts.sum())
-        if npairs:
-            interface = pDockQ_unique_residues[chain1][chain2]
-            for k in np.flatnonzero(contacts.any(axis=1)):
-                interface.add(int(rows[k]))
-                interface.update(cols[contacts[k]])
-            mean_plddt = cb_plddt[list(interface)].mean()
-            x = mean_plddt * math.log10(npairs)
-            pDockQ[chain1][chain2] = 0.724 / (1 + math.exp(-0.052 * (x - 152.611))) + 0.018
-            mean_ptm = ptm_func_vec(local_pae[contacts], 10.0).mean()
-            x = mean_plddt * mean_ptm
-            pDockQ2[chain1][chain2] = 1.31 / (1 + math.exp(-0.075 * (x - 84.733))) + 0.005
-
-        confident = local_pae <= 12
-        if confident.any():
-            LIS[chain1][chain2] = (1 - local_pae[confident] / 12).mean()
-        if pair_type != 'protein':
-            cLIS[chain1][chain2] = reactifptm[chain1][chain2] = np.nan
-        else:
-            confident_contacts = confident & contacts
-            if confident_contacts.any():
-                cLIS[chain1][chain2] = (1 - local_pae[confident_contacts] / 12).mean()
-            # ReactifpTM uses a strict cutoff, unlike cLIS.
-            close = local_distance < 8
-            counts = close.sum(axis=1)
-            active = counts > 0
-            if active.any():
-                scores = np.sum(ptm_func_vec(local_pae, react_d0), axis=1, where=close)
-                reactifptm[chain1][chain2] = (scores[active] / counts[active]).max()
-
-        valid = local_pae < pae_cutoff
-        nearby = valid & (local_distance < dist_cutoff)
-        valid_pair_counts[chain1][chain2] = valid.sum()
-        dist_valid_pair_counts[chain1][chain2] = nearby.sum()
-        for mask, left, right in (
-            (valid, unique_residues_chain1, unique_residues_chain2),
-            (nearby, dist_unique_residues_chain1, dist_unique_residues_chain2),
-        ):
-            left[chain1][chain2].update(resnums[rows[mask.any(axis=1)]].tolist())
-            right[chain1][chain2].update(resnums[cols[mask.any(axis=0)]].tolist())
-
-        n0chn[chain1][chain2] = len(rows) + len(cols)
-        n0dom[chain1][chain2] = len(unique_residues_chain1[chain1][chain2]) + len(unique_residues_chain2[chain1][chain2])
-        d0chn[chain1][chain2] = calc_d0(n0chn[chain1][chain2], pair_type)
-        d0dom[chain1][chain2] = calc_d0(n0dom[chain1][chain2], pair_type)
-        counts = np.zeros(numres, dtype=int)
-        counts[rows] = valid.sum(axis=1)
-        n0res_byres[chain1][chain2] = counts
-        d0res_byres[chain1][chain2] = calc_d0_array(counts, pair_type)
-
-        # Select before averaging to preserve row order and zero scores for empty sets.
-        for k, i in enumerate(rows):
-            chain_scores = ptm_func_vec(local_pae[k], d0chn[chain1][chain2])
-            iptm_d0chn_byres[chain1][chain2][i] = chain_scores.mean()
-            if counts[i]:
-                selected = local_pae[k, valid[k]]
-                ipsae_d0chn_byres[chain1][chain2][i] = chain_scores[valid[k]].mean()
-                ipsae_d0dom_byres[chain1][chain2][i] = ptm_func_vec(selected, d0dom[chain1][chain2]).mean()
-                ipsae_d0res_byres[chain1][chain2][i] = ptm_func_vec(selected, d0res_byres[chain1][chain2][i]).mean()
-
-            outstring = f'{i+1:<4d}    ' + (
-                f'{chain1:4}      '
-                f'{chain2:4}      '
-                f'{residues[i]["resnum"]:4d}           '
-                f'{residues[i]["res"]:3}        '
-                f'{plddt[i]:8.2f}         '
-                f'{int(n0chn[chain1][chain2]):5d}  '
-                f'{int(n0dom[chain1][chain2]):5d}  '
-                f'{int(n0res_byres[chain1][chain2][i]):5d}  '
-                f'{d0chn[chain1][chain2]:8.3f}  '
-                f'{d0dom[chain1][chain2]:8.3f}  '
-                f'{d0res_byres[chain1][chain2][i]:8.3f}   '
-                f'{iptm_d0chn_byres[chain1][chain2][i]:8.4f}    '
-                f'{ipsae_d0chn_byres[chain1][chain2][i]:8.4f}    '
-                f'{ipsae_d0dom_byres[chain1][chain2][i]:8.4f}    '
-                f'{ipsae_d0res_byres[chain1][chain2][i]:8.4f}\n'
-            )
-            OUT2.write(outstring)
-
-# Compute interchain ipTM and ipSAE for each chain pair
-for chain1 in unique_chains:
-    for chain2 in unique_chains:
-        if chain1 == chain2:
-            continue
-
-        interchain_values = iptm_d0chn_byres[chain1][chain2]
-        max_index = np.argmax(interchain_values)
-        iptm_d0chn_asym[chain1][chain2] = interchain_values[max_index]
-        iptm_d0chn_asymres[chain1][chain2] = residues[max_index]['residue'] if max_index is not None else "None"
-
-        interchain_values = ipsae_d0chn_byres[chain1][chain2]
-        max_index = np.argmax(interchain_values)
-        ipsae_d0chn_asym[chain1][chain2] = interchain_values[max_index]
-        ipsae_d0chn_asymres[chain1][chain2] = residues[max_index]['residue'] if max_index is not None else "None"
-
-        interchain_values = ipsae_d0dom_byres[chain1][chain2]
-        max_index = np.argmax(interchain_values)
-        ipsae_d0dom_asym[chain1][chain2] = interchain_values[max_index]
-        ipsae_d0dom_asymres[chain1][chain2] = residues[max_index]['residue'] if max_index is not None else "None"
-
-        interchain_values = ipsae_d0res_byres[chain1][chain2]
-        max_index = np.argmax(interchain_values)
-        ipsae_d0res_asym[chain1][chain2] = interchain_values[max_index]
-        ipsae_d0res_asymres[chain1][chain2] = residues[max_index]['residue'] if max_index is not None else "None"
-        n0res[chain1][chain2]=n0res_byres[chain1][chain2][max_index]
-        d0res[chain1][chain2]=d0res_byres[chain1][chain2][max_index]
-
-# File order need not match lexical order. Reduce only after both directions exist.
-for chain1 in unique_chains:
-    for chain2 in unique_chains:
-        if chain1 > chain2:
-            maxvalue=max(iptm_d0chn_asym[chain1][chain2], iptm_d0chn_asym[chain2][chain1])
-            if maxvalue==iptm_d0chn_asym[chain1][chain2]: maxres=iptm_d0chn_asymres[chain1][chain2]
-            else: maxres=iptm_d0chn_asymres[chain2][chain1]
-            iptm_d0chn_max[chain1][chain2]=maxvalue
-            iptm_d0chn_maxres[chain1][chain2]=maxres
-            iptm_d0chn_max[chain2][chain1]=maxvalue
-            iptm_d0chn_maxres[chain2][chain1]=maxres
-
-            maxvalue=max(ipsae_d0chn_asym[chain1][chain2], ipsae_d0chn_asym[chain2][chain1])
-            if maxvalue==ipsae_d0chn_asym[chain1][chain2]: maxres=ipsae_d0chn_asymres[chain1][chain2]
-            else: maxres=ipsae_d0chn_asymres[chain2][chain1]
-            ipsae_d0chn_max[chain1][chain2]=maxvalue
-            ipsae_d0chn_maxres[chain1][chain2]=maxres
-            ipsae_d0chn_max[chain2][chain1]=maxvalue
-            ipsae_d0chn_maxres[chain2][chain1]=maxres
-
-            maxvalue=max(ipsae_d0dom_asym[chain1][chain2], ipsae_d0dom_asym[chain2][chain1])
-            if maxvalue==ipsae_d0dom_asym[chain1][chain2]:
-                maxres=ipsae_d0dom_asymres[chain1][chain2]
-                maxn0=n0dom[chain1][chain2]
-                maxd0=d0dom[chain1][chain2]
-            else:
-                maxres=ipsae_d0dom_asymres[chain2][chain1]
-                maxn0=n0dom[chain2][chain1]
-                maxd0=d0dom[chain2][chain1]
-            ipsae_d0dom_max[chain1][chain2]=maxvalue
-            ipsae_d0dom_maxres[chain1][chain2]=maxres
-            ipsae_d0dom_max[chain2][chain1]=maxvalue
-            ipsae_d0dom_maxres[chain2][chain1]=maxres
-            n0dom_max[chain1][chain2]=maxn0
-            n0dom_max[chain2][chain1]=maxn0
-            d0dom_max[chain1][chain2]=maxd0
-            d0dom_max[chain2][chain1]=maxd0
-
-            maxvalue=max(ipsae_d0res_asym[chain1][chain2], ipsae_d0res_asym[chain2][chain1])
-            if maxvalue==ipsae_d0res_asym[chain1][chain2]:
-                maxres=ipsae_d0res_asymres[chain1][chain2]
-                maxn0=n0res[chain1][chain2]
-                maxd0=d0res[chain1][chain2]
-            else:
-                maxres=ipsae_d0res_asymres[chain2][chain1]
-                maxn0=n0res[chain2][chain1]
-                maxd0=d0res[chain2][chain1]
-            ipsae_d0res_max[chain1][chain2]=maxvalue
-            ipsae_d0res_maxres[chain1][chain2]=maxres
-            ipsae_d0res_max[chain2][chain1]=maxvalue
-            ipsae_d0res_maxres[chain2][chain1]=maxres
-            n0res_max[chain1][chain2]=maxn0
-            n0res_max[chain2][chain1]=maxn0
-            d0res_max[chain1][chain2]=maxd0
-            d0res_max[chain2][chain1]=maxd0
-
-
-chaincolor={'A':'magenta',   'B':'marine',   'C':'lime',        'D':'orange',
+def calc_d0(length, minimum):
+    return max(minimum, 1.24 * (float(length) - 15) ** (1.0 / 3.0) - 1.8) if length > 27 else minimum
+
+
+def distances(left, right):
+    """Use two 2-D work arrays instead of materializing an N x M x 3 tensor."""
+    squared = np.subtract.outer(left[:, 0], right[:, 0])
+    np.square(squared, out=squared)
+    for axis in (1, 2):
+        delta = np.subtract.outer(left[:, axis], right[:, axis])
+        squared += np.square(delta, out=delta)
+    return np.sqrt(squared, out=squared)
+
+
+def docking_scores(pae, contacts, left, right):
+    count = int(contacts.sum())
+    if not count:
+        return 0.0, 0.0
+    interface = np.concatenate((left[contacts.any(axis=1)], right[contacts.any(axis=0)]))
+    mean_plddt = interface.mean()
+    x = mean_plddt * math.log10(count)
+    pdockq = 0.724 / (1 + math.exp(-0.052 * (x - 152.611))) + 0.018
+    x = mean_plddt * ptm_func_vec(pae[contacts], 10.0).mean()
+    pdockq2 = 1.31 / (1 + math.exp(-0.075 * (x - 84.733))) + 0.005
+    return pdockq, pdockq2
+
+
+def lis(pae, mask):
+    return (1 - pae[mask] / 12).mean() if mask.any() else 0.0
+
+
+def reactifptm(pae, distance, length):
+    # Unlike pDockQ and cLIS, reactifpTM excludes contacts at exactly 8 Å.
+    close = distance < 8
+    counts = close.sum(axis=1)
+    active = counts > 0
+    if not active.any():
+        return 0.0
+    d0 = 1.24 * (max(length, 19) - 15) ** (1.0 / 3) - 1.8
+    scores = np.sum(ptm_func_vec(pae, d0), axis=1, where=close)
+    return (scores[active] / counts[active]).max()
+
+
+class Scale(NamedTuple):
+    score: float
+    count: int
+    d0: float
+
+
+@dataclass
+class PairScore:
+    residue: Scale
+    chain: Scale
+    domain: Scale
+    iptm: float
+    iptm_pae: float
+    pdockq: float
+    pdockq2: float
+    lis: float
+    clis: float
+    react: float
+    counts: tuple[int, int, int, int]
+
+
+def residue_scores(pae, valid, domain_length, minimum):
+    """Reduce just one ordered chain pair. No full-complex vectors survive the reduction."""
+    n = sum(pae.shape)
+    chain_d0 = calc_d0(n, minimum)
+    domain_d0 = calc_d0(domain_length, minimum)
+    counts = valid.sum(axis=1)
+    d0 = np.maximum(minimum, 1.24 * (np.maximum(26.0, counts) - 15) ** (1.0 / 3.0) - 1.8)
+    ptm = ptm_func_vec(pae, chain_d0)
+    iptm = ptm.mean(axis=1)
+    chain, domain, residue = np.zeros((3, len(counts)))
+    for i in np.flatnonzero(counts):
+        selected = pae[i, valid[i]]
+        chain[i] = ptm[i, valid[i]].mean()
+        domain[i] = ptm_func_vec(selected, domain_d0).mean()
+        residue[i] = ptm_func_vec(selected, d0[i]).mean()
+    best = residue.argmax()
+    scales = (Scale(residue[best], counts[best], d0[best]), Scale(chain.max(), n, chain_d0),
+              Scale(domain.max(), domain_length, domain_d0))
+    return scales, (counts, d0, iptm, chain, domain, residue)
+
+
+def write_residues(stream, a, b, structure, confidence, scales, vectors):
+    _, chn, dom = scales
+    counts, d0, iptm, chain, domain, residue = vectors
+    for k, i in enumerate(structure.indices[a]):
+        atom = structure.ca[i]
+        stream.write(
+            f"{i + 1:<4d}    {a:4}      {b:4}      {atom.number:4d}           {atom.residue:3}        "
+            f"{confidence.plddt[i]:8.2f}         {chn.count:5d}  {dom.count:5d}  {counts[k]:5d}  "
+            f"{chn.d0:8.3f}  {dom.d0:8.3f}  {d0[k]:8.3f}   {iptm[k]:8.4f}    "
+            f"{chain[k]:8.4f}    {domain[k]:8.4f}    {residue[k]:8.4f}\n"
+        )
+
+
+def interface_numbers(mask, numbers, rows, cols):
+    return set(numbers[rows[mask.any(axis=1)]].tolist()), set(numbers[cols[mask.any(axis=0)]].tolist())
+
+
+def score_pair(a, b, structure, confidence, distance, pae_cutoff, dist_cutoff, byres):
+    rows, cols = structure.indices[a], structure.indices[b]
+    protein = a not in structure.nucleic and b not in structure.nucleic
+    pae = confidence.pae[np.ix_(rows, cols)]
+    contacts = distance <= 8
+    pdockq, pdockq2 = docking_scores(pae, contacts, confidence.cb_plddt[rows], confidence.cb_plddt[cols])
+    confident = pae <= 12
+    valid = pae < pae_cutoff
+    left, right = interface_numbers(valid, structure.numbers, rows, cols)
+    near = interface_numbers(valid & (distance < dist_cutoff), structure.numbers, rows, cols)
+    counts = len(left), len(right), len(near[0]), len(near[1])
+    scales, vectors = residue_scores(pae, valid, len(left) + len(right), 1.0 if protein else 2.0)
+    write_residues(byres, a, b, structure, confidence, scales, vectors)
+    result = PairScore(*scales, confidence.iptm[a, b], vectors[2].max(), pdockq, pdockq2, lis(pae, confident),
+                       lis(pae, confident & contacts) if protein else np.nan,
+                       reactifptm(pae, distance, len(structure.ca)) if protein else np.nan, counts)
+    return result, (left, right)
+
+
+def combine(forward, reverse, boltz):
+    # The original ipSAE report resolves ties using the reverse direction.
+    # Each normalization length belongs to the direction that won that metric.
+    counts = tuple(max(forward.counts[i], reverse.counts[i ^ 1]) for i in range(4))
+    return PairScore(
+        max(reverse.residue, forward.residue, key=lambda s: s.score),
+        max(reverse.chain, forward.chain, key=lambda s: s.score),
+        max(reverse.domain, forward.domain, key=lambda s: s.score),
+        max(reverse.iptm, forward.iptm) if boltz else reverse.iptm,
+        max(reverse.iptm_pae, forward.iptm_pae), reverse.pdockq, max(reverse.pdockq2, forward.pdockq2),
+        (reverse.lis + forward.lis) / 2.0, (reverse.clis + forward.clis) / 2.0,
+        max(reverse.react, forward.react), counts,
+    )
+
+
+def score_line(a, b, pae, dist, kind, s, model):
+    res, chn, dom = s.residue, s.chain, s.domain
+    left, right, near_left, near_right = s.counts
+    return (
+        f"{a}    {b}     {pae:3}  {dist:3}  {kind:5} "
+        f"{res.score:8.6f}    {chn.score:8.6f}    {dom.score:8.6f}    {s.iptm:5.3f}    {s.iptm_pae:8.6f}    "
+        f"{s.pdockq:8.4f}   {s.pdockq2:8.4f}   {s.lis:8.4f}   "
+        f"{res.count:5d}  {chn.count:5d}  {dom.count:5d}  {res.d0:6.2f}  {chn.d0:6.2f}  {dom.d0:6.2f}  "
+        f"{left:5d}   {right:5d}   {near_left:5d}   {near_right:5d}   "
+        f"{s.clis:8.6f}   {math.sqrt(s.lis * s.clis):8.6f}   {s.react:8.6f}   {model}\n"
+    )
+
+
+COLORS = {'A':'magenta',   'B':'marine',   'C':'lime',        'D':'orange',
             'E':'yellow',    'F':'cyan',     'G':'lightorange', 'H':'pink',
             'I':'deepteal',  'J':'forest',   'K':'lightblue',   'L':'slate',
             'M':'violet',    'N':'arsenic',  'O':'iodine',      'P':'silver',
@@ -864,114 +376,88 @@ chaincolor={'A':'magenta',   'B':'marine',   'C':'lime',        'D':'orange',
             'U':'palegreen', 'V':'green',    'W':'blue',        'X':'palecyan',
             'Y':'limon',     'Z':'chocolate'}
 
-chainpairs=set()
-for chain1 in unique_chains:
-    for chain2 in unique_chains:
-        if chain1 >= chain2: continue
-        chainpairs.add(chain1 + "-" + chain2)
-
-score_header = (
+SCORE_HEADER = (
     "Chn1 Chn2 PAE Dist Type ipSAE ipSAE_d0chn ipSAE_d0dom ipTM_af ipTM_d0chn "
     "pDockQ pDockQ2 LIS n0res n0chn n0dom d0res d0chn d0dom nres1 nres2 dist1 dist2 "
     "cLIS iLIS reactifpTM Model\n"
 )
-OUT.write("\n" + score_header)
-PML.write("# " + score_header)
-for pair in sorted(chainpairs):
-    (chain_a, chain_b) = pair.split("-")
-    pair1 = (chain_a, chain_b)
-    pair2 = (chain_b, chain_a)
-    for pair in (pair1, pair2):
-        chain1=pair[0]
-        chain2=pair[1]
-
-        if chain1 in chaincolor:
-            color1=chaincolor[chain1]
-        else:
-            color1='magenta'
-
-        if chain2 in chaincolor:
-            color2=chaincolor[chain2]
-        else:
-            color2='marine'
-
-        residues_1 = len(unique_residues_chain1[chain1][chain2])
-        residues_2 = len(unique_residues_chain2[chain1][chain2])
-        dist_residues_1 = len(dist_unique_residues_chain1[chain1][chain2])
-        dist_residues_2 = len(dist_unique_residues_chain2[chain1][chain2])
-        pairs = valid_pair_counts[chain1][chain2]
-        dist_pairs = dist_valid_pair_counts[chain1][chain2]
-        if af2: iptm_af = iptm_af2  # same for all chain pairs in entry
-        if af3: iptm_af = iptm_af3[chain1][chain2]  # symmetric value for each chain pair
-        if boltz: iptm_af=iptm_boltz[chain1][chain2]
-
-        outstring=f'{chain1}    {chain2}     {pae_string:3}  {dist_string:3}  {"asym":5} ' + (
-            f'{ipsae_d0res_asym[chain1][chain2]:8.6f}    '
-            f'{ipsae_d0chn_asym[chain1][chain2]:8.6f}    '
-            f'{ipsae_d0dom_asym[chain1][chain2]:8.6f}    '
-            f'{iptm_af:5.3f}    '
-            f'{iptm_d0chn_asym[chain1][chain2]:8.6f}    '
-            f'{pDockQ[chain1][chain2]:8.4f}   '
-            f'{pDockQ2[chain1][chain2]:8.4f}   '
-            f'{LIS[chain1][chain2]:8.4f}   '
-            f'{int(n0res[chain1][chain2]):5d}  '
-            f'{int(n0chn[chain1][chain2]):5d}  '
-            f'{int(n0dom[chain1][chain2]):5d}  '
-            f'{d0res[chain1][chain2]:6.2f}  '
-            f'{d0chn[chain1][chain2]:6.2f}  '
-            f'{d0dom[chain1][chain2]:6.2f}  '
-            f'{residues_1:5d}   '
-            f'{residues_2:5d}   '
-            f'{dist_residues_1:5d}   '
-            f'{dist_residues_2:5d}   '
-            f'{cLIS[chain1][chain2]:8.6f}   '
-            f'{math.sqrt(LIS[chain1][chain2] * cLIS[chain1][chain2]):8.6f}   '
-            f'{reactifptm[chain1][chain2]:8.6f}   '
-            f'{pdb_stem}\n')
-        OUT.write(outstring)
-        PML.write("# " + outstring)
-        if chain1 > chain2:
-            residues_1 = max(len(unique_residues_chain2[chain1][chain2]), len(unique_residues_chain1[chain2][chain1]))
-            residues_2 = max(len(unique_residues_chain1[chain1][chain2]), len(unique_residues_chain2[chain2][chain1]))
-            dist_residues_1 = max(len(dist_unique_residues_chain2[chain1][chain2]), len(dist_unique_residues_chain1[chain2][chain1]))
-            dist_residues_2 = max(len(dist_unique_residues_chain1[chain1][chain2]), len(dist_unique_residues_chain2[chain2][chain1]))
-
-            iptm_af_value=iptm_af
-            pDockQ2_value=max(pDockQ2[chain1][chain2], pDockQ2[chain2][chain1])
-            if boltz:
-                iptm_af_value=max(iptm_boltz[chain1][chain2], iptm_boltz[chain2][chain1])
+RESIDUE_HEADER = "i   AlignChn ScoredChain  AlignResNum  AlignResType  AlignRespLDDT      n0chn  n0dom  n0res    d0chn     d0dom     d0res   ipTM_pae  ipSAE_d0chn ipSAE_d0dom    ipSAE \n"
 
 
-            LIS_Score=(LIS[chain1][chain2]+LIS[chain2][chain1])/2.0
-            clis_score = (cLIS[chain1][chain2] + cLIS[chain2][chain1]) / 2.0
-            outstring=f'{chain2}    {chain1}     {pae_string:3}  {dist_string:3}  {"max":5} ' + (
-                f'{ipsae_d0res_max[chain1][chain2]:8.6f}    '
-                f'{ipsae_d0chn_max[chain1][chain2]:8.6f}    '
-                f'{ipsae_d0dom_max[chain1][chain2]:8.6f}    '
-                f'{iptm_af_value:5.3f}    '
-                f'{iptm_d0chn_max[chain1][chain2]:8.6f}    '
-                f'{pDockQ[chain1][chain2]:8.4f}   '
-                f'{pDockQ2_value:8.4f}   '
-                f'{LIS_Score:8.4f}   '
-                f'{int(n0res_max[chain1][chain2]):5d}  '
-                f'{int(n0chn[chain1][chain2]):5d}  '
-                f'{int(n0dom_max[chain1][chain2]):5d}  '
-                f'{d0res_max[chain1][chain2]:6.2f}  '
-                f'{d0chn[chain1][chain2]:6.2f}  '
-                f'{d0dom_max[chain1][chain2]:6.2f}  '
-                f'{residues_1:5d}   '
-                f'{residues_2:5d}   '
-                f'{dist_residues_1:5d}   '
-                f'{dist_residues_2:5d}   '
-                f'{clis_score:8.6f}   '
-                f'{math.sqrt(LIS_Score * clis_score):8.6f}   '
-                f'{max(reactifptm[chain1][chain2], reactifptm[chain2][chain1]):8.6f}   '
-                f'{pdb_stem}\n')
-            OUT.write(outstring)
-            PML.write("# " + outstring)
+def contiguous_ranges(numbers):
+    if not numbers:
+        return None
+    ordered = sorted(numbers)
+    ranges = []
+    start = end = ordered[0]
+    for number in ordered[1:]:
+        if number != end + 1:
+            ranges.append(str(start) if start == end else f"{start}-{end}")
+            start = number
+        end = number
+    ranges.append(str(start) if start == end else f"{start}-{end}")
+    return "+".join(ranges)
 
-        chain_pair= f'color_{chain1}_{chain2}'
-        chain1_residues = f'chain  {chain1} and resi {contiguous_ranges(unique_residues_chain1[chain1][chain2])}'
-        chain2_residues = f'chain  {chain2} and resi {contiguous_ranges(unique_residues_chain2[chain1][chain2])}'
-        PML.write(f'alias {chain_pair}, color gray80, all; color {color1}, {chain1_residues}; color {color2}, {chain2_residues}\n\n')
-    OUT.write("\n")
+
+def write_summary(out, pml, pairs, boltz, model, pae, dist):
+    out.write("\n" + SCORE_HEADER)
+    pml.write("# " + SCORE_HEADER)
+    for a, b in sorted(pair for pair in pairs if pair[0] < pair[1]):
+        for left, right in ((a, b), (b, a)):
+            score, (first, second) = pairs[left, right]
+            line = score_line(left, right, pae, dist, "asym", score, model)
+            out.write(line)
+            pml.write("# " + line)
+            if left == b:
+                combined = combine(pairs[a, b][0], score, boltz)
+                line = score_line(a, b, pae, dist, "max", combined, model)
+                out.write(line)
+                pml.write("# " + line)
+            pml.write(f"alias color_{left}_{right}, color gray80, all; "
+                      f"color {COLORS.get(left, 'magenta')}, chain  {left} and resi {contiguous_ranges(first)}; "
+                      f"color {COLORS.get(right, 'marine')}, chain  {right} and resi {contiguous_ranges(second)}\n\n")
+        out.write("\n")
+
+
+def score_structure(pae_path, structure_path, pae_cutoff, dist_cutoff, prefix=None):
+    """Write all three reports. Calls share no mutable state, including across scoring threads."""
+    structure = read_structure(structure_path)
+    confidence = read_scores(pae_path, structure_path, structure)
+    if prefix is None:
+        prefix = score_report_path(structure_path, pae_cutoff, dist_cutoff).with_suffix("")
+    pairs = {}
+    with open(f"{prefix}_byres.txt", "w", encoding="utf-8") as byres:
+        byres.write(RESIDUE_HEADER)
+        # For the dominant two-chain case, use one distance matrix for both
+        # directions. For many chains bound memory to one block at a time.
+        distance = None
+        for a, b in permutations(structure.indices, 2):
+            if len(structure.indices) == 2 and distance is not None:
+                distance = distance.T
+            else:
+                distance = distances(structure.coordinates[structure.indices[a]], structure.coordinates[structure.indices[b]])
+            pairs[a, b] = score_pair(a, b, structure, confidence, distance, pae_cutoff, dist_cutoff, byres)
+    with open(f"{prefix}.txt", "w", encoding="utf-8") as out, open(f"{prefix}.pml", "w", encoding="utf-8") as pml:
+        write_summary(out, pml, pairs, confidence.boltz, str(structure_path.with_suffix("")),
+                      score_cutoff(pae_cutoff), score_cutoff(dist_cutoff))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Score a single structure and its confidence file.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Examples\n  python scripts/ipsae.py fold_confidences.json fold.cif 10 10\n"
+               "  python scripts/ipsae.py scores.json model.pdb 10 15\n"
+               "  python scripts/ipsae.py pae_model.npz model.cif 10 15",
+    )
+    parser.add_argument("pae", type=Path)
+    parser.add_argument("structure", type=Path)
+    parser.add_argument("pae_cutoff", type=float)
+    parser.add_argument("dist_cutoff", type=float)
+    parser.add_argument("prefix", nargs="?", type=Path)
+    args = parser.parse_args(argv)
+    score_structure(args.pae, args.structure, args.pae_cutoff, args.dist_cutoff, args.prefix)
+
+
+if __name__ == "__main__":
+    main()

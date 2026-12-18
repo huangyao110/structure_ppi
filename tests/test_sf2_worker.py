@@ -84,26 +84,36 @@ def test_workers_are_dedicated_to_one_gpu_and_released_at_exit(tmp_path, monkeyp
 def test_small_profiled_run_shares_worker_across_length_groups(tmp_path, monkeypatch):
     from scripts import gpu_profile, gpu_schedule
 
-    args = SimpleNamespace(device_groups=(("0",),), no_msa=True, batch_size=16, score_workers=1,
+    args = SimpleNamespace(device_groups=(("0",),), batch_size=16, score_workers=1,
                            gpu_profile=tmp_path / "history.jsonl")
-    refs = {Path(str(n)): SimpleNamespace(sequences=("A" * n, "G")) for n in (8, 80, 160)}
+    # The shortest three lengths share a token bin, but the middle one has
+    # a deeper MSA. Grouping by shape across the queue would skip over it.
+    refs = {}
+    shared = tmp_path / "shared.a3m"
+    shared.write_text(">query\nG\n")
+    for n in (80, 16, 12, 8):
+        msa = tmp_path / f"{n}.a3m"
+        extra = f">hit\n{'G' * n}\n" if n == 12 else ""
+        msa.write_text(f">query\n{'A' * n}\n{extra}")
+        refs[Path(str(n))] = SimpleNamespace(sequences=("A" * n, "G"), a3ms=[msa, shared])
     jobs = list(predictions(["simplefold2"], None))
     rows = {p: [dict(status="pending")] for p in refs}
     monkeypatch.setattr(gpu_schedule, "visible_devices", lambda: ["0"])
     monkeypatch.setattr(gpu_profile, "inventory", lambda _: ({"0": "GPU-A"}, {}))
     monkeypatch.setattr(case_pipeline, "profile_signature", lambda *args: ("sf2", 1, {}, 1))
-    assigned, closed = [], []
+    assigned, closed, order = [], [], []
     monkeypatch.setattr(BatchWorker, "close", lambda worker: closed.append(worker))
 
     def predict(root, ready, *unused, cache, **kwargs):
         assigned.append(cache.worker)
+        order.extend(ready)
         for path in ready:
             rows[path][0].update(status="predicted", inference="individual")
 
     case_pipeline.run_cases(tmp_path, refs, rows, jobs, args, None, None, prepare=None, predict_cases=predict)
-    assert len(assigned) == 3
+    assert order == [Path(str(n)) for n in (8, 12, 16, 80)]
     assert isinstance(assigned[0], BatchWorker)
-    assert assigned == [assigned[0]] * 3 and closed == [assigned[0]]
+    assert assigned == [assigned[0]] * 4 and closed == [assigned[0]]
 
 
 @pytest.mark.parametrize("seed_limit, external, resident", [(1, None, True), (2, None, False), (1, "custom", False)])

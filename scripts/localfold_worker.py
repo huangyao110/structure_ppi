@@ -45,6 +45,7 @@ class LocalFoldWorker:
         self.bundles = None
         self.child = None
         self.no_fp8 = False
+        self.contacts_only = False
 
     def load_bundles(self, log):
         if self.bundles is not None:
@@ -126,6 +127,8 @@ class LocalFoldWorker:
             if self.spec.binary == "cf-af3":
                 options.extend([f"--family={self.spec.checkpoint}", "--fold"])
         command = [self.binary, "-", *options, "--fast", f"--serve={self.root}"]
+        if self.contacts_only:
+            command.append("--contacts-only")
         if no_fp8:
             command.append("--no-fp8")
         self.child = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT if log else None,
@@ -166,10 +169,15 @@ class LocalFoldWorker:
                                f"(exit {self.child.returncode}): {message[-500:]}")
         return int(done.read_text()), message
 
+    def output_path(self, result):
+        if self.contacts_only:
+            return result / config.CONTACT_FILENAME
+        return result / f"{config.STRUCTURE_STEM}.{self.spec.output_format}"
+
     def predict(self, inputs, result, fold, cancelled, log, *, seeds=None):
         if cancelled.is_set():
             raise KeyboardInterrupt
-        output = result / f"{config.STRUCTURE_STEM}.{self.spec.output_format}"
+        output = self.output_path(result)
         try:
             code, message = self._request(inputs, output, fold, False, cancelled, log, seeds)
             if code in (-2, 130):

@@ -1,12 +1,14 @@
 """Public workflows, legacy command routes and offline input handling."""
 
+import argparse
 import json
+import shlex
 from pathlib import Path
 
 import pytest
 
-from main import SUBCOMMANDS
-from scripts import config, environment
+from main import SUBCOMMANDS, run_subcommand
+from scripts import cli_options, config, environment
 from scripts.utils import build_hash_output_dir, md5_str
 from test_infer_cuda import make_inputs, read_table, run_cli
 from test_pair_batch import setup_batch
@@ -18,6 +20,32 @@ def successful(root, *args):
     return run.stdout
 
 
+def test_every_command_has_parseable_offline_examples(tmp_path, monkeypatch):
+    assert set(SUBCOMMANDS) == {name for name in cli_options.EXAMPLES if " " not in name}
+    monkeypatch.setenv("STRUCTPPI_ENV_DIR", str(tmp_path))
+    (tmp_path / config.RUNTIME_FILENAME).write_text("invalid json")
+    monkeypatch.setattr(environment, "apply_runtime", lambda _: None)
+
+    class Parsed(Exception):
+        pass
+
+    parse = argparse.ArgumentParser.parse_args
+
+    def parse_only(parser, *args, **kwargs):
+        parse(parser, *args, **kwargs)
+        raise Parsed
+
+    # Stop after real argument parsing, before opening inputs or installing anything.
+    monkeypatch.setattr(argparse.ArgumentParser, "parse_args", parse_only)
+    for command, examples in cli_options.EXAMPLES.items():
+        help_text = successful(tmp_path, *command.split(), "--help")
+        assert cli_options.examples(command) in help_text
+        for args in examples:
+            name, *argv = shlex.split(f"{command} {args}")
+            with pytest.raises(Parsed):
+                run_subcommand(name, argv)
+
+
 def test_public_commands_and_compatibility(tmp_path):
     names = {"run", "screen", "bench", "msa", "trim", "infer", "score", "export", "models", "doctor", "update"}
     assert set(SUBCOMMANDS) == names
@@ -25,7 +53,8 @@ def test_public_commands_and_compatibility(tmp_path):
     for old in ("create", "ipsae", "rename-msa", "to-infer", "to-infer-pairs", "to-proteinx",
                 "esmfold2-embed", "esmfold2-fold", "evaluate-screen"):
         assert f"    {old} " not in help_text
-        assert "usage:" in successful(tmp_path, old, "--help")
+        legacy_help = successful(tmp_path, old, "--help")
+        assert "usage:" in legacy_help and "示例" in legacy_help
     for old, route in (("create", ["doctor", "create"]), ("evaluate-screen", ["bench", "screen"]),
                        ("ipsae", ["score"])):
         assert successful(tmp_path, old, "--help") == successful(tmp_path, *route, "--help")

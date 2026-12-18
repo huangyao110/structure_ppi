@@ -12,19 +12,18 @@ from pathlib import Path
 from string import ascii_lowercase
 from tempfile import TemporaryDirectory
 
-from Bio.SeqIO.FastaIO import SimpleFastaParser
-
 if __package__:
-    from . import config, crop_tools, environment
+    from . import cli_options as cli, config, crop_tools, environment
     from .infer_cuda import find_alignments, read_chain
-    from .utils import file_sha256
+    from .utils import fasta_entries, file_sha256
     from .workflow import add_output_arguments, pair_identity, register_pair, run_individual_stage
 else:
+    import cli_options as cli
     import config
     import crop_tools
     import environment
     from infer_cuda import find_alignments, read_chain
-    from utils import file_sha256
+    from utils import fasta_entries, file_sha256
     from workflow import add_output_arguments, pair_identity, register_pair, run_individual_stage
 
 
@@ -35,7 +34,7 @@ ARTIFACTS = ("disorder.diso", "trimmed.fa", config.A3M_FILENAME)
 
 def alignment_rows(path: Path, query: str) -> Iterator[tuple[str, str, str]]:
     with path.open(encoding="utf-8") as handle:
-        for index, (header, row) in enumerate(SimpleFastaParser(handle)):
+        for index, (header, row) in enumerate(fasta_entries(handle, a3m=True, full_header=True)):
             aligned = row.translate(STRIP_INSERTIONS)
             if index == 0 and row != query:
                 raise ValueError(f"A3M master sequence does not match the original query: {path}")
@@ -196,11 +195,10 @@ def trim_pair(chains: tuple[str, str], alignments: list[Path], output: Path) -> 
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(prog="structppi trim", description=__doc__)
-    parser.add_argument("-q", "--query", type=Path, required=True)
-    parser.add_argument("-t", "--target", type=Path, required=True)
-    parser.add_argument("--msa-dir", type=Path)
-    add_output_arguments(parser, "New directory for both trimmed chains and residue ranges")
+    parser = cli.command_parser("trim", "按比对结果裁剪两条蛋白链的无序末端")
+    cli.add_pair_inputs(parser, single=True)
+    parser.add_argument("--msa-dir", type=Path, metavar="DIR", help="读取两条链已有的 A3M")
+    add_output_arguments(parser, "保存裁剪后的两条链和原始残基范围")
     parser.add_argument("--managed-root", type=Path, help=argparse.SUPPRESS)
     argv = sys.argv[1:] if argv is None else argv
     args = parser.parse_args(argv)

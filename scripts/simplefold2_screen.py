@@ -63,12 +63,12 @@ def predict_missing(output, pairs, alignments, interpreter, args, *, seeds, msa_
         if args.offload_plm:
             count = min(count, sf.offload_replica_limit(checkpoints))
             console(f"Using {count} SimpleFold2 replica(s) with PLM offload")
+    costs = {name: sum(len(seq) for _, seq in pair) ** 2 for name, pair in pairs.items()}
     shards = [{} for _ in range(count)]
     if count == 1:
         shards[0] = pairs
     else:
         loads = [(0, i) for i in range(count)]
-        costs = {name: sum(len(seq) for _, seq in pair) ** 2 for name, pair in pairs.items()}
         for name in sorted(pairs, key=costs.get, reverse=True):
             work, i = loads[0]
             shards[i][name] = pairs[name]
@@ -81,7 +81,9 @@ def predict_missing(output, pairs, alignments, interpreter, args, *, seeds, msa_
 
     def run(item, group, cancelled):
         folder, shard = item
-        records = {name: (tuple(seq for _, seq in pair), alignments[name]) for name, pair in shard.items()}
+        # Shard placement is cost-balanced. Submit each replica's queries shortest first.
+        records = {name: (tuple(seq for _, seq in shard[name]), alignments[name])
+                   for name in sorted(shard, key=costs.get)}
         log = folder / "predict.log"
         console(f"SimpleFold2 predicting {len(shard)} pairs. Progress log: {log}")
         # Keep Apple's single shard manifest and progress stream. The native

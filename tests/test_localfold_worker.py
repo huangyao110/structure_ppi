@@ -113,6 +113,28 @@ def events(root):
     return [json.loads(line) for line in (root / "events").read_text().splitlines()]
 
 
+def test_next_wave_uses_warm_checkpoint_first_and_keeps_report_order(tmp_path):
+    install(tmp_path)
+    args = SimpleNamespace(cuda_dir=tmp_path, weights_dir=tmp_path / "weights", no_msa=True, batch_size=1)
+    models = ["af2", "boltz-2"]
+    jobs = list(predictions(models, [7]))
+    cache = BatchCache()
+    ready = []
+    try:
+        for path in (Path("first"), Path("second")):
+            rows = {path: [dict(status="pending") for _ in jobs]}
+            refs = {path: SimpleNamespace(sequences=("G", "G"))}
+            run_predictions(tmp_path, refs, rows, jobs, {}, args, cache=cache, on_ready=ready.append)
+            assert [Path(row["prediction"]).parent.name for row in rows[path]] == [job.name for job in jobs]
+    finally:
+        cache.close()
+    assert ready == [Path("first"), Path("second")]
+    a, b = (config.MODELS[m].checkpoint for m in models)
+    calls = events(tmp_path)
+    assert [key for event, key, *_ in calls if event == "start"] == [a, b, a]
+    assert [key for event, key, *_ in calls if event == "request"] == [a, b, b, a]
+
+
 @pytest.mark.parametrize("alias, checkpoint", [("ptx", "protenix2"), ("ptxm", "protenix_mini")])
 def test_protenix_keeps_one_server_and_ranks_each_seed(tmp_path, alias, checkpoint):
     install(tmp_path)

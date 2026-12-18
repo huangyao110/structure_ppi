@@ -7,16 +7,16 @@ import sys
 from pathlib import Path
 
 if __package__:
-    from .scripts import config, environment
+    from .scripts import cli_options as cli, config, environment
 else:
-    from scripts import config, environment
+    from scripts import cli_options as cli, config, environment
 
 CLI_NAME = "structppi" if __package__ else "python main.py"
 
 # Only these workflows appear in the public command list.
 SUBCOMMANDS = {
     "run": ("workflow", "从序列到结构预测和界面评分，支持单对和批量运行"),
-    "screen": ("screen", "按 ipTM 初筛，可选一个或多个模型复筛"),
+    "screen": ("screen", "提取链间接触图，或按 ipTM 初筛并复筛"),
     "bench": ("bench", "pairs 表格评分、structure 结构基准、screen 离线筛选评估"),
     "msa": ("msa", "生成、导入或复用序列比对"),
     "trim": ("trim_disorder", "根据已有比对裁剪无序末端"),
@@ -37,18 +37,19 @@ ALIASES = {
     "to-infer-pairs": ("export", "--format", "boltz"),
     **{name: ("doctor", "create") for name in ("create", *config.CREATE_ALIASES)},
 }
-LEGACY_STAGES = {"esmfold2-embed": "esmfold2_embed", "esmfold2-fold": "esmfold2_fold"}
+LEGACY_STAGES = {
+    "esmfold2-embed": ("esmfold2_embed", "-q query.fa -t target.fa -m weights/esmfold2 -o embeddings --no-msa"),
+    "esmfold2-fold": ("esmfold2_fold", "-i embeddings -m weights/esmfold2 -o predictions"),
+}
 
 
 def build_help_parser() -> argparse.ArgumentParser:
+    common = (("run", 0), ("screen", 1), ("bench pairs", 0), ("bench screen", 0))
+    examples = "\n".join(f"  {cli.example(command, index, program=CLI_NAME)}" for command, index in common)
     parser = argparse.ArgumentParser(
         prog=CLI_NAME, description="StructPPI 复合物预测、筛选与评估",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=(f"示例\n  {CLI_NAME} run -q query.fa -t target.fa --model af2 simplefold2 -o results/pair\n"
-                f"  {CLI_NAME} screen -q query.fa -t targets.fa --top-k 10 --refine-model af2 -o results/screen\n"
-                f"  {CLI_NAME} bench pairs -i pairs.tsv --model simplefold2 -o scores.tsv\n"
-                f"  {CLI_NAME} bench screen -i results/screen --labels pairs.tsv\n\n"
-                f"查看参数请运行 {CLI_NAME} <子命令> --help"),
+        epilog=f"示例\n{examples}\n\n查看参数请运行 {CLI_NAME} <子命令> --help",
     )
     parser.add_argument("--version", action="version", version=f"structppi {config.__version__}", help="显示版本号")
     commands = parser.add_subparsers(metavar="<子命令>")
@@ -70,7 +71,8 @@ def run_subcommand(sub_cmd: str, script_args: list[str]) -> int:
         tools = f"{__package__}.tools" if __package__ else "tools"
         return importlib.import_module(f"{tools}.rename_msa").main(script_args)
     # These commands only need the standard library and never activate the prediction runtime.
-    offline = sub_cmd in {"models", "export"} or (sub_cmd == "bench" and script_args[:1] in (["screen"], ["--help"], ["-h"]))
+    help_requested = any(arg in ("-h", "--help") for arg in script_args)
+    offline = help_requested or sub_cmd in {"models", "export"} or (sub_cmd == "bench" and script_args[:1] == ["screen"])
     try:
         if not offline:
             environment.apply_runtime(sub_cmd)
@@ -78,8 +80,12 @@ def run_subcommand(sub_cmd: str, script_args: list[str]) -> int:
         print(f"Environment could not be activated: {exc}. Run `{CLI_NAME} doctor`.", file=sys.stderr)
         return 1
     if sub_cmd in LEGACY_STAGES:
-        script = Path(__file__).resolve().parent / "scripts" / (LEGACY_STAGES[sub_cmd] + ".py")
-        return subprocess.call([sys.executable, str(script), *script_args])
+        module, example = LEGACY_STAGES[sub_cmd]
+        script = Path(__file__).resolve().parent / "scripts" / (module + ".py")
+        code = subprocess.call([sys.executable, str(script), *script_args])
+        if help_requested and code == 0:
+            print(f"\n示例\n  {CLI_NAME} {sub_cmd} {example}")
+        return code
     module, _ = SUBCOMMANDS[sub_cmd]
     return importlib.import_module(f"{package}.{module}").main(script_args)
 

@@ -1,16 +1,17 @@
 """Export external model inputs, using the project's existing alignment cache."""
 
-import argparse
 import json
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 if __package__:
+    from . import cli_options as cli
     from .msa_cache import find_cached_alignments
     from .pair_inputs import sequence_pairs
     from .utils import protein_records, safe_id, sha256_str
 else:
+    import cli_options as cli
     from msa_cache import find_cached_alignments
     from pair_inputs import sequence_pairs
     from utils import protein_records, safe_id, sha256_str
@@ -64,7 +65,7 @@ def write_inputs(pairs, chains, msa_dir, output, fmt):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="structppi export", description=__doc__)
+    parser = cli.command_parser("export", "按指定配对或全组合导出 ProteinX 或 Boltz 输入")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("-q", "--query", type=Path, help="对 query 和 target FASTA 做全组合")
     mode.add_argument("-p", "--pairs", type=Path, help="只导出表中配对，可用两列或附加 0/1 标签")

@@ -1,10 +1,8 @@
 """ESMFold2-specific handling of the LocalFold sharded triangle FP8 limitation."""
 
 if __package__:
-    from . import config
     from .localfold_worker import LocalFoldWorker
 else:
-    import config
     from localfold_worker import LocalFoldWorker
 
 
@@ -26,7 +24,7 @@ class Ef2Worker(LocalFoldWorker):
             while True:
                 if cancelled.is_set():
                     raise KeyboardInterrupt
-                output = result / f"{config.STRUCTURE_STEM}.pdb"
+                output = self.output_path(result)
                 warm = self.child is not None and self.child.poll() is None and self.no_fp8 == no_fp8
                 code, message = self._request(inputs, output, fold, no_fp8, cancelled, log)
                 if code == 0:

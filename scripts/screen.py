@@ -1,6 +1,5 @@
-"""Rank candidates by a selected model's ipTM and optionally rerun the top K."""
+"""Extract interchain contact maps or rank candidates by ipTM and optionally refine them."""
 
-import argparse
 import json
 import math
 import time
@@ -8,12 +7,12 @@ from copy import copy
 from pathlib import Path
 
 if __package__:
-    from . import cli_options as cli, config, simplefold2_runner as sf, simplefold2_screen
+    from . import cli_options as cli, config, contact_maps, environment, simplefold2_runner as sf, simplefold2_screen
     from .bench_batch import run_predictions
     from .case_pipeline import run_cases
     from .gpu_schedule import device_groups
     from .msa import ensure_alignments
-    from .infer_cuda import check_sharded_backends
+    from .infer_cuda import inference_devices
     from .pair_batch import Pair, export_pair, pair_plan, record_plan, run_pairs
     from .progress import InferenceProgress
     from .run_report import predictions, write_table
@@ -22,13 +21,15 @@ if __package__:
 else:
     import cli_options as cli
     import config
+    import contact_maps
+    import environment
     import simplefold2_runner as sf
     import simplefold2_screen
     from bench_batch import run_predictions
     from case_pipeline import run_cases
     from gpu_schedule import device_groups
     from msa import ensure_alignments
-    from infer_cuda import check_sharded_backends
+    from infer_cuda import inference_devices
     from pair_batch import Pair, export_pair, pair_plan, record_plan, run_pairs
     from progress import InferenceProgress
     from run_report import predictions, write_table
@@ -50,6 +51,42 @@ def run_selected(root, selected, pairs, args, alignments):
     return run_pairs(root, shortlist, jobs, options, selected=True, prepared_alignments=prepared)
 
 
+def predict_pairs(root, pairs, alignments, args, jobs, folder, read_score=None):
+    """Share preparation, scheduling and publication across the two screen modes."""
+    refs, tasks = {}, {}
+    for name, pair in pairs.items():
+        path = Path(name)
+        sequences = tuple(seq for _, seq in pair)
+        tasks[path] = [dict(status="pending", stage="infer") for _ in jobs]
+        paths = [alignments[seq] for seq in sequences] if alignments else []
+        refs[path] = Pair(sequences, Path(folder) / name, pair_identity(sequences), a3ms=paths)
+
+    def fail(entries, stage, reason):
+        for row in entries:
+            row.update(status="failed", stage=stage, reason=str(reason))
+
+    def score(path, cancelled):
+        for row in tasks[path]:
+            if row["status"] == "predicted":
+                try:
+                    row.update(status="scored", **read_score(managed_path(root, row["prediction"])))
+                except (ValueError, TypeError, KeyError, OSError) as exc:
+                    fail([row], "score", exc)
+
+    if refs:
+        run_cases(root, refs, tasks, jobs, args, score if read_score else None, fail,
+                  prepare=None, predict_cases=run_predictions, label="Screen")
+    return tasks
+
+
+def read_iptm(prediction):
+    summary = prediction.with_name(config.CONFIDENCE_SUMMARY_FILENAME)
+    value = json.loads(summary.read_text())["iptm"]
+    if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 1:
+        raise ValueError("Missing or invalid ipTM")
+    return dict(iptm=value)
+
+
 def rank_predictions(root, pairs, alignments, args):
     """Read ipTM directly from validated predictions, without starting the interface scorer."""
     options = copy(args)
@@ -57,32 +94,7 @@ def rank_predictions(root, pairs, alignments, args):
     options.gpus_per_fold = 1
     options.device_groups = device_groups(options, [args.model])
     jobs = list(predictions([args.model], [args.seed]))
-    refs, tasks = {}, {}
-    for name, pair in pairs.items():
-        path = Path(name)
-        sequences = tuple(seq for _, seq in pair)
-        row = dict(status="pending", stage="infer")
-        tasks[path] = [row]
-        paths = [] if options.no_msa else [alignments[seq] for seq in sequences]
-        refs[path] = Pair(sequences, Path("ranking") / name, pair_identity(sequences), a3ms=paths)
-
-    def fail(entries, stage, reason):
-        entries[0].update(status="failed", stage=stage, reason=str(reason))
-
-    def score(path, cancelled):
-        row = tasks[path][0]
-        try:
-            summary = managed_path(root, row["prediction"]).with_name(config.CONFIDENCE_SUMMARY_FILENAME)
-            value = json.loads(summary.read_text())["iptm"]
-            if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 1:
-                raise ValueError("Missing or invalid ipTM")
-            row.update(status="scored", iptm=value)
-        except (ValueError, TypeError, KeyError, OSError) as exc:
-            fail([row], "score", exc)
-
-    if refs:
-        run_cases(root, refs, tasks, jobs, options, score, fail, prepare=None, predict_cases=run_predictions,
-                  label="Screen")
+    tasks = predict_pairs(root, pairs, alignments, options, jobs, "ranking", read_iptm)
     scored, failed, fresh = [], [], set()
     for path, (task,) in tasks.items():
         query, target = pairs[path.name]
@@ -98,7 +110,8 @@ def rank_predictions(root, pairs, alignments, args):
 
 def prepare_screen_msa(root, queries, targets, settings, compatible, args):
     """Validate the plan before any submission. Pin the actual A3Ms before ranking."""
-    if args.no_msa or not config.MODELS[args.model].supports_msa:
+    models = args.model if args.contacts else (args.model,)
+    if args.no_msa or not any(config.MODELS[name].supports_msa for name in models):
         return {}
     sequences = {seq: sha256_str(seq) for _, seq in queries + targets}
 
@@ -176,12 +189,39 @@ def screen(root, pairs, aliases, alignments, interpreter, args, *, started):
         write_json(managed_path(root, "screen_metrics.json"), metrics)
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(prog="structppi screen", description="按 ipTM 初筛，可选取前 K 对进行复筛")
+def screen_contacts(root, pairs, aliases, alignments, args, started):
+    metrics_path = managed_path(root, "screen_metrics.json")
+    metrics = dict(mode="contacts", models=list(args.model), axes=["query", "target"], cutoff_angstrom=8,
+                   unique_pairs=len(pairs),
+                   records=len(pairs) + len(aliases), complete=False, screen_complete=False)
+    write_json(metrics_path, metrics)
+    jobs = args.contact_jobs
+    tasks = predict_pairs(root, pairs, alignments, args, jobs, "contacts")
+    report = managed_path(root, "screen.tsv")
+    viewer = managed_path(root, "contacts.html")
+    contact_maps.write_report(report, viewer, pairs, aliases, tasks, jobs)
+    rows = [row for entries in tasks.values() for row in entries]
+    success = sum(row["status"] == "predicted" for row in rows)
+    complete = success == len(rows)
+    metrics.update(complete=complete, screen_complete=complete, maps=success,
+                   reused=sum(row.get("inference") == "reused" for row in rows),
+                   wall_seconds=time.monotonic() - started)
+    write_json(metrics_path, metrics)
+    print(f"Contact maps {success}/{len(rows)}. Report: {report}\nViewer: {viewer}", flush=True)
+    if not complete:
+        raise RuntimeError(f"Incomplete contact maps. See {report} and retry in the same directory.")
+    return 0
+
+
+def screen_parser():
+    parser = cli.command_parser("screen", "提取链间接触图，或按 ipTM 初筛并复筛",
+                                usage="%(prog)s -q FASTA -t FASTA -o DIR [选项]")
     cli.add_pair_inputs(parser)
     cli.add_result_dir(parser)
+    parser.add_argument("--contacts", action="store_true",
+                        help="只提取链间接触概率，默认用 ptxm 和 ef2.1-fast，仅输入序列，不生成结构")
     parser.add_argument("--model", type=config.model_name, choices=tuple(config.MODELS), metavar="MODEL",
-                        default=config.DEFAULT_SCREEN_MODEL, help=f"选择一个初筛模型，默认 %(default)s。可选 {', '.join(config.MODELS)}")
+                        help=f"接触图可指定其中一个模型，ipTM 初筛默认 {config.DEFAULT_SCREEN_MODEL}")
     parser.add_argument("--seed", type=cli.seed_value, metavar="N", help="初筛种子，省略时使用模型默认值")
     parser.add_argument("--top-k", type=cli.positive_int, metavar="K", help="导出排名前 K 的配对")
     refine = parser.add_argument_group("复筛")
@@ -192,7 +232,21 @@ def main(argv=None):
     cli.add_msa_options(parser)
     cli.add_execution(parser)
     cli.add_scoring(parser)
-    args = cli.parse_prediction_args(parser, argv)
+    return parser
+
+
+def parse_args(parser, argv):
+    args = parser.parse_args(argv)
+    if args.contacts:
+        if args.top_k or args.refine_model or args.refine_seed:
+            parser.error("--contacts produces no ipTM ranking and cannot be combined with --top-k or refinement")
+        cli.configure_contacts(parser, args, "--contacts")
+        # One seed per model, pinned by the plan. Spelling out a default seed reuses the same map.
+        args.contact_jobs = [job if args.seed is None else job._replace(seed=args.seed)
+                             for job in predictions(args.model, None)]
+        return cli.validate_prediction_args(parser, args)
+    args.model = args.model or config.DEFAULT_SCREEN_MODEL
+    cli.validate_prediction_args(parser, args)
     if args.seed is None:
         args.seed = config.MODELS[args.model].inference_defaults["seed"]
     if args.refine_model and args.top_k is None:
@@ -201,25 +255,41 @@ def main(argv=None):
         parser.error("--refine-seed requires --refine-model")
     if args.gpu_profile and not args.refine_model and args.model == config.SIMPLEFOLD2:
         parser.error("--gpu-profile requires the standard prediction queue")
+    return args
+
+
+def screen_settings(args):
+    if args.contacts:
+        seeds = {job.model: job.seed for job in args.contact_jobs}
+        return dict(mode="contacts", models=list(args.model), seeds=seeds), None
+    interpreter = sf.predictor_python(args) if args.model == config.SIMPLEFOLD2 else None
+    settings = sf.predictor_settings(args, interpreter) if interpreter else dict(model=args.model)
+    if args.sf_steps is not None and not interpreter:
+        settings["refine_sf_steps"] = args.sf_steps
+    settings.update(mode="screen", seed=args.seed, top_k=args.top_k)
+    return settings, interpreter
+
+
+def main(argv=None):
+    parser = screen_parser()
+    args = parse_args(parser, argv)
     try:
-        refiners = config.selected_models(args.refine_model or [])
-        args.device_groups = device_groups(args, refiners)
-        if args.gpus_per_fold > 1:
-            check_sharded_backends(refiners, args.cuda_dir)
+        models = args.model if args.contacts else config.selected_models(args.refine_model or [])
+        args.device_groups = inference_devices(args, models)
         queries = protein_records(args.query.expanduser())
         targets = protein_records(args.target.expanduser())
-        interpreter = sf.predictor_python(args) if args.model == config.SIMPLEFOLD2 else None
-        settings = sf.predictor_settings(args, interpreter) if interpreter else dict(model=args.model)
-        if args.sf_steps is not None and not interpreter:
-            settings["refine_sf_steps"] = args.sf_steps
-        settings.update(mode="screen", seed=args.seed, top_k=args.top_k)
+        settings, interpreter = screen_settings(args)
         compatible = sf.compatible_settings if interpreter else None
         with result_directory(args.result_dir) as root:
             started = time.monotonic()
+            if args.contacts:
+                args.cuda_dir = environment.contact_backend(args.cuda_dir, args.model)
             alignments = prepare_screen_msa(root, queries, targets, settings, compatible, args)
             settings["alignments"] = {sha256_str(seq): file_sha256(path) for seq, path in alignments.items()}
             record_plan(root, queries, targets, settings, compatible=compatible)
             pairs, aliases = pair_plan(root, queries, targets)
+            if args.contacts:
+                return screen_contacts(root, pairs, aliases, alignments, args, started)
             return screen(root, pairs, aliases, alignments, interpreter, args, started=started)
     except (OSError, RuntimeError, ValueError) as exc:
         parser.exit(1, f"screen: {exc}\n")

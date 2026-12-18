@@ -7,45 +7,45 @@ from pathlib import Path
 from statistics import median
 
 if __package__:
-    from . import cli_options as cli, config
-    from .bench_batch import run_predictions
+    from . import cli_options as cli, config, contact_maps, environment
+    from .bench_batch import benchmark_directory, run_predictions
     from .calc_ipsae import SCORE_COLUMNS, ipsae_path, score_sample
     from .case_pipeline import prepare_msa, run_cases
-    from .gpu_schedule import device_groups
-    from .infer_cuda import check_sharded_backends
     from .pair_batch import Pair, crop_pair, export_pair, record_plan
-    from .run_report import predictions, write_table
-    from .pair_inputs import COLUMNS, sequence_pairs
+    from .run_report import write_table
+    from .pair_inputs import COLUMNS, chain_index, screen_pair_name, sequence_pairs
     from .utils import file_sha256
-    from .workflow import managed_path, pair_identity, result_directory
+    from .workflow import managed_path, pair_identity
 else:
     import cli_options as cli
     import config
-    from bench_batch import run_predictions
+    import contact_maps
+    import environment
+    from bench_batch import benchmark_directory, run_predictions
     from calc_ipsae import SCORE_COLUMNS, ipsae_path, score_sample
     from case_pipeline import prepare_msa, run_cases
-    from gpu_schedule import device_groups
-    from infer_cuda import check_sharded_backends
     from pair_batch import Pair, crop_pair, export_pair, record_plan
-    from run_report import predictions, write_table
-    from pair_inputs import COLUMNS, sequence_pairs
+    from run_report import write_table
+    from pair_inputs import COLUMNS, chain_index, screen_pair_name, sequence_pairs
     from utils import file_sha256
-    from workflow import managed_path, pair_identity, result_directory
+    from workflow import managed_path, pair_identity
 
 
 TABLE_SUFFIXES = (".tsv", ".csv", ".txt")
 COMMON = ("iptm", "ptm", "mean_plddt", *SCORE_COLUMNS.values())
 EXTRA = tuple(dict.fromkeys(field for spec in config.MODELS.values() for field in spec.score_fields))
-TASK_FIELDS = ("pair", "model", "seed", "checkpoint", "status", "stage", "inference", "prediction", "log", "reason",
-               "pae_cutoff", "dist_cutoff", *COMMON, *EXTRA)
+TASK_INFO = ("pair", "model", "seed", "checkpoint", "status", "stage", "inference", "prediction", "log", "reason")
+TASK_FIELDS = (*TASK_INFO, "pae_cutoff", "dist_cutoff", *COMMON, *EXTRA)
 ERRORS = (OSError, ValueError, TypeError, KeyError, RuntimeError)
 
 
 def add_arguments(parser):
     group = parser.add_argument_group("带标签的蛋白对表格")
+    group.add_argument("--mode", choices=("struct", "concat"), default="struct",
+                       help="struct 预测结构并计算界面指标（默认）。concat 仅计算链间接触图，score 为最大残基接触概率")
     group.add_argument("--fasta", "--fasta-dir", type=Path, help="用 FASTA 文件或目录将前两列的蛋白 ID 映射到序列")
     group.add_argument("--reuse-from", type=Path, metavar="DIR", action="append", default=[],
-                       help="只读复用其他 bench pairs 目录的匹配预测。可重复指定，按顺序查找，未命中时重新推理")
+                       help="复用其他 bench pairs 的匹配预测。concat 也可复用 screen --contacts。可重复指定")
     cli.add_crop_options(group)
 
 
@@ -89,12 +89,29 @@ def scored(row, summary, scores):
     row.update(status="ok", stage="score", **scores)
 
 
-def write_reports(root, output, records, tasks, models):
+def score_prediction(root, ref, row, scorer_digest):
+    prediction = managed_path(root, row["prediction"])
+    if "score" in row:
+        # Fresh and imported maps already passed validation. A local cache hit only checked its digest.
+        if row["score"] is None:
+            row["score"] = contact_maps.max_contact_probability(prediction, ref.sequences)
+        row.update(status="ok", stage="score")
+        return
+    details = managed_path(root, ref.case_dir / config.RESULT_DIRS["score"])
+    summary, scores, error = score_sample(prediction.parent, row["pae_cutoff"], row["dist_cutoff"],
+                                          details, scorer_digest)
+    if error:
+        raise ValueError(error)
+    scored(row, summary, scores)
+
+
+def write_reports(root, output, records, tasks, models, *, contacts=False):
     write_table(managed_path(root, "bench_rows.tsv"), ("row", "pair"),
                 (dict(row=i, pair=path.name) for i, (path, _) in enumerate(records, 1)))
-    write_table(managed_path(root, "bench_tasks.tsv"), TASK_FIELDS,
+    task_fields = (*TASK_INFO, "score") if contacts else TASK_FIELDS
+    write_table(managed_path(root, "bench_tasks.tsv"), task_fields,
                 (row for entries in tasks.values() for row in entries))
-    columns = {model: COMMON + config.MODELS[model].score_fields for model in models}
+    columns = {model: ("score",) if contacts else COMMON + config.MODELS[model].score_fields for model in models}
     fields = [*COLUMNS, *(f"{model}_{metric}" for model in models for metric in columns[model])]
     results = {}
     for path, entries in tasks.items():
@@ -106,15 +123,30 @@ def write_reports(root, output, records, tasks, models):
             for metric in columns[model]:
                 if all(metric in row for row in group):
                     value = median(row[metric] for row in group)
-                    results[path][f"{model}_{metric}"] = format(value, ".12g")
+                    results[path][f"{model}_{metric}"] = value if contacts else format(value, ".12g")
     write_table(output, fields, ({**fields_in, **results[path]} for path, fields_in in records))
 
 
-def reuse_index(source, directory):
+def screen_lookup(source, plan):
+    """Resolve only requested pairs without materialising the full screen product."""
+    queries, targets = (chain_index(plan[role])[1] for role in ("queries", "targets"))
+    count = len(plan["targets"])
+
+    def lookup(key):
+        q, t = key
+        if q in queries and t in targets:
+            return source / "contacts" / screen_pair_name(queries[q], targets[t], count)
+        return None
+
+    return lookup
+
+
+def reuse_lookup(source, directory, *, contacts):
     """Pair numbers are local to a plan. Look up candidates by ordered sequence digests."""
     source = source.expanduser().resolve()
     if source.suffix.lower() == ".tsv" and not source.is_dir():
-        if source.name == config.BENCH_RESULTS_FILENAME and (source.parent / "pair_plan.json").is_file():
+        report = source.name == config.BENCH_RESULTS_FILENAME or (contacts and source.name == "screen.tsv")
+        if report and (source.parent / "pair_plan.json").is_file():
             source = source.parent
         else:
             source = source.with_suffix(".work").resolve()
@@ -126,7 +158,11 @@ def reuse_index(source, directory):
         raise ValueError(f"--reuse-from requires a bench pairs result directory: {source}")
     try:
         plan = json.loads(plan_path.read_bytes())
-        if plan["schema"] != 1 or plan["settings"]["mode"] != "labelled":
+        if plan["schema"] != 1:
+            raise ValueError("unsupported pair plan schema")
+        if contacts and plan["settings"]["mode"] == "contacts":
+            return screen_lookup(source, plan)
+        if plan["settings"]["mode"] != "labelled":
             raise ValueError("not a labelled pair plan")
         pairs = zip(plan["queries"], plan["targets"], strict=True)
         index = {}
@@ -134,27 +170,31 @@ def reuse_index(source, directory):
             if (q, t) != Pair.chains or not all(isinstance(s, str) and len(s) == 64 for s in (query, target)):
                 raise ValueError("invalid pair identity")
             index[query, target] = source / "pairs" / f"pair_{i:09d}"
-        return index
+        return index.get
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError(f"Invalid --reuse-from plan {plan_path}: {exc}") from exc
 
 
 def execute(root, output, records, pairs, jobs, models, args, sources):
     settings = dict(mode="labelled", msa=not args.no_msa, trim=args.trim_disorder)
+    if args.contacts:
+        settings["output_format"] = "contacts"
     if args.sf_steps is not None:
         settings["sf_steps"] = args.sf_steps
     record_plan(root, [("query", q) for q, _ in pairs.values()], [("target", t) for _, t in pairs.values()],
                 settings)
+    if args.contacts:
+        args.cuda_dir = environment.contact_backend(args.cuda_dir, models)
     refs = {}
     for path, seqs in pairs.items():
         inputs = pair_identity(seqs)
         key = inputs["query"], inputs["target"]
-        candidates = tuple(index[key] for index in sources if key in index)
+        candidates = tuple(case for lookup in sources if (case := lookup(key)) is not None)
         refs[path] = Pair(seqs, Path("pairs") / path, inputs, reuse_dirs=candidates)
+    score_fields = dict(score=None) if args.contacts else dict(pae_cutoff=args.pae_cutoff, dist_cutoff=args.dist_cutoff)
     tasks = {path: [dict(pair=path.name, model=job.model, seed=job.seed, checkpoint=config.checkpoint_name(job.model, args),
-                         status="pending", stage="msa", log="",
-                         pae_cutoff=args.pae_cutoff, dist_cutoff=args.dist_cutoff) for job in jobs] for path in refs}
-    scorer_digest = file_sha256(ipsae_path)
+                         status="pending", stage="msa", log="", **score_fields) for job in jobs] for path in refs}
+    scorer_digest = None if args.contacts else file_sha256(ipsae_path)
     prepare = prepare_msa if not args.no_msa or args.trim_disorder else None
 
     def crop(path, alignments):
@@ -168,17 +208,11 @@ def execute(root, output, records, pairs, jobs, models, args, sources):
         return True
 
     def score(path, cancelled):
-        details = managed_path(root, refs[path].case_dir / config.RESULT_DIRS["score"])
         for row in tasks[path]:
             if cancelled.is_set() or row["status"] != "predicted":
                 continue
             try:
-                row["stage"] = "score"
-                summary, scores, error = score_sample(managed_path(root, row["prediction"]).parent, args.pae_cutoff,
-                                                      args.dist_cutoff, details, scorer_digest)
-                if error:
-                    raise ValueError(error)
-                scored(row, summary, scores)
+                score_prediction(root, refs[path], row, scorer_digest)
             except ERRORS as exc:
                 fail([row], "score", exc)
 
@@ -193,7 +227,7 @@ def execute(root, output, records, pairs, jobs, models, args, sources):
             for row in entries:
                 fail([row], row["stage"], str(exc) or "Interrupted")
     finally:
-        write_reports(root, output, records, tasks, models)
+        write_reports(root, output, records, tasks, models, contacts=args.contacts)
     failed_count = sum(row["status"] != "ok" for entries in tasks.values() for row in entries)
     logging.info("%d rows, %d unique pairs, %d failed tasks. Results: %s", len(records), len(pairs), failed_count, output)
     if failed_count:
@@ -201,14 +235,9 @@ def execute(root, output, records, pairs, jobs, models, args, sources):
     return 130 if interrupted else int(bool(failed_count))
 
 
-def benchmark(args, parser):
+def benchmark(args, parser, models, jobs):
     if args.chains or args.dockq_bin:
         parser.error("--chains and --dockq-bin require PDB/mmCIF references")
-    models = config.selected_models(args.model or [config.BENCH_DEFAULT_MODEL])
-    jobs = list(predictions(models, args.seed))
-    args.device_groups = device_groups(args, models)
-    if args.gpus_per_fold > 1:
-        check_sharded_backends(models, args.cuda_dir)
     source = args.input.expanduser().resolve()
     records, pairs = read_pairs(source, args.fasta)
     destination = args.result_dir.expanduser().absolute()
@@ -221,9 +250,6 @@ def benchmark(args, parser):
     protected = {output.resolve(), *(directory.resolve() / name for name in ("bench_tasks.tsv", "bench_rows.tsv"))}
     if source in protected or output.is_symlink() or (args.fasta and args.fasta.expanduser().resolve() in protected):
         parser.error("Use a separate output TSV, distinct from the input")
-    sources = [reuse_index(path, directory) for path in args.reuse_from]
-    with result_directory(directory) as root:
-        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", force=True,
-                            handlers=[logging.FileHandler(managed_path(root, "bench.log"), encoding="utf-8"),
-                                      logging.StreamHandler()])
+    sources = [reuse_lookup(path, directory, contacts=args.contacts) for path in args.reuse_from]
+    with benchmark_directory(directory) as root:
         return execute(root, output, records, pairs, jobs, models, args, sources)

@@ -11,15 +11,18 @@ from scripts.utils import file_sha256
 from test_infer_cuda import read_table, run_cli
 
 
-def inputs(root):
+def inputs(root, *, with_msa=True):
     query, target = (config.DOCTOR_SAMPLE_CHAINS[role] for role in ("query", "target"))
     (root / "q.fa").write_text(f">query\n{query}\n")
     (root / "t.fa").write_text(f">short\n{target}\n>longer\n{target * 3}\n")
+    args = ["-q", "q.fa", "-t", "t.fa"]
+    if not with_msa:
+        return args
     for i, seq in enumerate((query, target, target * 3)):
         directory = root / "cache" / str(i)
         directory.mkdir(parents=True)
         (directory / "0.a3m").write_text(f">sequence\n{seq}\n")
-    return ["-q", "q.fa", "-t", "t.fa", "--msa-offline", "--msa-dir", "cache"]
+    return [*args, "--msa-offline", "--msa-dir", "cache"]
 
 
 def measured_run(root, command, args, devices, name):
@@ -151,3 +154,38 @@ def test_python_esmfold2_embedding_reuse_and_scores(tmp_path):
     assert cached.stat().st_mtime_ns == stamp and "skip (cached)" in (tmp_path / "ranking/infer.log").read_text()
     raw = json.loads((tmp_path / "direct/infer/esmfold2_seed-1/fold_summary_confidences.json").read_text())
     assert float(read_table(tmp_path / "ranking/screen.tsv")[0]["iptm"]) == pytest.approx(raw["iptm"], abs=1e-5)
+
+
+@pytest.mark.skipif(not os.getenv("STRUCTPPI_TEST_CONTACT_CUDA_DIR"), reason="requires contact-only CUDA and both weights")
+def test_real_contact_maps_skip_structure_and_resume(tmp_path):
+    args = inputs(tmp_path, with_msa=False) + ["--contacts", "--cuda-dir", os.environ["STRUCTPPI_TEST_CONTACT_CUDA_DIR"]]
+    devices = os.getenv("STRUCTPPI_TEST_DEVICES", "0")
+    out = measured_run(tmp_path, "screen", args, devices, "contacts")
+    rows = read_table(out / "screen.tsv")
+    assert [r["model"] for r in rows] == list(config.CONTACT_MODELS) * 2
+    assert not any(f.suffix in {".cif", ".pdb", ".mmcif"} or "confidences" in f.name for f in out.rglob("*"))
+    for row in rows:
+        path = out / row["contact_map"]
+        matrix = np.load(path, allow_pickle=False)
+        assert matrix.shape == (int(row["query_length"]), int(row["target_length"]))
+        assert matrix.dtype == np.float32 and 0 <= matrix.min() < matrix.max() <= 1
+        meta = json.loads(path.with_name(config.PREDICTION_FILENAME).read_bytes())
+        assert meta["artifacts"] == {path.name: file_sha256(path)}
+    logs = "".join(log.read_text() for log in out.glob("infer*.log"))
+    assert logs.count("contact map ") == len(rows)
+    assert "diffusion " not in logs.lower() and "mean pLDDT" not in logs
+    measured_run(tmp_path, "screen", args, devices, "contacts")
+    assert json.loads((out / "screen_metrics.json").read_bytes())["reused"] == len(rows)
+
+    (tmp_path / "all.fa").write_text((tmp_path / "q.fa").read_text() + (tmp_path / "t.fa").read_text())
+    (tmp_path / "pairs.tsv").write_text("query longer 1\nquery short 0\n")
+    labelled = tmp_path / "labelled"
+    run = run_cli(tmp_path, "bench", "pairs", "--mode", "concat", "-i", "pairs.tsv", "--fasta", "all.fa",
+                  "--cuda-dir", os.environ["STRUCTPPI_TEST_CONTACT_CUDA_DIR"], "--reuse-from", str(out),
+                  "-o", str(labelled))
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert all(t["inference"] == "reused" for t in read_table(labelled / "bench_tasks.tsv"))
+    by_target = {r["protein2"]: r for r in read_table(labelled / "bench.tsv")}
+    for row in rows:
+        maximum = np.load(out / row["contact_map"], allow_pickle=False).max()
+        assert float(by_target[row["target"]][row["model"] + "_score"]) == float(maximum)

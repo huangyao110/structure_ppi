@@ -16,18 +16,16 @@ from tempfile import TemporaryDirectory
 
 if __package__:
     from . import cli_options as cli, config
-    from .gpu_schedule import device_groups
     from .progress import InferenceProgress, console
     from .run_report import EVENT_PREFIX, RunReport, predictions
 else:
     import cli_options as cli
     import config
-    from gpu_schedule import device_groups
     from progress import InferenceProgress, console
     from run_report import EVENT_PREFIX, RunReport, predictions
 
 
-STAGE_SCRIPTS = {"msa": "msa.py", "trim": "trim_disorder.py", "infer": "infer_cuda.py", "score": "calc_ipsae.py"}
+STAGE_SCRIPTS = {"trim": "trim_disorder.py", "infer": "infer_cuda.py"}
 SCRIPT_DIR = Path(__file__).resolve().parent
 PARTIAL_INFERENCE = 3
 
@@ -129,7 +127,7 @@ def stage_arguments(stage: str, root: Path, args: list[str]) -> list[str]:
         return [*msa, *args, "--output", str(output), "--managed-root", str(root)]
     return [
         "--input", str(managed_path(root, config.RESULT_DIRS["infer"])), *args,
-        "--output", str(managed_path(root, output / config.SCORES_FILENAME)), "--details-dir", str(output), "--strict",
+        "--output", str(managed_path(root, output / config.SCORES_FILENAME)), "--details-dir", str(output),
     ]
 
 
@@ -137,6 +135,28 @@ def run_stage(stage: str, root: Path, args: list[str], skip_reason: str | None =
               report: RunReport | None = None, *, scoring=None) -> int:
     code, _ = run_logged_stage(stage, root, args, skip_reason=skip_reason, report=report, scoring=scoring)
     return code
+
+
+def execute_stage(stage, options, receive, *, on_msa, scoring, requested):
+    """Run lightweight stages locally and stream isolated tool output to the same event handler."""
+    if stage == "msa":
+        if __package__:
+            from .msa import main as msa_main
+        else:
+            from msa import main as msa_main
+        return msa_main(options, emit=receive, on_ready=on_msa)
+    if stage == "score":
+        if __package__:
+            from .calc_ipsae import main as score_main
+        else:
+            from calc_ipsae import main as score_main
+        return score_main(options, pool=scoring, emit=receive, requested=requested)
+    command = [sys.executable, "-u", str(SCRIPT_DIR / STAGE_SCRIPTS[stage]), *options]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, errors="replace") as process:
+        for line in process.stdout:
+            receive(line.rstrip("\n"))
+        return process.wait()
 
 
 def run_logged_stage(stage: str, root: Path, args: list[str], *, log_root: Path | None = None,
@@ -157,7 +177,7 @@ def run_logged_stage(stage: str, root: Path, args: list[str], *, log_root: Path 
             report.begin(stage)
         try:
             options = stage_arguments(stage, root, args)
-            events = (report and stage in ("score", "infer")) or on_msa or (progress and progress.active)
+            events = (report and stage in ("score", "infer")) or (progress and progress.active)
             if events:
                 options.append("--report-events")
             print(f"Options in effect:\n  {shlex.join(options)}\nWorking directory: {Path.cwd()}\n", file=log, flush=True)
@@ -178,8 +198,6 @@ def run_logged_stage(stage: str, root: Path, args: list[str], *, log_root: Path 
                                 scoring.submit(root / config.RESULT_DIRS["infer"] / row["job"])
                         elif stage == "score":
                             scored_rows = json.loads(payload)["scores"]
-                        elif on_msa:
-                            on_msa(json.loads(payload)["alignments"])
                         return
                     print(line, file=log)
                     if line.startswith(f"{stage}:"):
@@ -187,22 +205,10 @@ def run_logged_stage(stage: str, root: Path, args: list[str], *, log_root: Path 
                     if line.startswith((f"{stage}:", "Running ", "Reused ", "Wrote ")):
                         console(line, detail=(batch or stage == "infer") and not line.startswith(f"{stage}:"))
 
-                if stage == "score":
-                    if __package__:
-                        from .calc_ipsae import main as score_main
-                    else:
-                        from calc_ipsae import main as score_main
-                    if scoring:
-                        print(f"Submitted during inference: {len(scoring.pending)}. Elapsed time covers finalization.", file=log)
-                    requested = report.rows if report and (scoring or current_jobs) else None
-                    returncode = score_main(options, pool=scoring, emit=receive, requested=requested)
-                else:
-                    command = [sys.executable, "-u", str(SCRIPT_DIR / STAGE_SCRIPTS[stage]), *options]
-                    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                          text=True, errors="replace") as process:
-                        for line in process.stdout:
-                            receive(line.rstrip("\n"))
-                        returncode = process.wait()
+                if stage == "score" and scoring:
+                    print(f"Submitted during inference: {len(scoring.pending)}. Elapsed time covers finalization.", file=log)
+                requested = report.rows if report and (scoring or current_jobs) else None
+                returncode = execute_stage(stage, options, receive, on_msa=on_msa, scoring=scoring, requested=requested)
                 code = returncode if returncode >= 0 else 128 - returncode
                 if stage == "score" and report and code == 0 and scored_rows is None:
                     reason = "score: Missing completion record from the scoring process"
@@ -267,14 +273,15 @@ def run_individual_stage(stage: str, args: list[str], trim: list[str] | None = N
 def main(argv=None) -> int:
     if __package__:
         from .calc_ipsae import ScorePool
-        from .infer_cuda import check_sharded_backends
+        from .infer_cuda import inference_devices
         from .utils import protein_records
     else:
         from calc_ipsae import ScorePool
-        from infer_cuda import check_sharded_backends
+        from infer_cuda import inference_devices
         from utils import protein_records
 
-    parser = argparse.ArgumentParser(prog="structppi run", description="预测单对或批量复合物并计算界面评分")
+    parser = cli.command_parser("run", "预测单对或批量复合物并计算界面评分",
+                                usage="%(prog)s -q FASTA -t FASTA --model MODEL [MODEL ...] (-o DIR | --dry-run) [选项]")
     cli.add_pair_inputs(parser)
     cli.add_result_dir(parser, required=False)
     cli.add_models(parser, required=True)
@@ -292,7 +299,7 @@ def main(argv=None) -> int:
         query, target = (args.query.expanduser().resolve(), args.target.expanduser().resolve())
         queries, targets = protein_records(query), protein_records(target)
         jobs = list(predictions(args.model, args.seed))
-        args.device_groups = device_groups(args, {job.model for job in jobs})
+        args.device_groups = inference_devices(args, {job.model for job in jobs})
         pairs = len(queries) * len(targets)
         unique = len({seq for _, seq in queries + targets})
         model_count = len({job.model for job in jobs})
@@ -302,8 +309,6 @@ def main(argv=None) -> int:
               f"{distinct * len(jobs)} predictions. Unique ordered pairs: {distinct}.", flush=True)
         if args.dry_run:
             return 0
-        if args.gpus_per_fold > 1:
-            check_sharded_backends({job.model for job in jobs}, args.cuda_dir)
         if pairs != 1:
             if __package__:
                 from .pair_batch import pair_plan, run_pairs, record_plan
@@ -324,17 +329,10 @@ def main(argv=None) -> int:
             register_pair(root, (queries[0][1], targets[0][1]))
             report = RunReport.start(root, queries[0][0], targets[0][0], args.trim_disorder, jobs)
             inputs = ["--query", str(query), "--target", str(target)]
-            msa = [*inputs, "--cpu", str(args.msa_cpu), "--timeout", str(args.msa_timeout)]
-            if args.msa_dir is not None:
-                msa.extend(["--msa-dir", str(args.msa_dir.expanduser().resolve())])
-            if args.msa_offline:
-                msa.append("--msa-offline")
-            if args.msa_server is not None:
-                msa.extend(["--msa-server", args.msa_server])
+            msa = [*inputs, *cli.msa_stage_options(args)]
             infer = [*inputs, "--report-partial", *cli.inference_options(args)]
             trim = trim_options(args, use_local_msa=True)
-            score = ["--pae-cutoff", str(args.pae_cutoff), "--dist-cutoff", str(args.dist_cutoff),
-                     "--score-workers", str(args.score_workers)]
+            score = cli.score_stage_options(args)
 
             msa_code = 0
             if not args.no_msa or trim is not None:

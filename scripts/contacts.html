@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>链间接触图 · StructPPI</title>
+<style>
+* {box-sizing:border-box}
+[hidden] {display:none !important}
+body {margin:0 auto; max-width:1280px; padding:28px 4vw; color:#152e3c; background:#f6f8f9;
+      font:15px/1.6 system-ui,sans-serif; font-variant-numeric:tabular-nums}
+header,nav,.bar,.scale {display:flex; align-items:center; gap:14px; flex-wrap:wrap}
+header,.bar {justify-content:space-between}
+h1,h2,p {margin:0}
+h1 {font-size:26px; letter-spacing:.02em}
+h2 {font-size:17px}
+header b {color:#157465; letter-spacing:.12em}
+small,footer,#note {color:#4d6570; font-size:13px}
+nav {margin:18px 0 14px; gap:10px}
+select,input {font:inherit; color:inherit; background:white; padding:5px 8px; border:1px solid #bccbd2; border-radius:6px}
+select {max-width:100%; min-width:0; flex:1}
+input[type=number] {width:5.5em}
+input[type=search] {width:15em}
+@media(max-width:640px) {select,input[type=search] {flex-basis:100%; width:100%}}
+#folder {padding:12px; background:#e3f1ed; border-radius:8px}
+#files {max-width:100%; margin:5px 0}
+#note {margin:6px 0; overflow-wrap:anywhere}
+#maps {display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,410px),1fr)); gap:20px; margin:18px 0}
+article {padding:18px; border:1px solid #d7e1e6; border-radius:12px; background:white; min-width:0}
+output {font:600 22px ui-monospace,monospace; color:#107062}
+.plot {position:relative; margin:15px 0 6px 26px; border:1px solid #d2dce2; cursor:crosshair}
+canvas {display:block; width:100%; height:100%; image-rendering:pixelated}
+.plot:before,.plot:after {content:""; position:absolute; pointer-events:none;
+                           box-shadow:0 0 0 1px #ffffff99; background:#16283dbb}
+.plot:before {top:var(--y); left:0; right:0; height:1px}
+.plot:after {left:var(--x); top:0; bottom:0; width:1px}
+.y {position:absolute; writing-mode:vertical-rl; left:-26px; top:0; height:100%; text-align:center}
+.x {text-align:center; margin-left:26px}
+.scale {gap:8px; margin:12px 0 8px}
+.legend {display:flex; justify-content:space-between; width:min(300px,75vw); font-size:12px; position:relative; padding-top:12px}
+.legend:before {content:""; position:absolute; top:0; height:9px; width:100%; border-radius:3px;
+                background:linear-gradient(90deg,#f1f5f9,#8ccfce,#207f98,#363678,#f68a36)}
+footer {margin-top:18px}
+</style>
+<header><h1>链间接触图</h1><b>STRUCTPPI</b></header>
+<nav><input type="search" id="filter" placeholder="搜索序列 ID 或配对编号" aria-label="搜索配对">
+<select id="pair" aria-label="选择配对"></select><small id="count"></small></nav>
+<div id="folder" hidden>数据量较大，请选择本次结果中的 <b>contacts</b> 文件夹。浏览器只在本机读取矩阵。
+<br><input id="files" type="file" webkitdirectory multiple aria-label="打开 contacts 文件夹"></div>
+<p id="note" role="status"></p>
+<nav id="cursor" hidden>
+<label>Query 行 <input id="row" type="number" value="1" min="1"></label>
+<label>Target 列 <input id="col" type="number" value="1" min="1"></label>
+<small>移动指针或输入残基编号，可在两幅图上对照同一位置。</small></nav>
+<main id="maps"></main>
+<div class="scale">接触概率 <div class="legend"><span>0</span><span>0.01</span><span>0.1</span><span>0.5</span><span>1</span></div></div>
+<footer>两轴从 1 开始。颜色刻度分段显示，以便看清低概率区域。各模型按自身的距离分箱估计 8 Å 内的残基接触概率。单个残基对的数值不能直接解释为两条蛋白发生互作的概率。</footer>
+<script type="application/json" id="index">__CONTACT_INDEX__</script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const pairs = JSON.parse($("index").textContent);
+const files = new Map();
+const palette = [[241,245,249],[140,207,206],[32,127,152],[54,54,120],[246,138,54]];
+const levels = [0,.01,.1,.5,1];
+const lut = new Uint8ClampedArray(65536*4);
+for(let i=0, j=0; i<65536; ++i) {
+  const p=i/65535;
+  while(j<3 && p>levels[j+1]) ++j;
+  const f=(p-levels[j])/(levels[j+1]-levels[j]);
+  for(let c=0; c<3; ++c) lut[i*4+c]=palette[j][c]*(1-f)+palette[j+1][c]*f;
+  lut[i*4+3]=255;
+}
+let version=0, panels=[];
+function filterPairs() {
+  const term=$("filter").value.toLowerCase(), entries=document.createDocumentFragment();
+  let matches=0;
+  pairs.forEach((p,i)=>{
+    const title=p.query+" × "+p.target+"  ·  "+p.pair;
+    if(title.toLowerCase().includes(term)) {
+      ++matches;
+      if(matches<=1000) entries.append(new Option(title,i));
+    }
+  });
+  $("pair").replaceChildren(entries);
+  $("count").textContent=matches+" / "+pairs.length+" 对"+(matches>1000?"，显示前 1000 对，请搜索缩小范围":"");
+  showPair();
+}
+async function matrix(item,p) {
+  let buffer;
+  if(item.data) buffer=Uint8Array.from(atob(item.data),c=>c.charCodeAt(0)).buffer;
+  else {
+    const file=files.get(item.path);
+    if(!file) throw Error("请打开包含 "+item.path+" 的 contacts 文件夹。");
+    buffer=await file.arrayBuffer();
+    const digest=await crypto.subtle.digest("SHA-256",buffer);
+    const hash=Array.from(new Uint8Array(digest),x=>x.toString(16).padStart(2,"0")).join("");
+    if(hash!==item.sha256) throw Error("矩阵校验未通过，请检查是否选择了本次运行的 contacts 文件夹。");
+  }
+  const view=new DataView(buffer), offset=10+view.getUint16(8,true);
+  const header=new TextDecoder().decode(new Uint8Array(buffer,0,offset));
+  const shape=header.match(/'shape':\s*\((\d+),\s*(\d+)/);
+  if(!header.includes("NUMPY") || !header.includes("'<f4'") || !header.includes("'fortran_order': False") ||
+     !shape || +shape[1]!==p.height || +shape[2]!==p.width || buffer.byteLength!==offset+4*p.height*p.width)
+    throw Error("矩阵格式或维度不匹配，请检查 "+item.path);
+  return new Float32Array(buffer,offset);
+}
+function position() {
+  const x=Math.min(+$("col").max,Math.max(1,Math.floor(+$("col").value)))-1;
+  const y=Math.min(+$("row").max,Math.max(1,Math.floor(+$("row").value)))-1;
+  $("col").value=x+1; $("row").value=y+1;
+  for(const {plot,score,data,p} of panels) {
+    plot.style.setProperty("--x",100*(x+.5)/p.width+"%");
+    plot.style.setProperty("--y",100*(y+.5)/p.height+"%");
+    score.textContent=data[y*p.width+x].toPrecision(5);
+  }
+}
+function panel(p,item,data) {
+  const card=document.createElement("article");
+  card.innerHTML='<div class="bar"><h2></h2><output></output></div><small></small>'+
+    '<div class="plot"><small class="y"></small><canvas></canvas></div><div class="x"><small></small></div>';
+  const plot=card.querySelector(".plot"), canvas=card.querySelector("canvas"), score=card.querySelector("output");
+  card.querySelector("h2").textContent=item.model;
+  card.querySelector("small").textContent="seed "+item.seed+"   ·   "+p.height+" × "+p.width;
+  card.querySelector(".y").textContent="Query   1 → "+p.height;
+  card.querySelector(".x small").textContent="Target   1 → "+p.width;
+  plot.style.aspectRatio=Math.min(3,Math.max(.76,p.width/p.height));
+  canvas.width=p.width; canvas.height=p.height;
+  const ctx=canvas.getContext("2d"), image=ctx.createImageData(p.width,p.height);
+  const rgba=new Uint32Array(image.data.buffer), colors=new Uint32Array(lut.buffer);
+  for(let i=0;i<data.length;++i) rgba[i]=colors[Math.round(65535*data[i])];
+  ctx.putImageData(image,0,0);
+  canvas.onpointermove=canvas.onpointerdown=e=>{
+    const box=canvas.getBoundingClientRect();
+    $("col").value=1+Math.floor((e.clientX-box.left)*p.width/box.width);
+    $("row").value=1+Math.floor((e.clientY-box.top)*p.height/box.height);
+    position();
+  };
+  return {card,plot,score,data,p};
+}
+async function showPair() {
+  const current=++version, p=pairs[$("pair").value];
+  panels=[]; $("maps").replaceChildren(); $("cursor").hidden=true;
+  $("folder").hidden=!p || !!p.maps[0].data;
+  $("note").textContent=!p ? "没有可显示的配对" : "";
+  if(!p || (!p.maps[0].data && !files.size)) return;
+  try {
+    const matrices=await Promise.all(p.maps.map(m=>matrix(m,p)));
+    if(current!==version) return;
+    panels=p.maps.map((m,i)=>panel(p,m,matrices[i]));
+    $("maps").replaceChildren(...panels.map(entry=>entry.card));
+    $("row").max=p.height; $("col").max=p.width; $("row").value=$("col").value=1;
+    $("cursor").hidden=false; position();
+  } catch(err) {
+    if(current===version) $("note").textContent=err.message;
+  }
+}
+$("files").onchange=()=>{
+  files.clear();
+  for(const file of $("files").files) {
+    if(file.name==="contacts.npy") files.set("contacts/"+file.webkitRelativePath.split("/").slice(1).join("/"),file);
+  }
+  showPair();
+};
+$("row").onchange=$("col").onchange=position;
+$("pair").onchange=showPair;
+$("filter").oninput=filterPairs;
+filterPairs();
+</script></html>

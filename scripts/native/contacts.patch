@@ -1,0 +1,109 @@
+diff --git a/af3/src/common.cuh b/af3/src/common.cuh
+--- a/af3/src/common.cuh
++++ b/af3/src/common.cuh
+@@ -85,6 +85,7 @@
+ // proc() after it, never at static initialisation (a namespace-scope initialiser runs before main and would see the
+ // defaults). Nothing changes them afterwards.
+ struct ProcessSettings {
++  bool contactsOnly = false;
+   bool noFp8 = false;            // --no-fp8: no FP8 form on any card (fp8Tensor() false)
+   bool mem = false;              // --mem: device memory in use at each phase, and the largest scratch buffers
+ };
+@@ -96,6 +97,7 @@
+   int kept = 1;
+   for (int i = 1; i < argc; ++i) {
+     if (!strcmp(argv[i], "--no-fp8")) s.noFp8 = true;
++    else if (!strcmp(argv[i], "--contacts-only")) s.contactsOnly = true;
+     else if (!strcmp(argv[i], "--mem")) s.mem = true;
+     else argv[kept++] = argv[i];
+   }
+@@ -550,6 +552,28 @@
+   fwrite(header.data(), 1, header.size(), f);
+   fwrite(data.data(), 4, data.size(), f);
+   fclose(f);
++}
++// Only the A x B block is needed. Pack it in-place before writing, keeping the
++// original float32 probabilities and the chain boundary from the featuriser.
++inline int writeInterchain(const std::string& path, std::vector<float>& probs, size_t n, const int* asym) {
++  if (n < 2 || probs.size() != n * n || !asym) {
++    fprintf(stderr, "missing contact probabilities or chain identifiers\n");
++    return 1;
++  }
++  size_t a = 1;
++  while (a < n && asym[a] == asym[0]) ++a;
++  if (a == n || asym[a] <= asym[0] ||
++      !std::all_of(asym + a, asym + n, [&](int id) { return id == asym[a]; })) {
++    fprintf(stderr, "expected two ordered, contiguous chains for a contact map\n");
++    return 1;
++  }
++  size_t b = n - a;
++  for (size_t i = 0; i < a; ++i)
++    std::memmove(probs.data() + i * b, probs.data() + i * n + a, b * sizeof(float));
++  probs.resize(a * b);
++  writeNpy(path, probs, {a, b});
++  printf("contact map %zu x %zu -> %s\n", a, b, path.c_str());
++  return 0;
+ }
+ // ---------------------------------------------------------------- af3-any-model's published blobs
+ // sokrypton/af3-any-model on Hugging Face publishes each model as ONE zstd-compressed stream of haiku records
+diff --git a/af3/src/af3.cu b/af3/src/af3.cu
+--- a/af3/src/af3.cu
++++ b/af3/src/af3.cu
+@@ -724,6 +724,14 @@
+     // (out == "/dev/null": no confidences file is written unless many samples write their own)
+     const bool needContact = out != "/dev/null";
+     std::vector<float> contact = (sharded(t) || !needContact) ? std::vector<float>() : contactProbabilities(t);
++    if (proc().contactsOnly) {
++      releaseScratch();
++      if (mg::WORLD != 1 || seedList.size() != 1) {
++        fprintf(stderr, "contact map requires one GPU and one seed\n");
++        return 1;
++      }
++      return writeInterchain(out, contact, t.n, M.i("batch.asymId"));
++    }
+     // --save-embeddings / --save-distogram: what AF3's --save_embeddings and --save_distogram write -
+     // the trunk's final single (tokens x 384) and pair (tokens x tokens x 128) representations, and
+     // the distogram head's probabilities (tokens x tokens x bins) - as .npy files beside the structure
+@@ -1335,6 +1343,10 @@
+ // the weights fetched, the input featurised in-process while the device starts, the fold (cpp/featurise/standalone.h);
+ // `af3 <featurised dir> ...` and `af3 - --serve=<dir>` as before
+ int main(int argc, char** argv) {
++  if (argc == 2 && !strcmp(argv[1], "--structppi-contact-version")) {
++    puts("structppi-contacts-v1");
++    return 0;
++  }
+   processSettings(argc, argv);      // (the process's own flags, out of argv - before the ranks fork: common.cuh)
+   // --score-pdb=FILE scores a structure and folds nothing: straight to it, past the job front end (which would ask for a job)
+   for (int i = 1; i < argc; ++i) if (!strncmp(argv[i], "--score-pdb=", 12)) return scorePdbMain(argv[i] + 12);
+diff --git a/ef2/src/ef2.cu b/ef2/src/ef2.cu
+--- a/ef2/src/ef2.cu
++++ b/ef2/src/ef2.cu
+@@ -383,6 +383,17 @@
+     }
+     if (tight) releaseScratch();
+   }
++  if (proc().contactsOnly) {
++    CK(cudaStreamSynchronize(STREAM));
++    for (float* p : {z, sInputs, hidden}) if (p) CK(cudaFree(p));
++    if (tight) releaseScratch();
++    if (warm) return 0;
++    if (mg::WORLD != 1) {
++      fprintf(stderr, "contact map requires one GPU\n");
++      return 1;
++    }
++    return writeInterchain(out, contacts, T, M.i("asym_id"));
++  }
+   if (check) {                                   // (nothing else reads the distogram)
+     float* dg = dalloc((size_t)T * T * (int)M.meta("meta/distogramBins"));
+     distogram(z, T, C, dg);
+@@ -704,6 +715,10 @@
+ // the weights fetched, the input featurised in-process while the device starts, the fold (cpp/featurise/standalone.h);
+ // `esmfold2 <featurised dir> ...` and `esmfold2 - --serve=<dir>` as before
+ int main(int argc, char** argv) {
++  if (argc == 2 && !strcmp(argv[1], "--structppi-contact-version")) {
++    puts("structppi-contacts-v1");
++    return 0;
++  }
+   processSettings(argc, argv);      // (the process's own flags, out of argv - before the ranks fork: common.cuh)
+   {
+     const int world = mg::gpusArg(argc, argv);   // --gpus=N|all: the trunk across several GPUs (before any CUDA call)

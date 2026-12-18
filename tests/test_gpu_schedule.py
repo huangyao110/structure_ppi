@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from scripts import bench, config, gpu_profile, gpu_schedule, infer_cuda, screen
+from scripts import bench, case_pipeline, config, gpu_profile, gpu_schedule, infer_cuda, screen
 from test_infer_cuda import make_runner, read_table, run_cli
 from test_inference_performance import calls, group_backend, pair_args
 
@@ -146,6 +146,8 @@ def test_history_uses_only_completed_work_and_prefers_fitting_gpu(tmp_path, monk
     history = gpu_profile.GPUHistory(path, groups, ["5", "3"])
     keys = [json.dumps(x, sort_keys=True) for x in (small, large)]
     assert history.choose(groups[::-1], keys) == (1, ("5",))
+    assert history.choose(groups[::-1], keys, ordered=True) == (0, ("3",))
+    assert history.choose([("3",)], keys[::-1], ordered=True) == (1, ("3",))
     assert history.choose([("3",)], keys) == (0, ("3",))
     assert history.choose([("3",)], keys[1:]) is None
     history.measure(("3",), keys[:1], lambda: 1, lambda rc: rc == 0)
@@ -184,6 +186,30 @@ def test_dispatch_cancels_other_backend_process(tmp_path):
         list(gpu_schedule.dispatch([("0",), ("1",)], ["wait", "fail"], execute))
     with pytest.raises(ProcessLookupError):
         os.kill(int(running.read_text()), 0)
+
+
+@pytest.mark.parametrize("lanes,limit", [(1, 1), (2, 1), (2, 3)])
+def test_dispatch_shortest_ready_cases_first_on_each_gpu(tmp_path, lanes, limit):
+    groups = tuple((str(i),) for i in range(lanes))
+    args = SimpleNamespace(score_workers=1, device_groups=groups, batch_size=limit)
+    refs = {Path(str(i)): SimpleNamespace(sequences=("G", "A" * n))
+            for i, n in enumerate((9, 2, 8, 6, 4, 5, 1, 3, 7))}
+    rows = {p: [dict(status="pending")] for p in refs}
+    assigned = {group: [] for group in groups}
+    started = Barrier(lanes, timeout=5)
+
+    def predict(root, ready, *unused, devices, **kwargs):
+        if not assigned[devices]:
+            started.wait()
+        assigned[devices].extend(len(ref.sequences[1]) for ref in ready.values())
+
+    case_pipeline.run_cases(tmp_path, refs, rows, list(bench.predictions(["af2"], None)), args,
+                            None, None, prepare=None, predict_cases=predict)
+    assert sorted(n for lane in assigned.values() for n in lane) == list(range(1, 10))
+    for lane in assigned.values():
+        assert lane == sorted(lane)
+    if lanes > 1:
+        assert sorted(n for lane in assigned.values() for n in lane[:limit]) == list(range(1, lanes * limit + 1))
 
 
 @pytest.mark.parametrize("profile", [False, True])
@@ -280,6 +306,10 @@ for name, pair in json.loads(Path(arg("--input")).read_text())["queries"].items(
         assert len(launched) == 2
     shards = list((root / "simplefold2").glob("shard_*"))
     assert sorted((p / "device").read_text() for p in shards) == ["3", "5"]
+    for shard in shards:
+        queries = json.loads((shard / "queries.json").read_text())["queries"]
+        lengths = [sum(len(c["sequence"]) for c in q["chains"]) for q in queries.values()]
+        assert lengths == sorted(lengths)
     rows = read_table(root / "screen.tsv")
     assert [r["target"] for r in rows if r["selected"] == "1"] == ([] if missing else ["d", "c"])
     assert len(rows) == 4

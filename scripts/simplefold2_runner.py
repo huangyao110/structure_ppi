@@ -18,7 +18,7 @@ if __package__:
     from . import config, environment, sf2_native
     from .gpu_profile import active_sample
     from .gpu_schedule import gpu_run
-    from .prediction_io import file_identity, publish_prediction, write_token_prediction
+    from .prediction_io import file_identity, publish_prediction, read_atom_site, write_token_prediction
     from .utils import chain_label, file_sha256
 else:
     import config
@@ -26,7 +26,7 @@ else:
     import sf2_native
     from gpu_profile import active_sample
     from gpu_schedule import gpu_run
-    from prediction_io import file_identity, publish_prediction, write_token_prediction
+    from prediction_io import file_identity, publish_prediction, read_atom_site, write_token_prediction
     from utils import chain_label, file_sha256
 
 
@@ -382,14 +382,13 @@ def predict(output, records, interpreter, args, checkpoints, devices, cancelled,
 def normalize_output(output, name, seed, destination):
     """Translate Apple's dense confidence output to the shared structure and confidence files."""
     import numpy as np
-    from Bio.PDB.MMCIF2Dict import MMCIF2Dict
 
     structure, _ = read_score(output, name, seed)
     prefix = f"{name}_seed_{seed}"
     summary = json.loads(structure.with_name(prefix + "_confidences.json").read_text())
     if "avg_plddt" in summary:
         summary["mean_plddt"] = summary["avg_plddt"]
-    atoms = MMCIF2Dict(str(structure))
+    atoms = read_atom_site(structure)
     plddt = [float(score) for atom, score in zip(atoms["_atom_site.label_atom_id"],
                                                atoms["_atom_site.B_iso_or_equiv"], strict=True) if atom == "CA"]
     with np.load(structure.with_name(prefix + "_pae.npz"), allow_pickle=False) as archive:
@@ -402,6 +401,7 @@ def normalize_output(output, name, seed, destination):
         labels = list(dict.fromkeys(chain_ids))
         summary["chain_pair_iptm"] = [[matrix.get(a, {}).get(b) for b in labels] for a in labels]
     write_token_prediction(destination, structure, summary, pae, plddt, chain_ids, residue_ids)
+    return atoms
 
 
 class SimpleFold2Runner:
@@ -491,8 +491,8 @@ class SimpleFold2Runner:
                         try:
                             with TemporaryDirectory(prefix=config.PREDICTION_WORK_PREFIX, dir=fold.target.parent) as stage:
                                 result = Path(stage) / "result"
-                                normalize_output(work, name, fold.seed, result)
-                                publish_prediction(result, fold.target, fold.metadata, fold.sequences)
+                                atoms = normalize_output(work, name, fold.seed, result)
+                                publish_prediction(result, fold.target, fold.metadata, fold.sequences, table=atoms)
                                 if method == "individual":
                                     print(f"Saved {fold.target}", file=log, flush=True)
                         except (OSError, ValueError, RuntimeError, KeyError, TypeError, IndexError, BadZipFile,

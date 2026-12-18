@@ -210,7 +210,8 @@ def install(args, settings, models):
 
 
 def add_install_parser(subparsers):
-    parser = subparsers.add_parser("install", help="下载所选模型的推理权重并记住目录，无需执行推理")
+    parser = subparsers.add_parser("install", help="下载模型权重并记住目录",
+                                   formatter_class=cli_options.CommandHelp, epilog=cli_options.examples("models install"))
     cli_options.add_models(parser, required=True)
     cli_options.add_sf2_version(parser)
     parser.add_argument("--weights-dir", type=Path, metavar="DIR", help=config.WEIGHTS_HELP + "。安装成功后记住此路径")

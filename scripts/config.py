@@ -212,11 +212,12 @@ def _esmfold2(*, revised=False, fast=False):
         name, f"{release} (ESM-C 6B)", f"{AF3_BUNDLE}/{revision}/esmfold2",
         "cf-ef2", checkpoint, "pdb", (trunk, f"{stem}.lm.npz", "af3am-esmc/esmc.bin.zst"),
         {"seed": 0, "passes": 4, "steps": 200}, supports_msa=not fast, python_model=f"biohub/{name}",
-        aliases=(checkpoint,), provider="Biohub",
+        aliases=(checkpoint, f"esmfoldv{release}{suffix.lower()}"), provider="Biohub",
     )
 
 
 DEFAULT_SCREEN_MODEL = SIMPLEFOLD2
+CONTACT_MODELS = ("protenix-mini", "esmfold2.1-fast")
 MODELS = {
     "protenix-v2": Model(
         "Protenix", "v2",
@@ -315,6 +316,7 @@ PREDICTION_FILENAME = "prediction.json"
 SEEDED_PREDICTION_PATTERN = "{model}_seed-{seed}"
 STRUCTURE_STEM = "fold"
 STRUCTURE_CIF = f"{STRUCTURE_STEM}.cif"
+CONTACT_FILENAME = "contacts.npy"
 CONFIDENCE_FILENAME = f"{STRUCTURE_STEM}_confidences.json"
 CONFIDENCE_SUMMARY_FILENAME = f"{STRUCTURE_STEM}_summary_confidences.json"
 SUMMARY_FILENAME = "summary.tsv"

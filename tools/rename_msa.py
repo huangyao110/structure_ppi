@@ -69,7 +69,8 @@ def collect_targets(root: Path) -> list[tuple[Path, Path]]:
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=f"按 {config.A3M_FILENAME} 首条序列的 MD5 重命名目录")
+    parser = argparse.ArgumentParser(description=f"按 {config.A3M_FILENAME} 首条序列的 MD5 重命名目录",
+                                     epilog="示例  structppi rename-msa alignments --dry-run")
     parser.add_argument("root", type=str, help=f"目标目录。仅重命名每个 {config.A3M_FILENAME} 所在父目录")
     parser.add_argument("--dry-run", action="store_true", help="仅打印重命名计划，不实际执行")
     parser.add_argument("--depth", type=int, default=config.MSA_HASH_DEPTH, help="统一分片深度（默认: %(default)s）")

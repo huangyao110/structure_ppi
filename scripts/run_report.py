@@ -39,11 +39,11 @@ def task_event(enabled, name, status, **details):
         print(EVENT_PREFIX + json.dumps({"job": name, "status": status, **details}), flush=True)
 
 
-def write_table(path, fields, rows):
+def write_table(path, fields, rows, *, delimiter="\t"):
     with TemporaryDirectory(prefix=".report-", dir=path.parent) as temp:
         staged = Path(temp) / path.name
         with staged.open("w", encoding="utf-8", newline="") as stream:
-            writer = csv.DictWriter(stream, fields, delimiter="\t", lineterminator="\n")
+            writer = csv.DictWriter(stream, fields, delimiter=delimiter, lineterminator="\n")
             writer.writeheader()
             writer.writerows(rows)
         staged.replace(path)

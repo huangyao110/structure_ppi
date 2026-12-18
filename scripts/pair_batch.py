@@ -7,7 +7,7 @@ from itertools import product
 from pathlib import Path
 
 if __package__:
-    from . import config
+    from . import cli_options as cli, config
     from .bench_batch import run_predictions
     from .case_pipeline import prepare_msa, run_cases
     from .infer_cuda import trimmed_inputs
@@ -15,6 +15,7 @@ if __package__:
     from .utils import sha256_str, write_json
     from .workflow import managed_path, pair_identity, register_inputs, result_directory, run_logged_stage
 else:
+    import cli_options as cli
     import config
     from bench_batch import run_predictions
     from case_pipeline import prepare_msa, run_cases
@@ -38,7 +39,7 @@ def record_plan(root, queries, targets, settings, *, compatible=None, check_only
         if previous != plan:
             raise ValueError(f"Inputs or settings changed in {path}. Choose a new --result-dir.")
     else:
-        for name in ("pairs", "pairs.tsv", "pair_tasks.tsv", "selected", "simplefold2", "screen.tsv", config.INPUTS_FILENAME,
+        for name in ("pairs", "pairs.tsv", "pair_tasks.tsv", "selected", "simplefold2", "screen.tsv", "contacts", config.INPUTS_FILENAME,
                      config.BENCH_RESULTS_FILENAME, config.RESULT_DIRS["infer"]):
             if managed_path(root, name).exists():
                 raise ValueError(f"Existing results without a matching pair plan in {root}")
@@ -144,8 +145,7 @@ def run_pairs(root, pairs, jobs, args, *, selected=False, prepared_alignments=No
         report = reports[path]
         with result_directory(report.root):
             update(path)
-            options = ["--score-workers", "1", "--pae-cutoff", str(args.pae_cutoff),
-                       "--dist-cutoff", str(args.dist_cutoff)]
+            options = cli.score_stage_options(args, workers=1)
             code, reason = run_logged_stage("score", report.root, options, report=report, current_jobs=True,
                                             batch=True)
             if code == 130:

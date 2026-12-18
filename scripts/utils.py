@@ -56,6 +56,16 @@ def scoring_environment() -> dict[str, str]:
     return env
 
 
+def score_cutoff(value):
+    return f"{int(value):02d}" if int(value) == value else str(value)
+
+
+def score_report_path(structure_file: Path, pae_cutoff: float, dist_cutoff: float) -> Path:
+    stem = config.SCORE_REPORT_PATTERN.format(structure=structure_file.stem, pae=score_cutoff(pae_cutoff),
+                                             distance=score_cutoff(dist_cutoff))
+    return structure_file.parent / f"{stem}.txt"
+
+
 def score_sidecars(pae: Path) -> tuple[Path | None, Path | None]:
     """Resolve the optional pLDDT and summary inputs identically for scoring and caching."""
     if "_seed_" in pae.name and pae.name.endswith("_pae.npz"):
@@ -81,7 +91,7 @@ def setup_logging(level: int = logging.INFO) -> None:
 _SEQUENCE_SPACES = str.maketrans("", "", " \t\r\n")
 
 
-def fasta_entries(lines: Iterable[str], *, a3m=False) -> Iterable[tuple[str, str]]:
+def fasta_entries(lines: Iterable[str], *, a3m=False, full_header=False) -> Iterable[tuple[str, str]]:
     """Read plain FASTA IDs and sequences without constructing SeqRecords on cache hits."""
     title = None
     parts = []
@@ -89,8 +99,9 @@ def fasta_entries(lines: Iterable[str], *, a3m=False) -> Iterable[tuple[str, str
         if line.startswith(">"):
             if title is not None:
                 yield title, "".join(parts)
-            words = line[1:].split(None, 1)
-            title = words[0] if words else ""
+            title = line[1:].strip()
+            if title and not full_header:
+                title = title.split(None, 1)[0]
             parts = []
         elif title is None:
             if a3m and (not line.strip() or line.startswith("#")):
@@ -130,25 +141,16 @@ def protein_records(path: Path) -> list[tuple[str, str]]:
 
 
 def read_fasta(path: Path) -> Tuple[List[str], List[str]]:
-    """读取FASTA文件，返回headers和sequences列表"""
-    headers: List[str] = []
-    seqs: List[str] = []
-    current_seq: List[str] = []
-    with open(path, "r") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            if line.startswith(">"):
-                if current_seq:
-                    seqs.append("".join(current_seq))
-                    current_seq = []
-                headers.append(line[1:])
-            else:
-                current_seq.append(line)
-        if current_seq:
-            seqs.append("".join(current_seq))
-    return headers, seqs
+    """Keep full headers for MSA filenames and diagnostics."""
+    headers, sequences = [], []
+    with path.open(encoding="utf-8") as stream:
+        records = fasta_entries((line.strip() for line in stream if line.strip()), full_header=True)
+        for header, sequence in records:
+            if not sequence:
+                raise ValueError(f"Invalid FASTA records in {path}")
+            headers.append(header)
+            sequences.append(sequence)
+    return headers, sequences
 
 
 def read_csv_sequences(path: Path) -> Tuple[List[str], List[str]]:
@@ -239,23 +241,8 @@ def read_hash_dir_map(a3m_root: Path, wanted: set[str] | None = None) -> Dict[st
     return mappings
 
 
-def csv2fasta(csv_f, fasta_f):
-    import pandas as pd
-
-    cf = pd.read_csv(csv_f, index_col=None)
-    for _, row in cf.iterrows():
-        with open(fasta_f, "a") as f:
-            f.write(f">{row['id']}\n{row['sequence']}\n")
-
-
-if __name__ == "__main__":
-    from argparse import ArgumentParser
-
-    parser = ArgumentParser()
-    parser.add_argument("-c", "--csv", type=str, required=True)
-    parser.add_argument("-f", "--fasta", type=str, required=True)
-    args = parser.parse_args()
-    csv2fasta(args.csv, args.fasta)
+def read_json(path: Path):
+    return json.loads(path.read_bytes())
 
 
 def write_json(path: Path, value) -> None:
@@ -263,3 +250,22 @@ def write_json(path: Path, value) -> None:
         staged = Path(tmp) / path.name
         staged.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n", encoding="utf-8")
         staged.replace(path)
+
+
+def csv2fasta(csv_f, fasta_f):
+    """Append CSV records using the same column conventions as msa."""
+    headers, sequences = read_csv_sequences(Path(csv_f))
+    with Path(fasta_f).open("a", encoding="utf-8") as output:
+        for header, sequence in zip(headers, sequences, strict=True):
+            output.write(f">{header}\n{sequence}\n")
+
+
+if __name__ == "__main__":
+    from argparse import ArgumentParser
+
+    parser = ArgumentParser(description="将 CSV 中的序列追加到 FASTA",
+                            epilog="示例  python scripts/utils.py -c proteins.csv -f proteins.fa")
+    parser.add_argument("-c", "--csv", required=True)
+    parser.add_argument("-f", "--fasta", required=True)
+    args = parser.parse_args()
+    csv2fasta(args.csv, args.fasta)

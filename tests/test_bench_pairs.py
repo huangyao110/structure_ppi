@@ -232,3 +232,19 @@ def test_rejects_in_place_output_and_invalid_input(tmp_path):
     run = run_cli(tmp_path, "bench", "-i", "data.tsv", "-o", "out", "--msa")
     assert run.returncode and ":2: label" in run.stderr
     assert not (tmp_path / "out").exists()
+
+
+def test_explicit_struct_is_identical_to_default_mode(tmp_path):
+    (tmp_path / "pairs.tsv").write_text("G G 1\n")
+    make_runner(tmp_path / "cf-af2", FAKE_CUDA)
+    args = ("bench", "pairs", "-i", "pairs.tsv", "-o", "out", "--no-msa", "--cuda-dir", ".")
+    run = run_cli(tmp_path, *args)
+    assert run.returncode == 0, run.stderr
+    root = tmp_path / "out"
+    expected = (root / "bench.tsv").read_bytes()
+    assert "af2_iptm" in read_table(root / "bench.tsv")[0]
+    explicit = run_cli(tmp_path, *args, "--mode", "struct")
+    assert explicit.returncode == 0, explicit.stderr
+    assert (root / "bench.tsv").read_bytes() == expected
+    task, = read_table(root / "bench_tasks.tsv")
+    assert task["inference"] == "reused" and "score" not in task

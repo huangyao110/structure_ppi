@@ -1,20 +1,21 @@
 """Bound MSA, GPU and scoring concurrency independently for multi-case workflows."""
 
 import heapq
+import json
 import logging
 import math
-import json
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from dataclasses import dataclass
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Event
 
 if __package__:
-    from . import config
-    from .bench_batch import BatchCache, case_alignments
+    from . import cli_options as cli, config
+    from .bench_batch import BatchCache, case_alignments, case_length
     from .gpu_profile import shape
     from .gpu_schedule import load_history
     from .infer_cuda import profile_signature
@@ -24,8 +25,9 @@ if __package__:
     from .utils import md5_str
     from .workflow import complex_identity, managed_path, register_inputs, result_directory, run_logged_stage
 else:
+    import cli_options as cli
     import config
-    from bench_batch import BatchCache, case_alignments
+    from bench_batch import BatchCache, case_alignments, case_length
     from gpu_profile import shape
     from gpu_schedule import load_history
     from infer_cuda import profile_signature
@@ -37,7 +39,7 @@ else:
 
 
 def balanced_batch(pending, lanes, limit, refs):
-    """Pack one wave by estimated cost, taking only the first lane off the queue."""
+    """Balance the shortest ready wave without changing each lane's queue order."""
     if lanes == 1 or limit == 1:
         batch = pending[:limit]
         del pending[:limit]
@@ -45,14 +47,16 @@ def balanced_batch(pending, lanes, limit, refs):
     wave = pending[:lanes * limit]
     loads = [(0, i) for i in range(lanes)]
     batches = [[] for _ in loads]
-    for path in wave:
+    # Place expensive cases first for load balancing only, then restore queue order.
+    costs = {p: case_length(refs[p]) ** 2 for p in wave}
+    for path in sorted(wave, key=costs.get, reverse=True):
         total, i = heapq.heappop(loads)
         batches[i].append(path)
         if len(batches[i]) < limit:
-            heapq.heappush(loads, (total + sum(map(len, refs[path].sequences)) ** 2, i))
+            heapq.heappush(loads, (total + costs[path], i))
     selected = set(batches[0])
     pending[:len(wave)] = [p for p in wave if p not in selected]
-    return batches[0]
+    return [p for p in wave if p in selected]
 
 
 def prepare_msa(root, refs, args, on_ready):
@@ -60,13 +64,7 @@ def prepare_msa(root, refs, args, on_ready):
     filename = "batch_sequences.fa" if (root / "pair_plan.json").exists() else config.BENCH_FASTA_FILENAME
     fasta = managed_path(root, filename)
     fasta.write_text("".join(f">{md5_str(seq)}\n{seq}\n" for seq in sequences), encoding="utf-8")
-    options = ["-i", str(fasta), "--cpu", str(args.msa_cpu), "--timeout", str(args.msa_timeout)]
-    if args.msa_server:
-        options += ["--msa-server", args.msa_server]
-    if getattr(args, "msa_offline", False):
-        options.append("--msa-offline")
-    if args.msa_dir:
-        options += ["--msa-dir", str(args.msa_dir)]
+    options = ["-i", str(fasta), *cli.msa_stage_options(args)]
     code, reason = run_logged_stage("msa", root, options, on_msa=on_ready)
     if code == 130:
         raise KeyboardInterrupt
@@ -111,6 +109,94 @@ def prepare_cases(root, refs, rows, args, fail, prepare, transform, alignments, 
             fail(rows[path], "msa", f"No MSA for chain(s) {', '.join(chains)}. {reason}")
 
 
+def queue_events(queue):
+    """Block for the first event, then drain arrivals before allocating the next wave."""
+    yield queue.get()
+    while True:
+        try:
+            yield queue.get_nowait()
+        except Empty:
+            return
+
+
+@dataclass
+class ReadySchedule:
+    refs: dict
+    lanes: tuple
+    batch_size: int | None
+    split: bool
+    history: object
+    shapes: dict
+
+    def take(self, pending, idle):
+        """Return a lane and remove only the cases it can run, preserving length order."""
+        if self.split:
+            return idle[0], [pending.pop(0)]
+        limit = len(pending)
+        if self.batch_size is not None:
+            limit = min(self.batch_size, math.ceil(len(pending) / len(idle)))
+        if not self.history:
+            return idle[0], balanced_batch(pending, len(idle), limit, self.refs)
+        choice = self.history.choose(idle, (self.shapes[p] for p in pending), ordered=True)
+        if choice is None:
+            return None
+        first, group = choice
+        # An MSA depth change ends the batch. Do not bypass a shorter case to fill it.
+        key = self.shapes[pending[first]]
+        stop = first + 1
+        while stop < min(len(pending), first + limit) and self.shapes[pending[stop]] == key:
+            stop += 1
+        paths = pending[first:stop]
+        del pending[first:stop]
+        return group, paths
+
+    def dispatch(self, queue, cancelled, caches, predict):
+        idle, pending, active = list(self.lanes), [], {}
+        ended = False
+        # Release GPU processes as soon as inference drains, even if CPU scoring continues.
+        with ExitStack() as sessions, ThreadPoolExecutor(len(idle)) as workers:
+            for cache in caches.values():
+                sessions.callback(cache.close)
+            try:
+                while not cancelled.is_set():
+                    arrivals = False
+                    for kind, data in queue_events(queue):
+                        if kind == "ready":
+                            pending.extend(data)
+                            arrivals = True
+                        elif kind == "done":
+                            idle.append(active.pop(data))
+                            data.result()
+                        else:
+                            ended = True
+                    if arrivals:
+                        pending.sort(key=lambda p: case_length(self.refs[p]))
+                    while pending and idle and not cancelled.is_set():
+                        choice = self.take(pending, idle)
+                        if choice is None:
+                            break
+                        group, paths = choice
+                        idle.remove(group)
+                        future = workers.submit(predict, group, paths)
+                        active[future] = group
+                        future.add_done_callback(lambda f: queue.put(("done", f)))
+                    if ended and not pending and not active:
+                        return
+            except BaseException:
+                cancelled.set()
+                raise
+
+
+def measured_prediction(history, devices, keys, run, entries, since):
+    if history is None:
+        return run()
+
+    def computed(_):
+        return all(row.get("inference") in ("native_batch", "individual", "resident") for row in entries)
+
+    history.measure(devices, keys, run, computed, queue_seconds=time.monotonic() - since)
+
+
 def run_cases(root, refs, rows, jobs, args, score_case, fail, *, prepare, predict_cases, transform=None,
               label="Inference"):
     """Give each ready case to one GPU group and score it as soon as its lock is released."""
@@ -142,7 +228,7 @@ def run_cases(root, refs, rows, jobs, args, score_case, fail, *, prepare, predic
             queue.put(("ready", ready))
 
     def submit_score(path):
-        if not cancelled.is_set() and any(row["status"] == "predicted" for row in rows[path]):
+        if score_case is not None and not cancelled.is_set() and any(row["status"] == "predicted" for row in rows[path]):
             queued = time.monotonic()
 
             def score():
@@ -170,16 +256,14 @@ def run_cases(root, refs, rows, jobs, args, score_case, fail, *, prepare, predic
                 predict_cases(root, {path: ref}, {path: entries}, subset, alignments, args, cache=caches[group],
                               cancelled=cancelled, devices=group, locked_case=case, progress=progress)
 
+            keys = []
             if history:
                 key = json.loads(shapes[path])
                 subset_counts = Counter(job.model for job in subset)
                 key["models"] = [[*item[:-1], subset_counts[model]] for model, item in zip(counts, plan, strict=True)
                                  if model in subset_counts]
-                history.measure(group, [json.dumps(key, sort_keys=True)], run,
-                                lambda _: all(r.get("inference") in ("native_batch", "individual", "resident") for r in entries),
-                                queue_seconds=time.monotonic() - ready_since[path])
-            else:
-                run()
+                keys.append(json.dumps(key, sort_keys=True))
+            measured_prediction(history, group, keys, run, entries, ready_since.get(path))
 
         # A single lock protects all children. Only the owner publishes the case report.
         with result_directory(case):
@@ -202,67 +286,13 @@ def run_cases(root, refs, rows, jobs, args, score_case, fail, *, prepare, predic
             predict_cases(root, ready, rows, jobs, alignments, args, on_ready=submit_score,
                           cache=caches[devices], cancelled=cancelled, progress=progress,
                           **({"devices": devices} if devices else {}))
-        if history:
-            def computed(_):
-                return all(r.get("inference") in ("native_batch", "individual", "resident") for p in paths for r in rows[p])
-            delay = time.monotonic() - min(ready_since[path] for path in paths)
-            history.measure(devices, [shapes[path] for path in paths], run, computed, queue_seconds=delay)
-        else:
-            run()
 
-    def dispatch_ready():
-        idle = list(lanes)
-        pending = []
-        active = {}
-        ended = False
-        # Reap GPU processes as soon as inference drains. CPU scoring can
-        # continue after the GPU has been returned to the caller.
-        with ExitStack() as sessions, ThreadPoolExecutor(len(lanes)) as workers:
-            for cache in caches.values():
-                sessions.callback(cache.close)
-            try:
-                while not cancelled.is_set():
-                    events = [queue.get()]
-                    while True:
-                        try:
-                            events.append(queue.get_nowait())
-                        except Empty:
-                            break
-                    for kind, data in events:
-                        if kind == "ready":
-                            pending.extend(data)
-                        elif kind == "done":
-                            idle.append(active.pop(data))
-                            data.result()
-                        else:
-                            ended = True
-                    pending.sort(key=(lambda p: -sum(map(len, refs[p].sequences))) if len(groups) > 1 else None)
-                    while pending and idle and not cancelled.is_set():
-                        limit = (min(args.batch_size, math.ceil(len(pending) / len(idle)))
-                                 if len(groups) > 1 else len(pending))
-                        if split:
-                            group, paths = idle[0], [pending.pop(0)]
-                        elif history:
-                            choice = history.choose(idle, [shapes[p] for p in pending])
-                            if choice is None:
-                                break
-                            first, group = choice
-                            paths = [p for p in pending if shapes[p] == shapes[pending[first]]][:limit]
-                            selected = set(paths)
-                            pending = [p for p in pending if p not in selected]
-                        else:
-                            group = idle[0]
-                            paths = balanced_batch(pending, len(idle), limit, refs)
-                        idle.remove(group)
-                        future = workers.submit(predict, group, paths)
-                        active[future] = group
-                        future.add_done_callback(lambda f: queue.put(("done", f)))
-                    if ended and not pending and not active:
-                        return
-            except BaseException:
-                cancelled.set()
-                raise
+        since = min(ready_since[path] for path in paths) if history else None
+        keys = [shapes[path] for path in paths] if history else []
+        entries = (row for path in paths for row in rows[path])
+        measured_prediction(history, devices, keys, run, entries, since)
 
+    schedule = ReadySchedule(refs, lanes, args.batch_size if len(groups) > 1 else None, split, history, shapes)
     with (
         InferenceProgress(sum(map(len, rows.values())), label) as progress,
         ThreadPoolExecutor(args.score_workers) as scoring,
@@ -275,7 +305,7 @@ def run_cases(root, refs, rows, jobs, args, score_case, fail, *, prepare, predic
                 and all(getattr(job, "model", None) == config.SIMPLEFOLD2 for job in jobs)):
             for cache in caches.values():
                 cache.worker = BatchWorker()
-        dispatcher = coordinator.submit(dispatch_ready)
+        dispatcher = coordinator.submit(schedule.dispatch, queue, cancelled, caches, predict)
         try:
             try:
                 prepare_cases(root, refs, rows, args, fail, prepare, transform, alignments, enqueue)

@@ -1,6 +1,5 @@
 """Score labelled protein pairs in a table or benchmark structures against PDB/mmCIF references."""
 
-import argparse
 import io
 import json
 import logging
@@ -19,9 +18,8 @@ from typing import TextIO
 if __package__:
     from . import bench_pairs, cli_options as cli, config
     from .case_pipeline import prepare_msa, run_cases
-    from .gpu_schedule import device_groups
-    from .bench_batch import run_predictions
-    from .infer_cuda import check_sharded_backends
+    from .bench_batch import benchmark_directory, run_predictions
+    from .infer_cuda import inference_devices
     from .run_report import predictions, write_table
     from .utils import file_sha256, scoring_environment
     from .workflow import complex_identity, managed_path, register_inputs, result_directory
@@ -30,9 +28,8 @@ else:
     import cli_options as cli
     import config
     from case_pipeline import prepare_msa, run_cases
-    from gpu_schedule import device_groups
-    from bench_batch import run_predictions
-    from infer_cuda import check_sharded_backends
+    from bench_batch import benchmark_directory, run_predictions
+    from infer_cuda import inference_devices
     from run_report import predictions, write_table
     from utils import file_sha256, scoring_environment
     from workflow import complex_identity, managed_path, register_inputs, result_directory
@@ -274,7 +271,8 @@ def main(argv=None):
               "  pairs       按表格逐对评分，输出追加各模型分数的 TSV\n"
               "  structure   对参考 PDB/mmCIF 计算 DockQ\n"
               "  screen      使用标注或全量预测离线评估筛选结果\n\n"
-              "省略模式时根据 -i 自动识别表格或结构。用 structppi bench <模式> --help 查看参数。")
+              "省略模式时根据 -i 自动识别表格或结构。用 structppi bench <模式> --help 查看参数。\n\n"
+              + cli.examples("bench"))
         return 0
     mode = argv.pop(0) if argv and argv[0] in ("pairs", "structure", "screen") else None
     if mode == "screen":
@@ -284,19 +282,23 @@ def main(argv=None):
             import screen_evaluation
         return screen_evaluation.main(argv)
     descriptions = {
-        "pairs": "对带标签的蛋白对评分，按原行序写入 TSV",
+        "pairs": "按结构或链间接触概率对带标签的蛋白对评分，按原行序写入 TSV",
         "structure": "对 PDB/mmCIF 参考结构计算 DockQ",
         None: "可选模式有 pairs（带标签表格）、structure（DockQ）、screen（离线筛选评估）。"
               "省略模式时根据输入文件自动选择 pairs 或 structure。",
     }
-    parser = argparse.ArgumentParser(prog="structppi bench" + (f" {mode}" if mode else ""), description=descriptions[mode])
+    parser = cli.command_parser(f"bench {mode}" if mode else "bench", descriptions[mode],
+                                usage="%(prog)s -i INPUT -o OUTPUT [选项]")
     parser.add_argument("-i", "--input", type=Path, required=True,
-                        help="三列表格 TSV/CSV/TXT，或参考 PDB/mmCIF 文件或目录")
-    parser.add_argument("-o", "--output", "--result-dir", dest="result_dir", type=Path, required=True,
-                        help="结果目录，表格模式也可直接指定输出 .tsv 文件")
+                        help={"pairs": "三列表格 TSV/CSV/TXT", "structure": "参考 PDB/mmCIF 文件或目录",
+                              None: "三列表格或参考结构"}[mode])
+    cli.add_result_dir(parser, help_text="结果目录" if mode == "structure" else "结果目录或输出 .tsv 文件")
     if mode != "pairs":
         parser.add_argument("--chains", nargs="+", metavar="ID", help="可选。仅评估指定的蛋白链，默认读取各文件的全部蛋白链")
-    cli.add_models(parser, default=config.BENCH_DEFAULT_MODEL)
+    default_model = config.BENCH_DEFAULT_MODEL
+    if mode != "structure":
+        default_model += "（struct），concat 默认用 ptxm 和 ef2.1-fast"
+    cli.add_models(parser, default=default_model)
     cli.add_seeds(parser)
     cli.add_msa_options(parser)
     cli.add_execution(parser)
@@ -305,8 +307,11 @@ def main(argv=None):
         parser.add_argument("--dockq-bin", type=Path, help="DockQ 2 可执行文件路径，可来自独立环境")
     if mode != "structure":
         bench_pairs.add_arguments(parser)
-    parser.set_defaults(chains=None, dockq_bin=None, fasta=None, trim_disorder=False)
-    args = cli.parse_prediction_args(parser, argv)
+    parser.set_defaults(chains=None, dockq_bin=None, fasta=None, trim_disorder=False, contacts=False)
+    args = parser.parse_args(argv)
+    if getattr(args, "mode", None) == "concat":
+        cli.configure_contacts(parser, args, "--mode concat")
+    cli.validate_prediction_args(parser, args)
     if args.chains and len(args.chains) < 2:
         parser.error("--chains requires at least two distinct chain IDs")
     if args.msa_dir and (not args.no_msa or args.trim_disorder):
@@ -317,19 +322,17 @@ def main(argv=None):
         table = args.input.suffix.lower() in bench_pairs.TABLE_SUFFIXES and not args.input.expanduser().is_dir()
         if mode == "structure" and table:
             parser.error("bench structure expects PDB/mmCIF files. Use bench pairs for a table.")
+        models = config.selected_models(args.model or [config.BENCH_DEFAULT_MODEL])
+        jobs = list(predictions(models, args.seed))
+        args.device_groups = inference_devices(args, models)
         if mode == "pairs" or (mode is None and table):
-            return bench_pairs.benchmark(args, parser)
+            return bench_pairs.benchmark(args, parser, models, jobs)
+        if args.contacts:
+            parser.error("--mode concat requires a labelled table. Use bench pairs.")
         if args.fasta or args.trim_disorder or getattr(args, "reuse_from", None):
             parser.error("FASTA IDs, --crop and --reuse-from require a labelled table")
         files = reference_files(args.input)
-        jobs = list(predictions(args.model or [config.BENCH_DEFAULT_MODEL], args.seed))
-        args.device_groups = device_groups(args, {job.model for job in jobs})
-        if args.gpus_per_fold > 1:
-            check_sharded_backends({job.model for job in jobs}, args.cuda_dir)
-        with result_directory(args.result_dir) as root:
-            log = managed_path(root, config.STAGE_LOG_PATTERN.format(stage="bench"))
-            logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s",
-                                handlers=[logging.FileHandler(log, encoding="utf-8"), logging.StreamHandler()], force=True)
+        with benchmark_directory(args.result_dir) as root:
             logging.info("structppi %s bench: %d reference(s), %d prediction(s) per reference",
                          config.__version__, len(files), len(jobs))
             return benchmark(root, files, jobs, args)
